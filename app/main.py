@@ -165,7 +165,11 @@ def due_cards(
     ).all()
 
 
-@app.post("/cards/generate/evaluate", response_model=DraftEvaluation)
+@app.post(
+    "/cards/generate/evaluate",
+    response_model=DraftEvaluation,
+    max_body_size=2 * 1024 * 1024,
+)
 def evaluate_generated_card(payload: DraftEvaluationInput):
     return evaluate_draft(payload)
 

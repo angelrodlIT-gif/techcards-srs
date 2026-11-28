@@ -93,16 +93,22 @@ evicted. Restarting the worker clears its recordings.
 Send `front`, `back` and optionally `kind`, `explanation` and `accepted_answers`.
 The response lists findings by field and code. Edit the draft and submit it
 again to check the revised wording. The check takes no deck ID and creates no
-study material.
+study material. Requests larger than 2 MiB return `413`.
 
-- `unsupported_metric` flags numeric values absent from the source. Grouped
-  thousands are compared as whole numbers, including the currency or percent
-  marker when present.
+- `unsupported_metric` flags numeric values absent from the source. It compares
+  thousands groups with consistent separators and ignores trailing decimal zeroes.
+  Currency and percent markers are part of the comparison.
 - `unsupported_claim` flags recognized first-person achievement statements
   that lack a matching source sentence. Paraphrases may need human review.
 - `unresolved_placeholder` flags bracketed blanks, including blanks in notes
   and alternate answers. The built-in interview practice template may keep its
-  `[task]` blank in the main answer.
+  `[task]` blank in the main answer. Alternate answer indices refer to the original
+  request array.
+- `unresolved_question` flags answers and alternate answers that lack a direct
+  source assertion for a supported property question, or a source-backed quantity
+  attached to the requested entity for a supported count question. Count questions
+  about an action also check the action where the wording supports it.
 
-An empty findings list means these checks found no issue. Review answer
-relevance, technical accuracy and what each number measures before saving.
+An empty findings list means these checks found no issue. The question checks
+cover common English property and count forms. Review other question forms,
+paraphrases and technical accuracy before saving.
