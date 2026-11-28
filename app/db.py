@@ -1,4 +1,5 @@
 from functools import lru_cache
+from ipaddress import ip_address
 
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import Session
@@ -29,6 +30,18 @@ def lock_personal_write(db: Session) -> None:
         db.execute(text("SELECT pg_advisory_xact_lock(1626040207)"))
     else:
         lock_sqlite_write(db)
+
+
+def uses_local_postgres(db: Session) -> bool:
+    dialect = db.get_bind().dialect
+    if (dialect.name, dialect.driver) != ("postgresql", "psycopg"):
+        return False
+
+    # libpq reports the connected peer, including hostaddr and failover overrides.
+    info = db.connection().connection.driver_connection.info
+    if info.hostaddr:
+        return ip_address(info.hostaddr).is_loopback
+    return info.host.startswith("/")
 
 
 def get_db():

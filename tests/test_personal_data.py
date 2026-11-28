@@ -294,3 +294,58 @@ def test_sqlite_migration_round_trip_preserves_deleted_id_high_water(tmp_path, m
             assert new > old
     finally:
         get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("risk", ["source", "created_at", "deck", "review", "error"])
+def test_downgrade_rejects_loss_without_modifying_data(client, db_engine, monkeypatch, risk):
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import text
+
+    from app.config import get_settings
+
+    sqlite = db_engine.dialect.name == "sqlite"
+    if sqlite and db_engine.url.database in {None, "", ":memory:"}:
+        pytest.skip("Alembic needs a separate connection to the same database")
+    if not sqlite and risk in {"deck", "review", "error"}:
+        pytest.skip("Only SQLite must detach these links on re-upgrade")
+    source = client.post("/sources", json={"label": "Disposable"}).json()
+    deck = client.post("/decks", json={"name": "Disposable"}).json()
+    card_data = {"deck_id": deck["id"], "front": "Question", "back": "Answer"}
+    if risk == "source":
+        assert client.post(f"/sources/{source['id']}/approve", json=card_data).status_code == 201
+    if risk in {"created_at", "error"}:
+        err = client.post(
+            "/errors", json={"attempted": "A", "corrected": "B", "rationale": "Example"}
+        ).json()
+        if risk == "error":
+            assert (
+                client.post(
+                    f"/errors/{err['id']}/approve", json={"deck_id": deck["id"]}
+                ).status_code
+                == 201
+            )
+    if risk in {"deck", "review"}:
+        card = client.post("/cards", json=card_data).json()
+        if risk == "review":
+            assert (
+                client.post("/reviews", json={"card_id": card["id"], "quality": 4}).status_code
+                == 201
+            )
+    with db_engine.begin() as db:
+        if risk == "error":
+            db.execute(text("UPDATE error_logs SET created_at = NULL"))
+    before = client.get("/personal-data/export").json()
+    monkeypatch.setenv("DATABASE_URL", db_engine.url.render_as_string(hide_password=False))
+    get_settings.cache_clear()
+    cfg = Config("alembic.ini")
+    try:
+        command.stamp(cfg, "0007")
+        with pytest.raises(RuntimeError, match="pre-0007 backup"):
+            command.downgrade(cfg, "0006")
+        assert client.get("/personal-data/export").json() == before
+        command.check(cfg)
+    finally:
+        with db_engine.begin() as db:
+            db.execute(text("DROP TABLE IF EXISTS alembic_version"))
+        get_settings.cache_clear()

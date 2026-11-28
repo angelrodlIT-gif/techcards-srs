@@ -29,8 +29,16 @@ relationship. Migration 0007 preserves all rows, keeps the original references
 in the exported `legacy_deck_id` and `legacy_card_id` fields, and clears the
 unverified active links. A deck or card deletion cannot cascade along those
 historical references. Review the references manually. Use the card update
-endpoint to assign a deck once you verify the association. The downgrade
-requires restoring the pre-upgrade backup when detached history is present.
+endpoint to assign a deck once you verify the association.
+
+## Downgrade
+
+Downgrade to 0006 is rejected before schema changes if it would discard source
+provenance, error creation dates or historical references. It also rejects
+cards or reviews without their required parent. On SQLite, it rejects any
+cards, reviews or error-to-card links because upgrading again would detach
+their relationships. To return to 0006 in those cases, restore the pre-0007
+backup. Keep a backup of the current database if you need its newer data.
 
 ## Lock order
 

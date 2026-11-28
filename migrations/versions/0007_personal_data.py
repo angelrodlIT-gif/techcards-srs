@@ -39,16 +39,34 @@ def sqlite_high_water(connection):
     return bounds
 
 
+def require_lossless_downgrade(connection, sqlite):
+    if not sqlite:
+        # Exclude writes between checking the data and dropping its columns.
+        connection.exec_driver_sql("SELECT pg_advisory_xact_lock(1626040207)")
+        connection.exec_driver_sql("LOCK TABLE cards, reviews, error_logs IN ACCESS EXCLUSIVE MODE")
+
+    checks = [(table, f"legacy_{column} IS NOT NULL") for table, column in LEGACY_LINKS.items()]
+    checks += [("cards", "source_id IS NOT NULL"), ("error_logs", "created_at IS NOT NULL")]
+    if sqlite:
+        # Re-upgrading detaches active SQLite links. Also 0006 requires deck_id and card_id.
+        checks += [("cards", "1 = 1"), ("reviews", "1 = 1"), ("error_logs", "card_id IS NOT NULL")]
+    else:
+        checks += [("cards", "deck_id IS NULL"), ("reviews", "card_id IS NULL")]
+
+    for table, predicate in checks:
+        if connection.exec_driver_sql(f"SELECT 1 FROM {table} WHERE {predicate} LIMIT 1").first():
+            raise RuntimeError(
+                "Downgrade from 0007 would lose personal data or relationships. "
+                "Restore the pre-0007 backup to return to the legacy schema."
+            )
+
+
 def migrate(upgrading):
     connection = op.get_bind()
     sqlite = connection.dialect.name == "sqlite"
     bounds = sqlite_high_water(connection) if sqlite else {}
     if not upgrading:
-        for table, column in LEGACY_LINKS.items():
-            if connection.exec_driver_sql(
-                f"SELECT 1 FROM {table} WHERE legacy_{column} IS NOT NULL LIMIT 1"
-            ).first():
-                raise RuntimeError("Restore the pre-0007 backup to return to the legacy schema")
+        require_lossless_downgrade(connection, sqlite)
 
     for table in TABLES:
         if not sqlite and table not in LEGACY_LINKS:

@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, contains_eager, joinedload, selectinload
 from starlette.concurrency import run_in_threadpool
 
-from app.db import get_db, lock_personal_write, lock_sqlite_write
+from app.db import get_db, lock_personal_write, lock_sqlite_write, uses_local_postgres
 from app.generator import (
     CardGenerator,
     GeneratorError,
@@ -705,6 +705,8 @@ def suggest_error(payload: ErrorSuggestionInput, db: DB):
         )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+    if not uses_local_postgres(db):
+        raise HTTPException(403, "Interview suggestions require a local PostgreSQL database")
     err = save(
         db,
         ErrorLog(
