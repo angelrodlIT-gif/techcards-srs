@@ -99,10 +99,18 @@ def normalized_text(value: str) -> str:
 
 def verified_quote(source: str, quote: str | None) -> bool:
     # Normalization must never manufacture source evidence.
-    return bool(quote and normalized_text(quote)) and quote.encode() in source.encode()
+    return bool(quote and quote.strip()) and quote.encode() in source.encode()
 
 
 def supports_question(front: str, back: str, quote: str, source: str) -> bool:
+    # Compatibility normalization can turn a nondecimal numeral into digits.
+    if any(
+        char.isnumeric() and not char.isdecimal()
+        for text in (front, back, quote, source)
+        for char in text
+    ):
+        return False
+
     # Match whole statements in a closed source grammar. Unknown surrounding
     # context could contradict or qualify the selected statement.
     sentences = re.split(r"(?<=\.)\s+", source.strip())

@@ -69,40 +69,49 @@ PowerShell with Docker Compose v2; no local Python required):
 
 ## Local study session walkthrough
 
-All examples target `http://127.0.0.1:8000` (you can run the same payloads via
-**Try it out** at `http://localhost:8000/docs`). Always pass the actual `id`
-values returned by the API rather than assuming `1` on an existing database.
+Use the offline mock and run the following blocks in the same Bash session
+with `curl` and `jq` installed. Set `API_URL` if the API uses a different port.
+Swagger **Try it out** accepts the same payloads.
 
 ### 1. Create a deck (`POST /decks`)
 
-```console
-curl -i -X POST http://127.0.0.1:8000/decks \
-  -H "Content-Type: application/json" \
-  -d '{"name":"Cloud interviews","description":"Technical English practice"}'
+```bash
+API_URL=${API_URL:-http://127.0.0.1:8000}
+DECK_ID=$(curl -fsS --json '{"name":"Cloud interviews","description":"Technical English practice"}' \
+  "$API_URL/decks" | jq -er '.id')
 ```
 
-Response: `201 Created`
+The API returns `201 Created`. The name is trimmed to 1–120 characters.
+The optional description defaults to an empty string and allows up to 5,000 characters.
 
-```json
-{"name":"Cloud interviews","description":"Technical English practice","id":1}
+### 2. Generate and approve a draft
+
+```bash
+SOURCE='This support role requires Python scripting and Linux troubleshooting.'
+GENERATION=$(jq -nc --argjson deck "$DECK_ID" --arg text "$SOURCE" '{deck_id:$deck,text:$text,max_cards:6}')
+DRAFTS=$(curl -fsS --json "$GENERATION" "$API_URL/cards/generate")
+curl -fsS "$API_URL/decks/$DECK_ID/due" | jq -e '. == []'
+DRAFT=$(jq -ec --arg source "$SOURCE" '.[0] + {
+  front:"What scripting skill does the vacancy require?",
+  back:"Python scripting", source_text:$source, quote:$source
+}' <<< "$DRAFTS")
+EVALUATION_ID=$(curl -fsS --json "$DRAFT" "$API_URL/cards/generate/evaluate" | jq -er '.evaluation_id')
 ```
 
-Validation: `name` is whitespace-trimmed, 1–120 characters; `description`
-defaults to `""` (max 5,000 characters). Whitespace-only names return `422`.
+Both routes return `200 OK`. Review usefulness, accuracy, ambiguity and
+grounding against the vacancy sentence before confirming the draft.
 
-### 2. Generate flashcards from pasted text (`POST /cards/generate`)
-
-Use the `id` from step 1 as `deck_id`:
-
-```console
-curl -i -X POST http://127.0.0.1:8000/cards/generate \
-  -H "Content-Type: application/json" \
-  -d '{"deck_id":1,"text":"AWS support role using Python, Linux and troubleshooting","max_cards":6}'
+```bash
+APPROVAL=$(jq -c --arg id "$EVALUATION_ID" '. + {
+  evaluation_id:$id,
+  confirmation:{english_usefulness:true,technical_accuracy:true,unambiguous:true,source_grounding:true}
+}' <<< "$DRAFT")
+CARD_ID=$(curl -fsS --json "$APPROVAL" "$API_URL/cards/generate/approve" | jq -er '.id')
+REPLAY_STATUS=$(curl -sS -o /dev/null -w '%{http_code}' --json "$APPROVAL" "$API_URL/cards/generate/approve")
+test "$REPLAY_STATUS" = 409
 ```
 
-Response: `200 OK` with editable drafts. Follow the
-[generated card workflow](STUDY_LOOP.md#review-generated-cards) to evaluate and
-approve a draft before continuing to the due queue.
+Approval returns `201 Created` with the new card ID. A replay returns `409`.
 
 Key generator behaviors (`app/generator.py` and `app/schemas.py`):
 
@@ -173,50 +182,28 @@ never echo `GENERATOR_API_KEY` or `Authorization` headers):
 
 ### 3. List cards due today (`GET /decks/{deck_id}/due`)
 
-```console
-curl -i "http://127.0.0.1:8000/decks/1/due?offset=0&limit=100"
+```bash
+curl -fsS "$API_URL/decks/$DECK_ID/due" | jq -e --argjson id "$CARD_ID" 'map(.id) == [$id]'
 ```
 
-Response: `200 OK` with a JSON array of `CardOut` objects where
-`due_date <= today(UTC)`, ordered by `(due_date, id)`. Approved generated
-cards appear immediately because they start with `due_date = today(UTC)`.
-Pagination accepts `offset >= 0` (default `0`) and `limit` 1–100 (default `100`).
+The approved card is due immediately. The endpoint returns `200 OK` with
+cards ordered by `(due_date, id)`. Pagination accepts `offset >= 0` (default
+`0`) and `limit` 1–100 (default `100`).
 
 ### 4. Submit a review (`POST /reviews`) and verify updated state
 
-Answer the card aloud, then submit `card_id` and integer `quality` (`0`–`5`):
+Answer the card aloud and grade it using the ID returned by approval.
 
-```console
-curl -i -X POST http://127.0.0.1:8000/reviews \
-  -H "Content-Type: application/json" \
-  -d '{"card_id":1,"quality":4}'
+```bash
+REVIEW=$(jq -nc --argjson card "$CARD_ID" '{card_id:$card,quality:4}')
+curl -fsS --json "$REVIEW" "$API_URL/reviews" |
+  jq -e --argjson id "$CARD_ID" '.card_id == $id and .repetitions == 1 and .interval_days == 1'
+curl -fsS "$API_URL/cards/$CARD_ID" | jq -e '.repetitions == 1 and .interval_days == 1'
+curl -fsS "$API_URL/decks/$DECK_ID/due" | jq -e '. == []'
 ```
 
-Response: `201 Created`
+The review returns `201 Created`. The card is now due tomorrow UTC.
 
-```json
-{
-  "id": 1,
-  "card_id": 1,
-  "quality": 4,
-  "reviewed_at": "2026-11-23T02:36:49.294228Z",
-  "interval_days": 1,
-  "ease_factor": 2.5,
-  "repetitions": 1,
-  "due_date": "2026-11-24"
-}
-```
-
-Inspect the updated card and confirm it left today's due queue:
-
-```console
-curl -i http://127.0.0.1:8000/cards/1
-curl -i http://127.0.0.1:8000/decks/1/due
-```
-
-- `GET /cards/1` returns `200 OK` with `repetitions: 1`, `interval_days: 1`,
-  `ease_factor: 2.5`, and `due_date: "2026-11-24"`.
-- `GET /decks/1/due` now returns only the remaining 5 cards (IDs `2`–`6`).
 - Editing a card with `PUT /cards/{card_id}` replaces `deck_id`, `front`, `back`,
   `kind`, `source_label`, `accepted_answers`, and `explanation` (optional fields
   reset to `null` / `[]` when omitted or blank) while preserving `repetitions`,

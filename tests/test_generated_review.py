@@ -61,6 +61,23 @@ from app.main import app
             "I migrated ١١٧٠ AWS services.",
             id="unicode-digit",
         ),
+        *(
+            pytest.param(
+                "How many AWS services did you migrate?",
+                f"I migrated {number} AWS services.",
+                f"I migrated {number} AWS services.",
+                id=f"nondecimal-{label}",
+            )
+            for label, number in (
+                ("superscript", "1²"),
+                ("subscript", "₁₂"),
+                ("fraction", "½"),
+                ("circled", "①"),
+                ("fifth", "⅕"),
+                ("roman", "Ⅻ"),
+                ("ideograph", "一"),
+            )
+        ),
         pytest.param(
             "How many AWS services did you migrate?",
             "I migrated 5 AWS services.",
@@ -170,6 +187,18 @@ def add_evaluation(client, payload):
             "I migrated ١٠ AWS services.",
             "I migrated ١٠ AWS services.",
             id="unicode-count",
+        ),
+        pytest.param(
+            "How many AWS services did you migrate?",
+            "I migrated १२ AWS services.",
+            "I migrated १२ AWS services.",
+            id="devanagari-count",
+        ),
+        pytest.param(
+            "How many AWS services did you migrate?",
+            "I migrated １２ AWS services.",
+            "I migrated １２ AWS services.",
+            id="fullwidth-count",
         ),
         pytest.param(
             "How much did you save?", "I saved $50,000.", "I saved $50,000.", id="exact-metric"
@@ -330,3 +359,22 @@ def test_approval_write_failure_is_sanitized(client, db_engine, caplog):
         with db_engine.begin() as connection:
             connection.exec_driver_sql("DROP TABLE rejected_draft")
     assert client.post("/cards/generate/approve", json=payload).status_code == 201
+
+
+def test_documented_vacancy_study_session(client):
+    source = "This support role requires Python scripting and Linux troubleshooting."
+    payload = draft_payload(
+        client, "What scripting skill does the vacancy require?", "Python scripting", source
+    )
+    add_evaluation(client, payload)
+    approval = client.post("/cards/generate/approve", json=payload)
+    assert approval.status_code == 201
+    card_id = approval.json()["id"]
+    due_path = f"/decks/{payload['deck_id']}/due"
+    assert [card["id"] for card in client.get(due_path).json()] == [card_id]
+    assert client.post("/cards/generate/approve", json=payload).status_code == 409
+    review = client.post("/reviews", json={"card_id": card_id, "quality": 4})
+    assert review.status_code == 201
+    assert review.json()["card_id"] == card_id
+    assert client.get(f"/cards/{card_id}").json()["repetitions"] == 1
+    assert client.get(due_path).json() == []
