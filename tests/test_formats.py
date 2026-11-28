@@ -255,9 +255,9 @@ def test_source_approve_and_generate_behavior(client, set_clock):
         "/cards/generate",
         json={"deck_id": did, "text": "AWS Python PostgreSQL troubleshooting", "max_cards": 6},
     )
-    assert generated.status_code == 201
+    assert generated.status_code == 200
     assert {c["kind"] for c in generated.json()} == {"vocabulary", "interview_phrase", "behavioral"}
-    assert all(c["accepted_answers"] == [] and c["explanation"] is None for c in generated.json())
+    assert all(c["status"] == "needs_human_review" for c in generated.json())
 
 
 def test_scheduling_unchanged_across_practice_formats(client, set_clock):

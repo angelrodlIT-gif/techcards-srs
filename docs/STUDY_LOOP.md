@@ -7,6 +7,54 @@
 - `POST /study/{card_id}/grade` accepts `{"quality": 0..5}` and applies the same atomic SM-2 path as `POST /reviews`.
 - Existing `GET /decks/{deck_id}/due` (returns full `CardOut`) and `POST /reviews` remain unchanged.
 
+## Review generated cards
+
+1. Call `POST /cards/generate` with `deck_id`, `text`, and optionally
+   `max_cards`. The response contains editable drafts with `draft_id`,
+   `draft_token`, and status `needs_human_review`. Keep the source text
+   and the draft token until review is complete.
+2. Edit the prompt and answer, then call `POST /cards/generate/evaluate`
+   with `front`, `back`, `kind`, `source_text`, and the selected `quote`.
+   The response shows whether the quote matches the source and contains
+   the answer. Optional `accepted_answers` retain their original indices
+   in the list of nonblank alternatives to inspect. The evaluation leaves
+   every draft in `needs_human_review`.
+3. Check that the English is useful for practice, the technical content
+   is accurate, the prompt has an unambiguous answer, and the quoted
+   passage supports the answer and any explanations or alternatives.
+   If any check fails, edit the draft or discard it.
+4. Send the edited draft, original `source_text`, exact `quote`, and
+   `"confirmation": {"english_usefulness":true,"technical_accuracy":true,"unambiguous":true,"source_grounding":true}`
+   to `POST /cards/generate/approve`. Approval records the confirmation and
+   creates one due card in the same transaction. An incomplete confirmation
+   or unsupported quote returns `422`, a mismatched draft or source returns
+   `404`, and replaying an approved draft returns `409`.
+
+There are zero automatic approvals. Unicode normalization helps identify
+blank text, while evidence must match the original UTF-8 text exactly.
+A matching quote can still answer a different question. The reviewer must
+check relevance, including the entity, actor, negation, and metric.
+
+Use the offline mock and local PostgreSQL for private interview material.
+Generation and evaluation store no input text. Approval stores the edited
+card and a receipt, without storing the original passage separately.
+
+### Observations from the reviewed fixtures
+
+- **Synthetic vacancy.** “Python scripting” directly answers which scripting
+  skill the vacancy requires. The complete mock-generated definition is
+  useful practice but may require editing to match the vacancy excerpt.
+- **AWS VPC documentation.** “Security groups” answers which control is
+  stateful. A literal quote about stateless ACLs does not answer that question.
+  See [AWS infrastructure security](https://docs.aws.amazon.com/vpc/latest/userguide/infrastructure-security.html).
+- **Synthetic interview.** “I migrated 10 AWS services” keeps the candidate
+  and the counted services together. The colleague’s GCP count is irrelevant,
+  even when AWS is the destination. An exact savings metric can be approved
+  after explicit review.
+
+These fixtures exercise the approval gate. They do not estimate the accuracy
+of a hosted model or measure learning outcomes.
+
 ## Listening cards
 
 Create a card with `kind: "listening"`, a cue in `front` (e.g. “What does DNS

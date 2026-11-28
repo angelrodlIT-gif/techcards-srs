@@ -100,56 +100,9 @@ curl -i -X POST http://127.0.0.1:8000/cards/generate \
   -d '{"deck_id":1,"text":"AWS support role using Python, Linux and troubleshooting","max_cards":6}'
 ```
 
-Response: `201 Created` (returns 6 cards — IDs `1`–`4` `vocabulary` for `aws`,
-`python`, `linux`, and `troubleshooting`, ID `5` `interview_phrase`, and ID `6`
-`behavioral`; trimmed below to show all three card kinds):
-
-```json
-[
-  {
-    "deck_id": 1,
-    "front": "Explain 'aws' in technical English.",
-    "back": "Amazon Web Services: a cloud platform offering compute, storage and networking.",
-    "kind": "vocabulary",
-    "source_label": null,
-    "accepted_answers": [],
-    "explanation": null,
-    "id": 1,
-    "repetitions": 0,
-    "interval_days": 0,
-    "ease_factor": 2.5,
-    "due_date": "2026-11-23"
-  },
-  {
-    "deck_id": 1,
-    "front": "How would you discuss your experience with aws?",
-    "back": "Practice: I have worked with aws to [task]. Use a truthful example and explain your contribution.",
-    "kind": "interview_phrase",
-    "source_label": null,
-    "accepted_answers": [],
-    "explanation": null,
-    "id": 5,
-    "repetitions": 0,
-    "interval_days": 0,
-    "ease_factor": 2.5,
-    "due_date": "2026-11-23"
-  },
-  {
-    "deck_id": 1,
-    "front": "Tell me about a time you solved a problem involving aws.",
-    "back": "Use STAR: describe the Situation, Task, Action and Result. Choose a real experience; do not invent an outcome.",
-    "kind": "behavioral",
-    "source_label": null,
-    "accepted_answers": [],
-    "explanation": null,
-    "id": 6,
-    "repetitions": 0,
-    "interval_days": 0,
-    "ease_factor": 2.5,
-    "due_date": "2026-11-23"
-  }
-]
-```
+Response: `200 OK` with editable drafts. Follow the
+[generated card workflow](STUDY_LOOP.md#review-generated-cards) to evaluate and
+approve a draft before continuing to the due queue.
 
 Key generator behaviors (`app/generator.py` and `app/schemas.py`):
 
@@ -225,8 +178,8 @@ curl -i "http://127.0.0.1:8000/decks/1/due?offset=0&limit=100"
 ```
 
 Response: `200 OK` with a JSON array of `CardOut` objects where
-`due_date <= today(UTC)`, ordered by `(due_date, id)`. All 6 newly generated
-cards appear immediately because new cards start with `due_date = today(UTC)`.
+`due_date <= today(UTC)`, ordered by `(due_date, id)`. Approved generated
+cards appear immediately because they start with `due_date = today(UTC)`.
 Pagination accepts `offset >= 0` (default `0`) and `limit` 1–100 (default `100`).
 
 ### 4. Submit a review (`POST /reviews`) and verify updated state
@@ -333,7 +286,7 @@ rounded to 8 decimal places:
 All scheduling dates come from the server's UTC clock (`datetime.now(UTC)`,
 normalized in `app/main.py` via `normalize_utc`, which rejects naive datetimes):
 
-- **Card creation:** `POST /cards` and `POST /cards/generate` set
+- **Card creation:** `POST /cards` and `POST /cards/generate/approve` set
   `due_date = today(UTC)` so new cards are due immediately.
 - **Due queue:** `GET /decks/{deck_id}/due` returns cards where
   `due_date <= today(UTC)`.

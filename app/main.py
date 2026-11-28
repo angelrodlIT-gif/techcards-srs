@@ -1,6 +1,7 @@
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime
+from hmac import compare_digest
 from typing import Annotated, Literal
 from uuid import uuid4
 
@@ -13,6 +14,15 @@ from sqlalchemy.orm import Session, contains_eager, joinedload, selectinload
 from starlette.concurrency import run_in_threadpool
 
 from app.db import get_db
+from app.generated_review import (
+    GeneratedApprovalInput,
+    GeneratedDraft,
+    GeneratedEvaluation,
+    GeneratedEvaluationInput,
+    evaluate,
+    sign_draft,
+    verified_quote,
+)
 from app.generator import (
     CardGenerator,
     GeneratorError,
@@ -21,7 +31,7 @@ from app.generator import (
 )
 from app.learning import LearningSummary, summarize_learning
 from app.listening import AudioUnavailable, SynthesisLimitReached, listening_audio
-from app.models import Card, Deck, ErrorLog, Review, Source
+from app.models import Card, Deck, ErrorLog, GeneratedApproval, Review, Source
 from app.pronunciation import MAX_BYTES, MEDIA_TYPES, TTL, comparison, recordings
 from app.remediation import STAR_PREFIX, build_remediation_draft
 from app.schemas import (
@@ -164,39 +174,89 @@ def due_cards(
     ).all()
 
 
-# Register this static path before /cards/{card_id}.
-@app.post("/cards/generate", response_model=list[CardOut], status_code=201)
-def generate_cards(payload: GenerateInput, db: DB, generator: Generator, clock: Clock):
-    require(db, Deck, payload.deck_id)
-    # Release the read transaction and pooled connection before the outbound call.
+# Register static paths before /cards/{card_id}.
+@app.post("/cards/generate", response_model=list[GeneratedDraft], status_code=200)
+def generate_cards(payload: GenerateInput, db: DB, generator: Generator):
+    incarnation = require(db, Deck, payload.deck_id).incarnation
     db.rollback()
     generated = generator.generate(payload.text, payload.max_cards)
     if not generated:
         raise GeneratorUpstreamError("Generator returned no cards.")
-    today = normalize_utc(clock()).date()
-    # Validate provider output before any rows are persisted.
+    if (
+        incarnation is None
+        or db.scalar(select(Deck.incarnation).where(Deck.id == payload.deck_id)) != incarnation
+    ):
+        raise HTTPException(404, "Deck not found")
     try:
         cards = [
-            Card(
-                **CardInput(
-                    deck_id=payload.deck_id, front=c.front, back=c.back, kind=c.kind
-                ).model_dump(),
-                due_date=today,
-            )
-            for c in generated[: payload.max_cards]
+            CardInput(deck_id=payload.deck_id, front=card.front, back=card.back, kind=card.kind)
+            for card in generated[: payload.max_cards]
         ]
     except ValidationError as exc:
         raise GeneratorUpstreamError("Generator returned invalid card output.") from exc
-    require(db, Deck, payload.deck_id)
-    db.add_all(cards)
-    try:
-        db.commit()
-    except IntegrityError as exc:
-        db.rollback()
-        raise HTTPException(404, "Deck not found") from exc
+    drafts = []
     for card in cards:
-        db.refresh(card)
-    return cards
+        draft_id = uuid4()
+        drafts.append(
+            GeneratedDraft(
+                deck_id=card.deck_id,
+                draft_id=draft_id,
+                draft_token=sign_draft(incarnation, draft_id, payload.text),
+                front=card.front,
+                back=card.back,
+                kind=card.kind,
+            )
+        )
+    return drafts
+
+
+@app.post("/cards/generate/evaluate", response_model=GeneratedEvaluation)
+def evaluate_generated_card(payload: GeneratedEvaluationInput):
+    return evaluate(payload)
+
+
+@app.post("/cards/generate/approve", response_model=CardOut, status_code=201)
+def approve_generated_card(payload: GeneratedApprovalInput, db: DB, clock: Clock):
+    if not all(payload.confirmation.model_dump().values()):
+        raise HTTPException(422, "All four human checks must be confirmed")
+    if (
+        not verified_quote(payload.source_text, payload.quote)
+        or payload.back.encode() not in payload.quote.encode()
+    ):
+        raise HTTPException(422, "Select an exact source quote containing the answer")
+    deck_id = payload.deck_id
+    draft_id = payload.draft_id.hex
+    receipt = GeneratedApproval(draft_id=draft_id, deck_id=deck_id)
+    try:
+        db.add(receipt)
+        # The insert acquires SQLite's write lock or PostgreSQL's FK lock on the deck.
+        db.flush()
+        incarnation = db.scalar(select(Deck.incarnation).where(Deck.id == deck_id))
+        if incarnation is None or not compare_digest(
+            payload.draft_token, sign_draft(incarnation, payload.draft_id, payload.source_text)
+        ):
+            raise HTTPException(404, "Draft does not match this deck and source")
+        card = Card(
+            **payload.model_dump(
+                exclude={"draft_id", "draft_token", "source_text", "quote", "confirmation"}
+            ),
+            due_date=normalize_utc(clock()).date(),
+        )
+        db.add(card)
+        db.flush()
+        result = CardOut.model_validate(card)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        if db.get(GeneratedApproval, draft_id) is not None:
+            raise HTTPException(409, "Draft was already approved") from None
+        if db.get(Deck, deck_id) is None:
+            raise HTTPException(404, "Deck not found") from None
+        raise
+    except Exception:
+        db.rollback()
+        raise
+    return result
 
 
 @app.post("/cards", response_model=CardOut, status_code=201)

@@ -15,7 +15,7 @@ from app.models import Base
 def db_engine():
     url = os.getenv("TEST_DATABASE_URL", "sqlite://")
     options = {"connect_args": {"check_same_thread": False}, "poolclass": StaticPool}
-    engine = create_engine(url, **(options if url.startswith("sqlite") else {}))
+    engine = create_engine(url, **(options if url == "sqlite://" else {}))
     if url.startswith("sqlite"):
 
         @event.listens_for(engine, "connect")
