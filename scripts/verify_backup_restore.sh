@@ -65,51 +65,61 @@ compose_dst() {
   run_compose "$DST_PROJECT" "$DST_PORT" "$@"
 }
 
-resolve_verified_db_volume() {
+validate_db_volumes() {
   local project="$1"
   local rendered_json="$2"
   "$PYTHON_BIN" -c '
 import json, sys
 project = sys.argv[1]
-expected = f"{project}_postgres_data"
+expected = {
+    "postgres_data": "/var/lib/postgresql/data",
+    "postgres_socket": "/var/run/postgresql",
+}
 cfg = json.load(sys.stdin)
 name = cfg.get("name")
 if name != project:
     sys.exit(f"Rendered project name {name!r} does not match {project!r}.")
 db_mounts = (cfg.get("services") or {}).get("db", {}).get("volumes") or []
-if len(db_mounts) != 1 or db_mounts[0].get("type") != "volume" or db_mounts[0].get("source") != "postgres_data":
+mounts = {(mount.get("type"), mount.get("source"), mount.get("target")) for mount in db_mounts}
+if len(db_mounts) != len(expected) or mounts != {
+    ("volume", source, target) for source, target in expected.items()
+}:
     sys.exit(f"Unexpected db volume mounts in rendered Compose config: {db_mounts!r}")
-vol = (cfg.get("volumes") or {}).get("postgres_data")
-if not isinstance(vol, dict) or vol.get("external"):
-    sys.exit(f"Refusing missing or external postgres_data volume definition: {vol!r}")
-resolved = vol.get("name")
-if resolved != expected:
-    sys.exit(f"Refusing non-project postgres_data volume name {resolved!r} (expected {expected!r}).")
-print(resolved)
+volumes = cfg.get("volumes") or {}
+if volumes.keys() != expected.keys():
+    sys.exit("Unexpected Compose volume definitions for backup/restore.")
+for source in expected:
+    vol = volumes[source]
+    if (
+        not isinstance(vol, dict)
+        or vol.get("external")
+        or vol.get("driver") not in (None, "local")
+        or vol.get("driver_opts")
+    ):
+        sys.exit(f"Refusing invalid {source} volume definition: {vol!r}")
+    resolved = vol.get("name")
+    expected_name = f"{project}_{source}"
+    if resolved != expected_name:
+        sys.exit(f"Refusing non-project {source} volume name {resolved!r} (expected {expected_name!r}).")
 ' "$project" <<<"$rendered_json"
 }
 
 assert_fresh_project() {
   local project="$1"
   local host_port="$2"
-  local rendered_json resolved_vol exact_vol containers volumes_by_name volumes_by_label networks
+  local rendered_json containers volumes_by_name volumes_by_label networks
   if [[ "$project" != techcards-backup-src-?* && "$project" != techcards-backup-dst-?* ]]; then
     echo "Refusing unexpected Compose project name '${project}'." >&2
     exit 1
   fi
   rendered_json="$(run_compose "$project" "$host_port" config --format json)"
-  resolved_vol="$(resolve_verified_db_volume "$project" "$rendered_json")"
-  if [[ "$resolved_vol" != "${project}_postgres_data" ]]; then
-    echo "Refusing unexpected resolved volume '${resolved_vol}' for project '${project}'." >&2
-    exit 1
-  fi
-  exact_vol="$(docker volume ls -q --filter "name=^${resolved_vol}$")"
+  validate_db_volumes "$project" "$rendered_json"
   containers="$(docker ps -aq --filter "label=com.docker.compose.project=${project}")"
   volumes_by_name="$(docker volume ls -q --filter "name=^${project}_")"
   volumes_by_label="$(docker volume ls -q --filter "label=com.docker.compose.project=${project}")"
   networks="$(docker network ls -q --filter "label=com.docker.compose.project=${project}")"
-  if [[ -n "${exact_vol}${containers}${volumes_by_name}${volumes_by_label}${networks}" ]]; then
-    echo "Refusing to reuse existing Compose project '${project}' or volume '${resolved_vol}'." >&2
+  if [[ -n "${containers}${volumes_by_name}${volumes_by_label}${networks}" ]]; then
+    echo "Refusing to reuse existing Compose project '${project}' or its volumes." >&2
     exit 1
   fi
 }
