@@ -86,3 +86,23 @@ a limit of 32 clips per worker. Use one worker if you need to replay across
 requests. Changing the reference, deck, or kind, or deleting the card, makes
 its prior clips inaccessible. Superseded bytes expire from memory or are
 evicted. Restarting the worker clears its recordings.
+
+## Generated draft grounding
+
+`POST /cards/generate/evaluate` checks a draft against the supplied `source_text`.
+Send `front`, `back` and optionally `kind`, `explanation` and `accepted_answers`.
+The response lists findings by field and code. Edit the draft and submit it
+again to check the revised wording. The check takes no deck ID and creates no
+study material.
+
+- `unsupported_metric` flags numeric values absent from the source. Grouped
+  thousands are compared as whole numbers, including the currency or percent
+  marker when present.
+- `unsupported_claim` flags recognized first-person achievement statements
+  that lack a matching source sentence. Paraphrases may need human review.
+- `unresolved_placeholder` flags bracketed blanks, including blanks in notes
+  and alternate answers. The built-in interview practice template may keep its
+  `[task]` blank in the main answer.
+
+An empty findings list means these checks found no issue. Review answer
+relevance, technical accuracy and what each number measures before saving.

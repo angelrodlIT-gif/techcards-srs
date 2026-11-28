@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session, contains_eager, joinedload, selectinload
 from starlette.concurrency import run_in_threadpool
 
 from app.db import get_db
+from app.evaluation import DraftEvaluation, DraftEvaluationInput, evaluate_draft
 from app.generator import (
     CardGenerator,
     GeneratorError,
@@ -162,6 +163,11 @@ def due_cards(
         .offset(offset)
         .limit(limit)
     ).all()
+
+
+@app.post("/cards/generate/evaluate", response_model=DraftEvaluation)
+def evaluate_generated_card(payload: DraftEvaluationInput):
+    return evaluate_draft(payload)
 
 
 # Register this static path before /cards/{card_id}.
