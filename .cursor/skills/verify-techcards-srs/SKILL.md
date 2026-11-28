@@ -92,7 +92,7 @@ DECK_ID="$(.cursor/skills/verify-techcards-srs/scripts/control-techcards.sh req 
 ```
 
 Stable handles to use across all journeys:
-- HTTP route paths: `/health`, `/docs`, `/openapi.json`, `/decks`, `/decks/{deck_id}`, `/decks/{deck_id}/due`, `/cards`, `/cards/{card_id}`, `/cards/generate`, `/reviews`.
+- HTTP route paths: `/health`, `/docs`, `/openapi.json`, `/decks`, `/decks/{deck_id}`, `/decks/{deck_id}/due`, `/cards`, `/cards/{card_id}`, `/cards/generate`, `/cards/generate/evaluate`, `/cards/generate/approve`, `/reviews`.
 - JSON fields: `id`, `name`, `description`, `deck_id`, `front`, `back`, `kind`, `repetitions`, `interval_days`, `ease_factor`, `due_date`, `card_id`, `quality`, `reviewed_at`.
 - PostgreSQL tables: `decks`, `cards`, `reviews`, `alembic_version`.
 

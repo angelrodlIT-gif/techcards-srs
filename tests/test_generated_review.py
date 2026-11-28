@@ -1,7 +1,9 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import event
 from sqlalchemy.pool import StaticPool
 
 from app.db import get_db
@@ -16,6 +18,12 @@ from app.main import app
             "Network ACLs are stateless.",
             "AWS security groups are stateful. Network ACLs are stateless.",
             id="irrelevant-acl",
+        ),
+        pytest.param(
+            "Which control is stateful?",
+            "Network ACLs are stateless.",
+            "Security groups are stateful. Network ACLs are stateless.",
+            id="stateless-acl",
         ),
         pytest.param(
             "Which AWS control is stateful?",
@@ -47,7 +55,24 @@ from app.main import app
             "I migrated 10 AWS services. I never migrated 5 AWS services.",
             id="negation",
         ),
-        pytest.param("What was the metric?", "٢١٧٠%.", "١١٧٠%.", id="unicode-digit"),
+        pytest.param(
+            "How many AWS services did you migrate?",
+            "I migrated ٢١٧٠ AWS services.",
+            "I migrated ١١٧٠ AWS services.",
+            id="unicode-digit",
+        ),
+        pytest.param(
+            "How many AWS services did you migrate?",
+            "I migrated 5 AWS services.",
+            "I migrated 5 AWS services. I migrated 5 AWS services to GCP.",
+            id="ambiguous-equal-counts",
+        ),
+        pytest.param(
+            "Which AWS control is stateful?",
+            "Security groups are stateful.",
+            "This is a false statement: Security groups are stateful.",
+            id="embedded-quote",
+        ),
         pytest.param(
             "What was the metric?", "2 170%.", "1 170% at first. 2 later.", id="space-grouping"
         ),
@@ -67,15 +92,19 @@ from app.main import app
 )
 def test_uncertain_draft_cannot_enter_due_queue(client, front, back, source):
     # Preserve short excerpts exactly as part of a valid generation input.
-    source = f"Excerpt: {source}"
+    if len(source) < 10:
+        source = f"Excerpt: {source}"
     payload = draft_payload(client, front, back, source)
-    payload.pop("confirmation")
-    payload["accepted_answers"] = ["", "OK", "OK", "[task]"]
     evaluation = client.post("/cards/generate/evaluate", json=payload)
     assert evaluation.status_code == 200
     assert evaluation.json()["status"] == "needs_human_review"
-    assert evaluation.json()["alternative_answer_indices"] == [1, 2, 3]
-    assert client.post("/cards/generate/approve", json=payload).status_code == 422
+    assert evaluation.json()["evaluation_id"] is None
+    response = client.post(
+        "/cards/generate/approve",
+        json={**payload, "evaluation_id": "0" * 64},
+    )
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Evaluate the exact draft and source before approving"}
     assert client.get(f"/decks/{payload['deck_id']}/due").json() == []
 
 
@@ -99,9 +128,20 @@ def draft_payload(client, front, back, source):
         "front": front,
         "back": back,
         "source_text": source,
-        "quote": source,
+        "quote": back
+        if back.endswith(".") and back in source
+        else source.split(". ", 1)[0].rstrip(".") + ".",
         "confirmation": CONFIRMATION.copy(),
     }
+
+
+def add_evaluation(client, payload):
+    response = client.post("/cards/generate/evaluate", json=payload)
+    assert response.status_code == 200
+    result = response.json()
+    assert result["answer_in_quote"]
+    assert result["evaluation_id"]
+    payload["evaluation_id"] = result["evaluation_id"]
 
 
 @pytest.mark.parametrize(
@@ -126,13 +166,19 @@ def draft_payload(client, front, back, source):
             id="interview",
         ),
         pytest.param(
+            "How many AWS services did you migrate?",
+            "I migrated ١٠ AWS services.",
+            "I migrated ١٠ AWS services.",
+            id="unicode-count",
+        ),
+        pytest.param(
             "How much did you save?", "I saved $50,000.", "I saved $50,000.", id="exact-metric"
         ),
     ],
 )
 def test_reviewed_fixture_is_due_once(client, front, back, source):
     payload = draft_payload(client, front, back, source)
-    assert client.post("/cards/generate/evaluate", json=payload).json()["answer_in_quote"]
+    add_evaluation(client, payload)
     for check in CONFIRMATION:
         incomplete = {**CONFIRMATION, check: False}
         assert (
@@ -168,6 +214,7 @@ def test_evaluation_has_no_database_dependency(client):
     )
     assert response.json() == {
         "status": "needs_human_review",
+        "evaluation_id": None,
         "quote_verified": False,
         "answer_in_quote": False,
         "alternative_answer_indices": [1, 2, 3],
@@ -178,13 +225,17 @@ def test_approval_rejects_missing_evidence_and_draft_tampering(client):
     payload = draft_payload(
         client, "Which control is stateful?", "Security groups", "Security groups are stateful."
     )
+    add_evaluation(client, payload)
     for edits in ({"quote": "SECURITY GROUPS"}, {"back": "Network ACLs"}):
         assert client.post("/cards/generate/approve", json={**payload, **edits}).status_code == 422
     for edits in (
-        {"source_text": "Security groups are stateful. Altered context."},
+        {"source_text": "Security groups are stateful. Network ACLs are stateless."},
         {"draft_id": str(uuid4())},
     ):
-        assert client.post("/cards/generate/approve", json={**payload, **edits}).status_code == 404
+        edited = {**payload, **edits}
+        assert client.post("/cards/generate/approve", json=edited).status_code == 422
+        add_evaluation(client, edited)
+        assert client.post("/cards/generate/approve", json=edited).status_code == 404
     assert client.get(f"/decks/{payload['deck_id']}/due").json() == []
 
 
@@ -194,6 +245,7 @@ def test_recreated_sqlite_deck_rejects_stale_draft(client, db_engine):
     payload = draft_payload(
         client, "Which control is stateful?", "Security groups", "Security groups are stateful."
     )
+    add_evaluation(client, payload)
     deck_id = payload["deck_id"]
     assert client.delete(f"/decks/{deck_id}").status_code == 204
     assert client.post("/decks", json={"name": "Replacement"}).json()["id"] == deck_id
@@ -207,9 +259,74 @@ def test_concurrent_approval_uses_one_receipt(client, db_engine):
     payload = draft_payload(
         client, "Which control is stateful?", "Security groups", "Security groups are stateful."
     )
+    add_evaluation(client, payload)
     with ThreadPoolExecutor(max_workers=2) as executor:
         responses = list(
             executor.map(lambda _: client.post("/cards/generate/approve", json=payload), range(2))
         )
     assert sorted(response.status_code for response in responses) == [201, 409]
     assert len(client.get(f"/decks/{payload['deck_id']}/due").json()) == 1
+
+
+def test_approval_requires_evaluation_of_exact_edits(client):
+    payload = draft_payload(
+        client, "Which control is stateful?", "Security groups", "Security groups are stateful."
+    )
+    assert client.post("/cards/generate/approve", json=payload).status_code == 422
+    add_evaluation(client, payload)
+    for edits in ({"front": "Which AWS control is stateful?"}, {"source_label": "Edited label"}):
+        edited = {**payload, **edits}
+        assert client.post("/cards/generate/approve", json=edited).status_code == 422
+    assert client.get(f"/decks/{payload['deck_id']}/due").json() == []
+    add_evaluation(client, edited)
+    assert client.post("/cards/generate/approve", json=edited).status_code == 201
+
+
+@pytest.mark.parametrize("path", ["evaluate", "approve"])
+@pytest.mark.parametrize("chunked", [False, True])
+def test_generated_review_rejects_oversized_body_before_parsing(client, path, chunked):
+    payload = draft_payload(
+        client, "Which control is stateful?", "Security groups", "Security groups are stateful."
+    )
+    add_evaluation(client, payload)
+    body = json.dumps({**payload, "extra": "x" * (3 * 1024 * 1024)}).encode()
+    content = (body[i : i + 65536] for i in range(0, len(body), 65536)) if chunked else body
+    response = client.post(
+        f"/cards/generate/{path}", content=content, headers={"Content-Type": "application/json"}
+    )
+    assert response.status_code == 413
+    if chunked:
+        assert response.request.headers["transfer-encoding"] == "chunked"
+    else:
+        assert int(response.request.headers["content-length"]) == len(body)
+    assert client.get(f"/decks/{payload['deck_id']}/due").json() == []
+
+
+def test_approval_write_failure_is_sanitized(client, db_engine, caplog):
+    payload = draft_payload(
+        client, "Which control is stateful?", "Security groups", "Security groups are stateful."
+    )
+    add_evaluation(client, payload)
+    marker = "PRIVATE_REJECTED_DRAFT"
+    with db_engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TABLE rejected_draft (value TEXT CHECK (length(value) = 0))"
+        )
+
+    def fail_card_write(connection, cursor, statement, parameters, context, executemany):
+        if statement.startswith("INSERT INTO cards"):
+            parameter = "?" if db_engine.dialect.name == "sqlite" else "%s"
+            cursor.execute(f"INSERT INTO rejected_draft VALUES ({parameter})", (marker,))
+
+    event.listen(db_engine, "before_cursor_execute", fail_card_write)
+    try:
+        response = client.post("/cards/generate/approve", json=payload)
+        assert response.status_code == 500
+        assert response.json() == {"detail": "Database operation failed"}
+        assert marker not in response.text + caplog.text
+        assert client.get(f"/decks/{payload['deck_id']}/due").json() == []
+    finally:
+        event.remove(db_engine, "before_cursor_execute", fail_card_write)
+        with db_engine.begin() as connection:
+            connection.exec_driver_sql("DROP TABLE rejected_draft")
+    assert client.post("/cards/generate/approve", json=payload).status_code == 201

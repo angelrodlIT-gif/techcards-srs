@@ -1175,7 +1175,7 @@ import json, pathlib, sys
 doc = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 info = doc.get("info", {})
 paths = set(doc.get("paths", {}).keys())
-required = {"/health", "/decks", "/decks/{deck_id}", "/decks/{deck_id}/due", "/cards", "/cards/{card_id}", "/cards/generate", "/reviews"}
+required = {"/health", "/decks", "/decks/{deck_id}", "/decks/{deck_id}/due", "/cards", "/cards/{card_id}", "/cards/generate", "/cards/generate/evaluate", "/cards/generate/approve", "/reviews"}
 if info.get("title") != "TechCards SRS" or not required.issubset(paths):
     sys.exit(1)
 print(f"title={info.get('title')!r} version={info.get('version')!r} routes={len(paths)}")

@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime
@@ -5,11 +6,11 @@ from hmac import compare_digest
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from sqlalchemy import select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, contains_eager, joinedload, selectinload
 from starlette.concurrency import run_in_threadpool
 
@@ -20,8 +21,8 @@ from app.generated_review import (
     GeneratedEvaluation,
     GeneratedEvaluationInput,
     evaluate,
+    matches_evaluation,
     sign_draft,
-    verified_quote,
 )
 from app.generator import (
     CardGenerator,
@@ -34,6 +35,7 @@ from app.listening import AudioUnavailable, SynthesisLimitReached, listening_aud
 from app.models import Card, Deck, ErrorLog, GeneratedApproval, Review, Source
 from app.pronunciation import MAX_BYTES, MEDIA_TYPES, TTL, comparison, recordings
 from app.remediation import STAR_PREFIX, build_remediation_draft
+from app.review_body import BoundedReviewRoute
 from app.schemas import (
     MAX_LISTENING_CHARS,
     CardInput,
@@ -104,6 +106,16 @@ Clock = Annotated[Callable[[], datetime], Depends(get_clock)]
 @app.exception_handler(GeneratorError)
 def handle_generator_error(_request: Request, exc: GeneratorError) -> JSONResponse:
     return JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})
+
+
+def database_failure() -> JSONResponse:
+    logging.getLogger(__name__).error("Database operation failed")
+    return JSONResponse(status_code=500, content={"detail": "Database operation failed"})
+
+
+@app.exception_handler(DBAPIError)
+def handle_database_error(_request: Request, _exc: DBAPIError) -> JSONResponse:
+    return database_failure()
 
 
 def require(db: Session, model, identifier: int):
@@ -210,20 +222,20 @@ def generate_cards(payload: GenerateInput, db: DB, generator: Generator):
     return drafts
 
 
-@app.post("/cards/generate/evaluate", response_model=GeneratedEvaluation)
+review_router = APIRouter(prefix="/cards/generate", route_class=BoundedReviewRoute)
+
+
+@review_router.post("/evaluate", response_model=GeneratedEvaluation)
 def evaluate_generated_card(payload: GeneratedEvaluationInput):
     return evaluate(payload)
 
 
-@app.post("/cards/generate/approve", response_model=CardOut, status_code=201)
+@review_router.post("/approve", response_model=CardOut, status_code=201)
 def approve_generated_card(payload: GeneratedApprovalInput, db: DB, clock: Clock):
     if not all(payload.confirmation.model_dump().values()):
         raise HTTPException(422, "All four human checks must be confirmed")
-    if (
-        not verified_quote(payload.source_text, payload.quote)
-        or payload.back.encode() not in payload.quote.encode()
-    ):
-        raise HTTPException(422, "Select an exact source quote containing the answer")
+    if not matches_evaluation(payload):
+        raise HTTPException(422, "Evaluate the exact draft and source before approving")
     deck_id = payload.deck_id
     draft_id = payload.draft_id.hex
     receipt = GeneratedApproval(draft_id=draft_id, deck_id=deck_id)
@@ -237,9 +249,7 @@ def approve_generated_card(payload: GeneratedApprovalInput, db: DB, clock: Clock
         ):
             raise HTTPException(404, "Draft does not match this deck and source")
         card = Card(
-            **payload.model_dump(
-                exclude={"draft_id", "draft_token", "source_text", "quote", "confirmation"}
-            ),
+            **payload.card_fields(),
             due_date=normalize_utc(clock()).date(),
         )
         db.add(card)
@@ -252,11 +262,17 @@ def approve_generated_card(payload: GeneratedApprovalInput, db: DB, clock: Clock
             raise HTTPException(409, "Draft was already approved") from None
         if db.get(Deck, deck_id) is None:
             raise HTTPException(404, "Deck not found") from None
-        raise
+        return database_failure()
+    except SQLAlchemyError:
+        db.rollback()
+        return database_failure()
     except Exception:
         db.rollback()
         raise
     return result
+
+
+app.include_router(review_router)
 
 
 @app.post("/cards", response_model=CardOut, status_code=201)

@@ -14,30 +14,38 @@
    `draft_token`, and status `needs_human_review`. Keep the source text
    and the draft token until review is complete.
 2. Edit the prompt and answer, then call `POST /cards/generate/evaluate`
-   with `front`, `back`, `kind`, `source_text`, and the selected `quote`.
-   The response shows whether the quote matches the source and contains
-   the answer. Optional `accepted_answers` retain their original indices
-   in the list of nonblank alternatives to inspect. The evaluation leaves
-   every draft in `needs_human_review`.
-3. Check that the English is useful for practice, the technical content
-   is accurate, the prompt has an unambiguous answer, and the quoted
-   passage supports the answer and any explanations or alternatives.
-   If any check fails, edit the draft or discard it.
-4. Send the edited draft, original `source_text`, exact `quote`, and
-   `"confirmation": {"english_usefulness":true,"technical_accuracy":true,"unambiguous":true,"source_grounding":true}`
-   to `POST /cards/generate/approve`. Approval records the confirmation and
-   creates one due card in the same transaction. An incomplete confirmation
-   or unsupported quote returns `422`, a mismatched draft or source returns
-   `404`, and replaying an approved draft returns `409`.
+   with the edited draft, original `source_text`, and a complete sentence as
+   the selected `quote`. The response shows whether the quote matches the source
+   and contains the answer. It reports the original indices of nonblank
+   `accepted_answers`. All drafts remain in `needs_human_review`.
+3. Review the English usefulness, technical accuracy, ambiguity and grounding.
+   An `evaluation_id` means the server recognized the question and evidence.
+   A null ID means approval is unavailable for that draft. Edit the draft and
+   evaluate again, or discard it.
+4. Send the same evaluated draft, source, quote, and `evaluation_id` to
+   `POST /cards/generate/approve` with
+   `"confirmation": {"english_usefulness":true,"technical_accuracy":true,"unambiguous":true,"source_grounding":true}`.
+   After any edit, run evaluation again. Approval writes the card and its
+   approval receipt in one transaction.
 
-There are zero automatic approvals. Unicode normalization helps identify
-blank text, while evidence must match the original UTF-8 text exactly.
-A matching quote can still answer a different question. The reviewer must
-check relevance, including the entity, actor, negation, and metric.
+The server recognizes a limited set of complete question and source forms
+for AWS VPC statefulness, the vacancy fixture, and first-person migration
+counts and dollar savings. Unknown statements, multiple counts for the same actor and provider, optional
+explanations and nonblank alternative answers are ineligible for approval.
+Evidence must match the original UTF-8 text. NFKC, case folding and decimal
+digit normalization are used only for comparing supported statement forms.
+
+Approval returns `422` for missing confirmation or an invalid evaluation ID,
+`404` for a draft that no longer matches its deck, and `409` for replay.
+Both review routes reject bodies over 2 MiB with `413`. Evaluation IDs are
+process-local. Use a single API worker and re-evaluate after a restart.
+Draft tokens have no time limit because approval always requires a current
+evaluation and a live matching deck. Each approved draft is consumed once.
 
 Use the offline mock and local PostgreSQL for private interview material.
 Generation and evaluation store no input text. Approval stores the edited
-card and a receipt, without storing the original passage separately.
+card and an approval receipt. Manual card creation and the separate source
+and error approval flows are outside generated-card review.
 
 ### Observations from the reviewed fixtures
 
