@@ -31,13 +31,12 @@ def direct_host(client):
 
 @pytest.mark.parametrize("change", ["edit", "recreate", "none"])
 def test_upload_revalidates_after_streaming(client, db_engine, monkeypatch, change):
-    if change == "recreate" and db_engine.dialect.name != "sqlite":
-        pytest.skip("Tests SQLite row ID reuse")
     deck = client.post("/decks", json={"name": "Practice"}).json()
     payload = {"deck_id": deck["id"], "front": "Repeat", "back": "Deploy the service"}
     card = client.post("/cards", json=payload).json()
     recording = f"/study/{card['id']}/pronunciation/recording"
     card_url = f"/cards/{card['id']}"
+    current_recording = recording
     paused, resume = Semaphore(0), Event()
     connections = set()
 
@@ -87,14 +86,21 @@ def test_upload_revalidates_after_streaming(client, db_engine, monkeypatch, chan
                     )
                 else:
                     assert client.delete(card_url).status_code == 204
-                    assert client.post("/cards", json=payload).json()["id"] == card["id"]
-                assert client.post(recording, content=b"new", headers=HEADERS).status_code == 201
+                    replacement = client.post("/cards", json=payload).json()
+                    assert replacement["id"] > card["id"]
+                    current_recording = f"/study/{replacement['id']}/pronunciation/recording"
+                assert (
+                    client.post(current_recording, content=b"new", headers=HEADERS).status_code
+                    == 201
+                )
         finally:
             resume.set()
         if change == "none":
             assert all(peer.result(timeout=5).status_code == 201 for peer in peers)
-        assert old.result(timeout=5).status_code == (201 if change == "none" else 409)
-    assert client.get(recording).content == (b"old" if change == "none" else b"new")
+        assert (
+            old.result(timeout=5).status_code == {"none": 201, "edit": 409, "recreate": 404}[change]
+        )
+    assert client.get(current_recording).content == (b"old" if change == "none" else b"new")
 
 
 def test_recording_controls_and_transcript_fallback(client):
@@ -160,12 +166,10 @@ def test_edit_preserves_upload_completed_after_reference_commit(client, monkeypa
     assert client.get(recording).content == b"valid"
 
 
-def test_stale_upload_cannot_evict_recreated_cards_recording(client, db_engine, monkeypatch):
+def test_stale_upload_cannot_evict_recreated_cards_recording(client, monkeypatch):
     import app.main as api
     from app.pronunciation import MAX_CLIPS
 
-    if db_engine.dialect.name != "sqlite":
-        pytest.skip("Tests SQLite row ID reuse")
     deck = client.post("/decks", json={"name": "Practice"}).json()
     payload = {"deck_id": deck["id"], "front": "Repeat", "back": "Reference"}
     card = client.post("/cards", json=payload).json()
@@ -191,9 +195,13 @@ def test_stale_upload_cannot_evict_recreated_cards_recording(client, db_engine, 
         try:
             assert validated.wait(5)
             assert client.delete(card_url).status_code == 204
-            assert client.post("/cards", json=payload).json()["id"] == card["id"]
-            assert client.post(recording, content=b"new", headers=HEADERS).status_code == 201
-            assert client.get(recording).content == b"new"
+            replacement = client.post("/cards", json=payload).json()
+            assert replacement["id"] > card["id"]
+            current_recording = f"/study/{replacement['id']}/pronunciation/recording"
+            assert (
+                client.post(current_recording, content=b"new", headers=HEADERS).status_code == 201
+            )
+            assert client.get(current_recording).content == b"new"
             for _ in range(MAX_CLIPS - 1):
                 other = client.post("/cards", json=payload).json()
                 path = f"/study/{other['id']}/pronunciation/recording"
@@ -201,5 +209,5 @@ def test_stale_upload_cannot_evict_recreated_cards_recording(client, db_engine, 
         finally:
             resume.set()
         rejected = stale.result(timeout=5)
-    replay = client.get(recording)
+    replay = client.get(current_recording)
     assert (rejected.status_code, replay.status_code, replay.content) == (409, 200, b"new")

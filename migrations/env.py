@@ -14,9 +14,15 @@ def run_migrations():
     else:
         engine = create_engine(url)
         with engine.connect() as connection:
+            if connection.dialect.name == "sqlite":
+                # Batch table rebuilds need foreign keys off and an atomic write transaction.
+                connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
             context.configure(connection=connection, target_metadata=Base.metadata)
             with context.begin_transaction():
                 context.run_migrations()
+            if connection.in_transaction():
+                connection.commit()
         engine.dispose()
 
 

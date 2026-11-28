@@ -1,0 +1,43 @@
+# Personal data controls
+
+Use these endpoints on the local API with a trusted client. An export contains
+private text. Store it with the same access controls as a database backup.
+
+- `GET /personal-data/export` downloads a consistent JSON snapshot of decks,
+  cards, reviews, error logs and sources. It excludes audio, credentials and
+  service configuration. Use a database backup for restoration.
+- `DELETE /personal-data/{collection}/{id}` accepts a row ID from the snapshot.
+  A deck removes its linked cards. A source or error log removes cards with
+  verified approval provenance. Removing a card removes its reviews and its
+  current local recording. A missing row returns 404.
+- `POST /personal-data/retention` deletes matching rows immediately. Send
+  `collection` as `reviews` or `error_logs` and `before` as an ISO 8601
+  timestamp with a timezone. The cutoff is exclusive. Error logs without a
+  known creation date require individual deletion. Retention uses the same
+  derivative deletion rules as individual personal-data deletion.
+
+## SQLite upgrade and restoration
+
+Take a database backup before upgrading to 0007. Stop old application processes
+during the upgrade. SQLite allocates IDs above the highest known ID or
+historical foreign-key reference. PostgreSQL already uses sequences. Saved IDs
+are safe within the database history that produced them. Discard saved selectors
+from before 0007 and after a point-in-time restore or database replacement.
+
+Pre-0007 SQLite could reuse an ID and leave an orphaned or misattributed
+relationship. Migration 0007 preserves all rows, keeps the original references
+in the exported `legacy_deck_id` and `legacy_card_id` fields, and clears the
+unverified active links. A deck or card deletion cannot cascade along those
+historical references. Review the references manually. Use the card update
+endpoint to assign a deck once you verify the association. The downgrade
+requires restoring the pre-upgrade backup when detached history is present.
+
+## Lock order
+
+PostgreSQL takes transaction advisory lock 1626040207 before reading or
+locking rows for related writes. SQLite uses BEGIN IMMEDIATE at the same
+boundary. Deck, card, draft mutations, personal deletion and retention share that order. A
+PostgreSQL review or recording write locks one card and acquires no deck or
+error-log locks. Export uses a read
+snapshot across all included collections. Generation releases its connection
+for the outbound call and rechecks the deck under the write lock.

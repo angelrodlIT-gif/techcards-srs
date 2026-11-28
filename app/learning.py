@@ -62,9 +62,9 @@ class LearningSummary(BaseModel):
 def summarize_learning(db: Session, start: date | None, end: date | None) -> LearningSummary:
     # Read both sources in one statement so they describe the same database snapshot.
     rows = db.execute(
-        select(Review.id, Review.card_id, Review.quality, Review.reviewed_at, null()).union_all(
-            select(null(), ErrorLog.card_id, null(), null(), ErrorLog.status)
-        )
+        select(Review.id, Review.card_id, Review.quality, Review.reviewed_at, null())
+        .where(Review.card_id.is_not(None))
+        .union_all(select(null(), ErrorLog.card_id, null(), null(), ErrorLog.status))
     )
     statuses: Counter[str] = Counter()
     approved_cards: set[int] = set()

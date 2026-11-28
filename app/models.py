@@ -11,6 +11,7 @@ class Base(DeclarativeBase):
 
 class Deck(Base):
     __tablename__ = "decks"
+    __table_args__ = {"sqlite_autoincrement": True}
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(120))
     description: Mapped[str] = mapped_column(Text, default="")
@@ -21,9 +22,14 @@ class Card(Base):
     __table_args__ = (
         CheckConstraint("repetitions >= 0 AND interval_days >= 0 AND ease_factor >= 1.3"),
         Index("ix_cards_deck_due", "deck_id", "due_date"),
+        {"sqlite_autoincrement": True},
     )
     id: Mapped[int] = mapped_column(primary_key=True)
-    deck_id: Mapped[int] = mapped_column(ForeignKey("decks.id", ondelete="CASCADE"))
+    legacy_deck_id: Mapped[int | None]
+    source_id: Mapped[int | None] = mapped_column(
+        ForeignKey("sources.id", name="fk_cards_source_id", ondelete="SET NULL"), index=True
+    )
+    deck_id: Mapped[int | None] = mapped_column(ForeignKey("decks.id", ondelete="CASCADE"))
     front: Mapped[str] = mapped_column(Text)
     back: Mapped[str] = mapped_column(Text)
     kind: Mapped[str] = mapped_column(String(30), default="vocabulary")
@@ -48,9 +54,15 @@ class Card(Base):
 
 class Review(Base):
     __tablename__ = "reviews"
-    __table_args__ = (CheckConstraint("quality >= 0 AND quality <= 5"),)
+    __table_args__ = (
+        CheckConstraint("quality >= 0 AND quality <= 5"),
+        {"sqlite_autoincrement": True},
+    )
     id: Mapped[int] = mapped_column(primary_key=True)
-    card_id: Mapped[int] = mapped_column(ForeignKey("cards.id", ondelete="CASCADE"), index=True)
+    legacy_card_id: Mapped[int | None]
+    card_id: Mapped[int | None] = mapped_column(
+        ForeignKey("cards.id", ondelete="CASCADE"), index=True
+    )
     quality: Mapped[int]
     reviewed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     interval_days: Mapped[int]
@@ -70,6 +82,7 @@ class Source(Base):
             postgresql_where=text("normalized_url IS NOT NULL"),
             sqlite_where=text("normalized_url IS NOT NULL"),
         ),
+        {"sqlite_autoincrement": True},
     )
     id: Mapped[int] = mapped_column(primary_key=True)
     label: Mapped[str] = mapped_column(String(255))
@@ -90,8 +103,13 @@ class ErrorLog(Base):
             postgresql_where=text("card_id IS NOT NULL"),
             sqlite_where=text("card_id IS NOT NULL"),
         ),
+        {"sqlite_autoincrement": True},
     )
     id: Mapped[int] = mapped_column(primary_key=True)
+    legacy_card_id: Mapped[int | None]
+    created_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC)
+    )
     attempted: Mapped[str] = mapped_column(Text)
     corrected: Mapped[str] = mapped_column(Text)
     rationale: Mapped[str] = mapped_column(Text)

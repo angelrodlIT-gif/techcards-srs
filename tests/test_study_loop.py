@@ -356,7 +356,7 @@ def test_error_logs_migration_round_trip(tmp_path, monkeypatch):
                     "VALUES (1, 1, 'Q', 'A', 'vocabulary', 'M1', 2, 6, 2.6, '2026-06-10')"
                 )
             )
-        command.upgrade(cfg, "head")
+        command.upgrade(cfg, "0005")
         assert "error_logs" in inspect(engine).get_table_names()
         assert inspect(engine).get_indexes("error_logs")[0]["unique"]
         with engine.connect() as conn:
@@ -373,7 +373,7 @@ def test_error_logs_migration_round_trip(tmp_path, monkeypatch):
             ).one()
             assert tuple(row) == ("Q", "A", 2, 6, 2.6, "2026-06-10")
 
-        command.upgrade(cfg, "head")
+        command.upgrade(cfg, "0005")
         assert "error_logs" in inspect(engine).get_table_names()
     finally:
         engine.dispose()
