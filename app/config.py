@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     generator_base_url: str = DEFAULT_GENERATOR_BASE_URL
     generator_timeout_seconds: Any = DEFAULT_GENERATOR_TIMEOUT_SECONDS
     generator_max_input_chars: Any = DEFAULT_GENERATOR_MAX_INPUT_CHARS
+    interview_compose_db: bool = False
     polly_enabled: bool = False
     polly_region: str = ""
     polly_voice_id: str = ""

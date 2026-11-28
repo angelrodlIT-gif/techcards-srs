@@ -3,13 +3,14 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Barrier, Event
+from uuid import UUID
 
 import pytest
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
-from sqlalchemy import create_engine, event, inspect
+from sqlalchemy import create_engine, event, inspect, select
 from sqlalchemy import text as sa_text
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Session
@@ -30,9 +31,12 @@ from app.models import Base, InterviewSession, InterviewTurn
 
 @pytest.fixture(autouse=True)
 def allow_synthetic_interview_text(monkeypatch, request):
-    if request.node.name != "test_interview_text_storage_requires_consent_and_local_postgres":
+    if request.node.name not in {
+        "test_interview_text_storage_requires_consent_and_local_postgres",
+        "test_remediation_suggest_requires_local_postgres",
+    } and not request.node.name.startswith("test_storage_rejects_effective"):
         monkeypatch.setattr(
-            main_module, "require_local_interview_storage", lambda db, consent: None
+            main_module, "require_local_interview_storage", lambda db, consent=None: None
         )
 
 
@@ -455,10 +459,15 @@ def test_list_filters_pagination_and_delete_cascade(client, db_engine):
     assert client.get("/interviews", params={"limit": 101}).status_code == 422
 
     # Delete cascades to interview_turns.
+    with Session(db_engine) as db:
+        pk = db.scalar(
+            select(InterviewSession.id).where(InterviewSession.public_id == UUID(s1["id"]))
+        )
+        assert pk is not None
     assert client.delete(f"/interviews/{s1['id']}").status_code == 204
     assert client.get(f"/interviews/{s1['id']}").status_code == 404
     with Session(db_engine) as db:
-        remaining = db.query(InterviewTurn).filter(InterviewTurn.session_id == s1["id"]).count()
+        remaining = db.query(InterviewTurn).filter(InterviewTurn.session_id == pk).count()
         assert remaining == 0
 
 
@@ -547,6 +556,7 @@ def test_interviews_migration_round_trip(tmp_path, monkeypatch, backend):
         assert turn_indexes["uq_interview_turns_session_turn"]["unique"]
         command.check(cfg)
 
+        command.downgrade(cfg, "0007")
         with engine.begin() as conn:
             conn.execute(
                 sa_text(
@@ -557,10 +567,23 @@ def test_interviews_migration_round_trip(tmp_path, monkeypatch, backend):
             conn.execute(
                 sa_text(
                     "INSERT INTO interview_turns (id, session_id, turn_index, turn_type, prompt, "
-                    "human_review_status) VALUES (1, 1, 1, 'technical', 'Prompt', 'pending')"
+                    "answer, human_notes, human_review_status) VALUES "
+                    "(1, 1, 1, 'technical', 'Prompt', 'Original answer', 'Original note', 'edited')"
                 )
             )
 
+        command.upgrade(cfg, "head")
+        command.check(cfg)
+        with engine.connect() as conn:
+            for table in ("interview_sessions", "interview_turns"):
+                assert conn.scalar(sa_text(f"SELECT public_id FROM {table}")) is not None
+            assert conn.scalar(sa_text("SELECT source_id FROM interview_sessions")) == 1
+            assert conn.scalar(sa_text("SELECT prompt FROM interview_turns")) == "Prompt"
+            assert conn.execute(
+                sa_text("SELECT answer, human_notes FROM interview_turns")
+            ).one() == ("Original answer", "Original note")
+            assert len(inspect(conn).get_check_constraints("interview_sessions")) == 2
+            assert len(inspect(conn).get_check_constraints("interview_turns")) == 3
         with pytest.raises(RuntimeError, match="interview data"):
             command.downgrade(cfg, "0006")
         with engine.begin() as conn:
@@ -580,6 +603,48 @@ def test_interviews_migration_round_trip(tmp_path, monkeypatch, backend):
             set(inspect(engine).get_table_names())
         )
         command.check(cfg)
+
+        def migration_db():
+            with Session(engine) as session:
+                yield session
+
+        monkeypatch.setitem(app.dependency_overrides, get_db, migration_db)
+        with TestClient(app) as http:
+            original = http.post("/interviews", json={"role": "cloud_support"}).json()
+            old_path = f"/interviews/{original['id']}"
+            stale_turn = f"{old_path}/turns/{original['turns'][0]['id']}"
+            query = sa_text("SELECT id FROM interview_sessions")
+            turn_query = sa_text("SELECT min(id) FROM interview_turns")
+            with engine.connect() as conn:
+                old_pks = (conn.scalar(query), conn.scalar(turn_query))
+                assert old_pks == (1, 1)
+            assert http.delete(old_path).status_code == 204
+            command.downgrade(cfg, "0006")
+            command.upgrade(cfg, "head")
+            replacement = http.post("/interviews", json={"role": "python_backend"}).json()
+            with engine.connect() as conn:
+                assert (conn.scalar(query), conn.scalar(turn_query)) == old_pks
+            assert (
+                http.post(f"{stale_turn}/answer", json={"answer": "Old answer."}).status_code == 404
+            )
+            assert (
+                http.post(
+                    f"{stale_turn}/review", json={"human_review_status": "accepted"}
+                ).status_code
+                == 404
+            )
+            assert http.post(f"{old_path}/complete").status_code == 404
+            assert http.delete(old_path).status_code == 404
+            replacement_path = f"/interviews/{replacement['id']}"
+            old_turn_id = original["turns"][0]["id"]
+            assert (
+                http.post(
+                    f"{replacement_path}/turns/{old_turn_id}/answer", json={"answer": "Old answer."}
+                ).status_code
+                == 404
+            )
+            assert http.get(f"/interviews/{replacement['id']}").json() == replacement
+            assert http.delete(f"/interviews/{replacement['id']}").status_code == 204
     finally:
         engine.dispose()
         monkeypatch.undo()
@@ -644,8 +709,8 @@ def test_delete_interview_locks_session_before_deleting_turns(client, db_engine,
     assert events[0] == "lock_session"
     assert "delete_session" in events
     with Session(db_engine) as db:
-        assert db.get(InterviewSession, sid) is None
-        assert db.query(InterviewTurn).filter(InterviewTurn.session_id == sid).count() == 0
+        assert db.scalar(select(InterviewSession.id)) is None
+        assert db.scalar(select(InterviewTurn.id)) is None
 
 
 def test_get_and_list_interviews_load_turns_in_single_joined_query(client, db_engine):
@@ -877,5 +942,111 @@ def test_deleted_interview_ids_are_never_reissued(concurrent_interview_client):
     original = client.post("/interviews", json={"role": "cloud_support"}).json()
     assert client.delete(f"/interviews/{original['id']}").status_code == 204
     successor = client.post("/interviews", json={"role": "python_backend"}).json()
-    assert successor["id"] > original["id"]
-    assert successor["turns"][0]["id"] > original["turns"][-1]["id"]
+    assert successor["id"] != original["id"]
+    assert {t["id"] for t in successor["turns"]}.isdisjoint(t["id"] for t in original["turns"])
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "host=remote.example",
+        "host=db",
+        "hostaddr=203.0.113.4",
+        "host=localhost,remote.example",
+        "host=localhost&host=remote.example",
+        "service=external",
+        "passfile=/tmp/passfile",
+    ],
+)
+def test_storage_rejects_effective_remote_or_indirect_pg_target(query):
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    engine = create_engine(f"postgresql+psycopg://u@localhost/db?{query}")
+    db = SimpleNamespace(get_bind=lambda: engine, connection=lambda: SimpleNamespace(engine=engine))
+    try:
+        with pytest.raises(HTTPException) as denied:
+            main_module.require_local_interview_storage(db, True)
+        assert denied.value.status_code == 403
+    finally:
+        engine.dispose()
+
+
+def test_storage_rejects_resolved_remote_peer_and_libpq_env(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.db import uses_local_postgres
+
+    engine = create_engine("postgresql+psycopg://u@localhost/db")
+    info = SimpleNamespace(host="localhost", hostaddr="203.0.113.4")
+    driver = SimpleNamespace(info=info)
+    connection = SimpleNamespace(connection=SimpleNamespace(driver_connection=driver))
+    session = SimpleNamespace(get_bind=lambda: engine, connection=lambda: connection)
+    try:
+        assert not uses_local_postgres(session)
+        info.hostaddr = "127.0.0.1"
+        assert uses_local_postgres(session)
+        monkeypatch.setenv("PGHOSTADDR", "203.0.113.4")
+        assert not uses_local_postgres(session)
+    finally:
+        engine.dispose()
+
+
+def test_interview_write_failure_does_not_log_text(client, db_engine, caplog):
+    secret = "Unique confidential answer marker"
+    created = client.post("/interviews", json={"role": "cloud_support"}).json()
+    path = f"/interviews/{created['id']}/turns/{created['turns'][0]['id']}/answer"
+    if db_engine.dialect.name == "postgresql":
+        statements = [
+            "CREATE FUNCTION reject_interview_update() RETURNS trigger LANGUAGE plpgsql "
+            "AS $$ BEGIN RAISE EXCEPTION USING MESSAGE = 'Rejected ' || NEW.answer; END; $$",
+            "CREATE TRIGGER reject_interview_update BEFORE UPDATE ON interview_turns "
+            "FOR EACH ROW EXECUTE FUNCTION reject_interview_update()",
+        ]
+    else:
+        statements = [
+            "CREATE TRIGGER reject_interview_update BEFORE UPDATE ON interview_turns "
+            "BEGIN SELECT RAISE(ABORT, 'Rejected interview update'); END"
+        ]
+    with db_engine.begin() as connection:
+        for statement in statements:
+            connection.exec_driver_sql(statement)
+    try:
+        with caplog.at_level("INFO", logger="sqlalchemy.engine"):
+            with TestClient(app) as failing_client:
+                response = failing_client.post(path, json={"answer": secret})
+        assert response.status_code == 500
+        assert secret not in caplog.text
+        assert response.json() == {"detail": "Unable to persist interview text"}
+        assert client.get(f"/interviews/{created['id']}").json() == created
+    finally:
+        if db_engine.dialect.name == "postgresql":
+            with db_engine.begin() as connection:
+                connection.exec_driver_sql("DROP FUNCTION reject_interview_update() CASCADE")
+
+
+def test_technical_feedback_distinguishes_negation_and_contradiction():
+    evaluator = MockInterviewEvaluator()
+
+    def technical(answer):
+        return evaluator.evaluate(
+            role="cloud_support", turn_index=1, turn_type="technical", prompt="", answer=answer
+        ).technical_accuracy
+
+    assert "logs" in technical("I checked the logs.")
+    assert technical("I checked the logs.") != technical("I never checked the logs.")
+    contradiction = technical("An ALB 504 means the target returned HTTP 504.")
+    assert "did not respond before the timeout" in contradiction
+    assert "Potential contradiction" not in technical(
+        "An ALB 504 does not mean the target returned HTTP 504."
+    )
+    assert "human review" in technical("A proxy might be involved.").lower()
+
+
+def test_remediation_suggest_requires_local_postgres(client, db_engine):
+    if db_engine.dialect.name != "sqlite":
+        pytest.skip("Checks rejection of SQLite storage")
+    response = client.post("/errors/suggest", json={"answer": "Practice answer", "consent": True})
+    assert response.status_code == 403
+    assert client.get("/errors").json() == []

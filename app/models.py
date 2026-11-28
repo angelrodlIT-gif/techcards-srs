@@ -1,5 +1,5 @@
 from datetime import UTC, date, datetime
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy import JSON, CheckConstraint, Date, DateTime, ForeignKey, Index, String, Text, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -110,6 +110,7 @@ class InterviewSession(Base):
         {"sqlite_autoincrement": True},
     )
     id: Mapped[int] = mapped_column(primary_key=True)
+    public_id: Mapped[UUID] = mapped_column(default=uuid4, unique=True)
     role: Mapped[str] = mapped_column(String(30))
     source_id: Mapped[int | None] = mapped_column(
         ForeignKey("sources.id", ondelete="SET NULL"), nullable=True, default=None
@@ -137,6 +138,7 @@ class InterviewTurn(Base):
         {"sqlite_autoincrement": True},
     )
     id: Mapped[int] = mapped_column(primary_key=True)
+    public_id: Mapped[UUID] = mapped_column(default=uuid4, unique=True)
     session_id: Mapped[int] = mapped_column(
         ForeignKey("interview_sessions.id", ondelete="CASCADE"), index=True
     )
@@ -152,3 +154,7 @@ class InterviewTurn(Base):
     human_review_status: Mapped[str] = mapped_column(String(20), default="pending")
     human_notes: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     session: Mapped[InterviewSession] = relationship("InterviewSession", back_populates="turns")
+
+    @property
+    def session_public_id(self) -> UUID:
+        return self.session.public_id

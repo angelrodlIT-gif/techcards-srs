@@ -64,7 +64,8 @@ def upgrade():
 def downgrade():
     connection = op.get_bind()
     if connection.dialect.name == "sqlite":
-        connection.exec_driver_sql("BEGIN IMMEDIATE")
+        if not connection.connection.driver_connection.in_transaction:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
     elif connection.dialect.name == "postgresql":
         connection.exec_driver_sql(
             "LOCK TABLE interview_sessions, interview_turns IN ACCESS EXCLUSIVE MODE"

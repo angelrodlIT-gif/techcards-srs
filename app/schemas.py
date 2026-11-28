@@ -3,6 +3,7 @@ from datetime import UTC, date, datetime
 from ipaddress import IPv6Address
 from typing import Annotated, Literal, Self
 from urllib.parse import urlsplit, urlunsplit
+from uuid import UUID
 
 from pydantic import (
     AfterValidator,
@@ -448,8 +449,8 @@ class InterviewTurnReviewInput(BaseModel):
 
 class InterviewTurnOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
-    id: int
-    session_id: int
+    id: UUID = Field(validation_alias="public_id")
+    session_id: UUID = Field(validation_alias="session_public_id")
     turn_index: int
     turn_type: InterviewTurnType
     prompt: str
@@ -465,7 +466,7 @@ class InterviewTurnOut(BaseModel):
 
 class InterviewSessionOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
-    id: int
+    id: UUID = Field(validation_alias="public_id")
     role: InterviewRole
     source_id: int | None = None
     status: InterviewStatus

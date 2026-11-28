@@ -251,6 +251,73 @@ def _match_case(original: str, replacement: str) -> str:
     return replacement
 
 
+_CLAUSE_BOUNDARY = re.compile(r"[.!?;]+|\b(?:but|however|instead)\b", re.IGNORECASE)
+_NEGATION = re.compile(r"\b(?:never|no|not|\w+n['’]t)\b", re.IGNORECASE)
+_FACT_CHECKS: dict[tuple[InterviewRole, int], tuple[str, str]] = {
+    ("cloud_support", 1): (
+        r"(?:an? )?(?:alb |load balancer )?(?:http )?504 (?:always )?(?:means|proves) "
+        r"(?:that )?the target (?:returned|sent) (?:an? )?(?:http )?504",
+        "An ALB-generated 504 can mean the target did not respond before the timeout. "
+        "Compare the load balancer and target status codes in the access log.",
+    ),
+    ("cloud_support", 2): (
+        r"(?:passing |healthy )?(?:target )?health checks (?:always )?rule out database latency",
+        "A successful health check covers its configured endpoint. Measure datastore "
+        "latency for the slow request path and compare it with the health check path.",
+    ),
+    ("junior_aws", 1): (
+        r"(?:an? |the )?private nat gateway (?:can |will )?(?:reach|route to) the internet "
+        r"(?:via|through) (?:an? |the )?internet gateway",
+        "For IPv4 internet egress, check the private subnet route to a public NAT gateway "
+        "and the NAT gateway subnet route to an internet gateway.",
+    ),
+    ("junior_aws", 2): (
+        r"(?:an? |the )?instance profile (?:provides|uses|stores) (?:permanent|static) access keys",
+        "An instance profile supplies temporary role credentials. Check their expiration "
+        "and the attached role policy when debugging access.",
+    ),
+    ("python_backend", 1): (
+        r"(?:an? |the )?(?:read committed )?transaction (?:alone )?(?:guarantees|ensures) "
+        r"(?:that )?(?:no duplicates|uniqueness)",
+        "A transaction alone can still race with another read-then-insert. Add a unique "
+        "constraint on the business key and test concurrent requests using separate connections.",
+    ),
+    ("python_backend", 2): (
+        r"(?:a |the )?(?:row |database )?lock "
+        r"(?:never affects|cannot affect) (?:latency|throughput)",
+        "Competing transactions can wait for a lock. Measure request latency and lock waits "
+        "under concurrent requests to the same rows.",
+    ),
+}
+
+
+def _technical_feedback(role: InterviewRole, turn_index: int, answer: str) -> str:
+    clauses = [clause.strip() for clause in _CLAUSE_BOUNDARY.split(answer)]
+    mentioned, negated, missing = [], [], []
+    for concept, pattern in _ROLE_TURN_CONCEPTS.get((role, turn_index), ()):
+        matching = [clause for clause in clauses if pattern.search(clause)]
+        if any(not _NEGATION.search(clause) for clause in matching):
+            mentioned.append(concept)
+        elif matching:
+            negated.append(concept)
+        else:
+            missing.append(concept)
+
+    coverage = (
+        f"Mentioned: {', '.join(mentioned) or 'none'}; "
+        f"Consider covering: {', '.join(missing + negated) or 'none'}."
+    )
+    if negated:
+        coverage += f" Mentions in clauses with negation: {', '.join(negated)}."
+
+    fact_check = _FACT_CHECKS.get((role, turn_index))
+    if fact_check and any(re.fullmatch(fact_check[0], clause, re.IGNORECASE) for clause in clauses):
+        accuracy = f"Potential contradiction. {fact_check[1]}"
+    else:
+        accuracy = "The rubric did not establish whether the technical claims are accurate."
+    return f"{coverage} {accuracy} Human review required to verify the reasoning."
+
+
 class MockInterviewEvaluator:
     def evaluate(
         self,
@@ -298,12 +365,7 @@ class MockInterviewEvaluator:
             )
         english_clarity = " ".join(clarity_notes)
 
-        concept_patterns = _ROLE_TURN_CONCEPTS.get((role, turn_index), ())
-        mentioned = [c for c, pat in concept_patterns if pat.search(normalized)]
-        missing = [c for c, pat in concept_patterns if not pat.search(normalized)]
-        mentioned_text = ", ".join(mentioned) if mentioned else "none"
-        missing_text = ", ".join(missing) if missing else "none"
-        technical_accuracy = f"Mentioned: {mentioned_text}; Consider covering: {missing_text}."
+        technical_accuracy = _technical_feedback(role, turn_index, normalized)
 
         if turn_type == "behavioral":
             present_star = [

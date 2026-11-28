@@ -381,7 +381,15 @@ def test_error_logs_migration_round_trip(tmp_path, monkeypatch):
         get_settings.cache_clear()
 
 
-def test_error_suggest_validation_and_boundaries(client):
+@pytest.fixture
+def allow_synthetic_remediation(monkeypatch, db_engine):
+    if db_engine.dialect.name == "sqlite":
+        monkeypatch.setattr(
+            "app.main.require_local_interview_storage", lambda db, consent=None: None
+        )
+
+
+def test_error_suggest_validation_and_boundaries(client, allow_synthetic_remediation):
     did = create_deck(client, name="Remediation Validation")
 
     bad_payloads = [
@@ -413,7 +421,9 @@ def test_error_suggest_validation_and_boundaries(client):
     assert approved.status_code == 201 and len(approved.json()["card"]["front"]) == 5000
 
 
-def test_remediation_loop_suggest_approve_study_export_and_delete(client, set_clock):
+def test_remediation_loop_suggest_approve_study_export_and_delete(
+    client, set_clock, allow_synthetic_remediation
+):
     set_clock(datetime(2026, 7, 1, 10, 0, 0, tzinfo=UTC))
     did = create_deck(client, name="Interview Prep")
     plain = client.post(

@@ -1,18 +1,18 @@
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime
-from typing import Annotated, Literal
-from uuid import uuid4
+from typing import Annotated, Literal, NoReturn
+from uuid import UUID, uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from sqlalchemy import select, text, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, aliased, contains_eager, joinedload, selectinload
 from starlette.concurrency import run_in_threadpool
 
-from app.db import get_db
+from app.db import get_db, uses_local_postgres
 from app.generator import (
     CardGenerator,
     GeneratorError,
@@ -29,7 +29,7 @@ from app.learning import LearningSummary, summarize_learning
 from app.listening import AudioUnavailable, SynthesisLimitReached, listening_audio
 from app.models import Card, Deck, ErrorLog, InterviewSession, InterviewTurn, Review, Source
 from app.pronunciation import MAX_BYTES, MEDIA_TYPES, TTL, comparison, recordings
-from app.remediation import STAR_PREFIX, build_remediation_draft
+from app.remediation import STAR_PREFIX, TECH_PREFIX, build_remediation_draft
 from app.schemas import (
     MAX_LISTENING_CHARS,
     CardInput,
@@ -677,7 +677,12 @@ def approve_source(source_id: int, payload: SourceApproveInput, db: DB, clock: C
 
 @app.post("/errors", response_model=ErrorLogOut, status_code=201)
 def create_error(payload: ErrorLogInput, db: DB):
-    return save(db, ErrorLog(**payload.model_dump(), status="draft"))
+    try:
+        if payload.rationale.startswith((STAR_PREFIX, TECH_PREFIX)):
+            require_local_interview_storage(db)
+        return save(db, ErrorLog(**payload.model_dump(), status="draft"))
+    except SQLAlchemyError:
+        reject_interview_write(db)
 
 
 @app.get("/errors", response_model=list[ErrorLogOut])
@@ -706,15 +711,19 @@ def suggest_error(payload: ErrorSuggestionInput, db: DB):
         )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
-    err = save(
-        db,
-        ErrorLog(
-            attempted=draft.attempted,
-            corrected=draft.corrected,
-            rationale=draft.rationale,
-            status="draft",
-        ),
-    )
+    try:
+        require_local_interview_storage(db, payload.consent)
+        err = save(
+            db,
+            ErrorLog(
+                attempted=draft.attempted,
+                corrected=draft.corrected,
+                rationale=draft.rationale,
+                status="draft",
+            ),
+        )
+    except SQLAlchemyError:
+        reject_interview_write(db)
     return ErrorSuggestionOut(
         error=ErrorLogOut.model_validate(err),
         suggested_card=SuggestedCardOut(
@@ -762,10 +771,25 @@ def get_error(error_id: int, db: DB):
 def update_error(error_id: int, payload: ErrorLogInput, db: DB):
     try:
         err = lock_draft(db, ErrorLog, error_id, "edit", "error")
+        if any(
+            rationale.startswith((STAR_PREFIX, TECH_PREFIX))
+            for rationale in (err.rationale, payload.rationale)
+        ):
+            require_local_interview_storage(db)
         err.attempted = payload.attempted
         err.corrected = payload.corrected
+        original_prefix = next(
+            (prefix for prefix in (STAR_PREFIX, TECH_PREFIX) if err.rationale.startswith(prefix)),
+            None,
+        )
         err.rationale = payload.rationale
+        if original_prefix and not err.rationale.startswith((STAR_PREFIX, TECH_PREFIX)):
+            err.rationale = f"{original_prefix} {err.rationale}"
+            if len(err.rationale) > 5000:
+                raise HTTPException(422, "Remediation rationale must be at most 5000 characters")
         return save(db, err)
+    except SQLAlchemyError:
+        reject_interview_write(db)
     except Exception:
         db.rollback()
         raise
@@ -806,6 +830,8 @@ def discard_error(error_id: int, db: DB):
 def approve_error(error_id: int, payload: ErrorApproveInput, db: DB, clock: Clock):
     try:
         err = lock_draft(db, ErrorLog, error_id, "approve", "error")
+        if err.rationale.startswith((STAR_PREFIX, TECH_PREFIX)):
+            require_local_interview_storage(db)
         require(db, Deck, payload.deck_id)
         front = payload.front if payload.front is not None else f"Correct: {err.attempted}"
         back = payload.back if payload.back is not None else err.corrected
@@ -840,6 +866,8 @@ def approve_error(error_id: int, payload: ErrorApproveInput, db: DB, clock: Cloc
             card=CardOut.model_validate(card),
         )
         db.commit()
+    except SQLAlchemyError:
+        reject_interview_write(db)
     except Exception:
         db.rollback()
         raise
@@ -851,27 +879,38 @@ def begin_interview_write(db: Session) -> None:
         db.execute(text("BEGIN IMMEDIATE"))
 
 
-def lock_interview(db: Session, session_id: int) -> InterviewSession:
+def interview_uuid(raw: str) -> UUID:
+    try:
+        return UUID(raw)
+    except ValueError:
+        raise HTTPException(404, "Interview identifier not found") from None
+
+
+def lock_interview(db: Session, session_id: str) -> InterviewSession:
     begin_interview_write(db)
     session = db.scalar(
-        select(InterviewSession).where(InterviewSession.id == session_id).with_for_update()
+        select(InterviewSession)
+        .where(InterviewSession.public_id == interview_uuid(session_id))
+        .with_for_update()
     )
     if session is None:
         raise HTTPException(404, "InterviewSession not found")
     return session
 
 
-def require_local_interview_storage(db: Session, consent: bool) -> None:
-    if not consent:
+def require_local_interview_storage(db: Session, consent: bool | None = None) -> None:
+    if consent is False:
         raise HTTPException(422, "Explicit consent is required to store interview text")
-    url = db.connection().engine.url
-    if url.get_backend_name() != "postgresql" or url.host not in {
-        "127.0.0.1",
-        "::1",
-        "localhost",
-        "db",
-    }:
+    if not uses_local_postgres(db):
         raise HTTPException(403, "Interview text requires local PostgreSQL")
+
+
+def reject_interview_write(db: Session) -> NoReturn:
+    try:
+        db.rollback()
+    except SQLAlchemyError:
+        pass
+    raise HTTPException(500, "Unable to persist interview text") from None
 
 
 @app.post("/interviews", response_model=InterviewSessionOut, status_code=201)
@@ -913,11 +952,8 @@ def create_interview(payload: InterviewSessionCreate, db: DB, clock: Clock):
         db.flush()
         result = InterviewSessionOut.model_validate(session)
         db.commit()
-    except IntegrityError as exc:
-        db.rollback()
-        if payload.source_id is not None and db.get(Source, payload.source_id) is None:
-            raise HTTPException(404, "Source not found") from exc
-        raise
+    except SQLAlchemyError:
+        reject_interview_write(db)
     except Exception:
         db.rollback()
         raise
@@ -952,12 +988,12 @@ def list_interviews(
 
 
 @app.get("/interviews/{session_id}", response_model=InterviewSessionOut)
-def get_interview(session_id: int, db: DB):
+def get_interview(session_id: str, db: DB):
     session = (
         db.execute(
             select(InterviewSession)
             .options(joinedload(InterviewSession.turns))
-            .where(InterviewSession.id == session_id)
+            .where(InterviewSession.public_id == interview_uuid(session_id))
         )
         .unique()
         .scalar_one_or_none()
@@ -972,8 +1008,8 @@ def get_interview(session_id: int, db: DB):
     response_model=InterviewTurnOut,
 )
 def answer_interview_turn(
-    session_id: int,
-    turn_id: int,
+    session_id: str,
+    turn_id: str,
     payload: InterviewAnswerInput,
     db: DB,
     evaluator: Evaluator,
@@ -984,10 +1020,11 @@ def answer_interview_turn(
             raise HTTPException(409, f"Cannot answer turn in '{session.status}' session")
         turns = db.scalars(
             select(InterviewTurn)
-            .where(InterviewTurn.session_id == session_id)
+            .where(InterviewTurn.session_id == session.id)
             .order_by(InterviewTurn.turn_index)
         ).all()
-        turn = next((t for t in turns if t.id == turn_id), None)
+        turn_handle = interview_uuid(turn_id)
+        turn = next((t for t in turns if t.public_id == turn_handle), None)
         if turn is None:
             raise HTTPException(404, "InterviewTurn not found")
         if turn.answer is not None:
@@ -1010,6 +1047,8 @@ def answer_interview_turn(
         turn.uncertainty_note = feedback.uncertainty_note
         result = InterviewTurnOut.model_validate(turn)
         db.commit()
+    except SQLAlchemyError:
+        reject_interview_write(db)
     except Exception:
         db.rollback()
         raise
@@ -1021,17 +1060,17 @@ def answer_interview_turn(
     response_model=InterviewTurnOut,
 )
 def review_interview_turn(
-    session_id: int,
-    turn_id: int,
+    session_id: str,
+    turn_id: str,
     payload: InterviewTurnReviewInput,
     db: DB,
 ):
     try:
-        lock_interview(db, session_id)
+        session = lock_interview(db, session_id)
         turn = db.scalar(
             select(InterviewTurn).where(
-                InterviewTurn.id == turn_id,
-                InterviewTurn.session_id == session_id,
+                InterviewTurn.public_id == interview_uuid(turn_id),
+                InterviewTurn.session_id == session.id,
             )
         )
         if turn is None:
@@ -1048,6 +1087,8 @@ def review_interview_turn(
         db.flush()
         result = InterviewTurnOut.model_validate(turn)
         db.commit()
+    except SQLAlchemyError:
+        reject_interview_write(db)
     except Exception:
         db.rollback()
         raise
@@ -1055,7 +1096,7 @@ def review_interview_turn(
 
 
 @app.post("/interviews/{session_id}/complete", response_model=InterviewSessionOut)
-def complete_interview(session_id: int, db: DB, clock: Clock):
+def complete_interview(session_id: str, db: DB, clock: Clock):
     try:
         session = lock_interview(db, session_id)
         if session.status != "active":
@@ -1066,6 +1107,8 @@ def complete_interview(session_id: int, db: DB, clock: Clock):
         session.completed_at = normalize_utc(clock())
         result = InterviewSessionOut.model_validate(session)
         db.commit()
+    except SQLAlchemyError:
+        reject_interview_write(db)
     except Exception:
         db.rollback()
         raise
@@ -1073,11 +1116,13 @@ def complete_interview(session_id: int, db: DB, clock: Clock):
 
 
 @app.delete("/interviews/{session_id}", status_code=204)
-def delete_interview(session_id: int, db: DB):
+def delete_interview(session_id: str, db: DB):
     try:
         session = lock_interview(db, session_id)
         db.delete(session)
         db.commit()
+    except SQLAlchemyError:
+        reject_interview_write(db)
     except Exception:
         db.rollback()
         raise
