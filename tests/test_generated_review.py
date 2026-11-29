@@ -9,8 +9,102 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from app.db import get_db
+from app.generated_review import supports_question
 from app.main import app
 from app.models import Card, Deck, GeneratedApproval
+
+COMBINED = "I migrated 10 AWS services and 5 GCP services to AWS."
+COORDINATED = "I worked with AWS, then my colleague led production migrations."
+COUNT = "How many AWS services did you migrate?"
+LEAD = "Who led production migrations?"
+
+EVALUATION_CASES = [
+    (COUNT, "10 AWS services", COMBINED, True),
+    ("How many GCP services did you migrate?", "5 GCP services", COMBINED, True),
+    (COUNT, "5 GCP services", COMBINED, False),
+    (COUNT, "5 AWS services", COMBINED, False),
+    (COUNT, "10 AWS services", "I migrated 10 AWS services and 5 AWS services to GCP.", False),
+    (COUNT, "10 AWS services", COMBINED.replace("I migrated", "My colleague migrated"), False),
+    (COUNT, "10 AWS services", COMBINED.replace("I migrated", "I never migrated"), False),
+    (COUNT, "10 AWS services", COMBINED.replace("GCP services", "GCP databases"), False),
+    (COUNT, "١٠ AWS services", COMBINED.replace("10", "١٠"), True),
+    (COUNT, "1² AWS services", COMBINED.replace("10", "1²"), False),
+    (COUNT, "½ AWS services", COMBINED.replace("10", "½"), False),
+    (LEAD, "my colleague", COORDINATED, True),
+    (LEAD, COORDINATED, COORDINATED, True),
+    (LEAD, COORDINATED.replace("my colleague ", ""), COORDINATED, False),
+    (LEAD, "my colleague", COORDINATED.replace("led", "never led"), False),
+    (LEAD, "my manager", COORDINATED.replace("my colleague", "my manager"), False),
+    ("Who led production deployments?", COORDINATED, COORDINATED, False),
+    ("What did you lead?", COORDINATED, COORDINATED, False),
+    ("How much did you save?", "I saved $50,000.", "I saved $50,000.", True),
+    ("How much did you spend?", "I saved $50,000.", "I saved $50,000.", False),
+    ("How much did you save?", "I never saved $50,000.", "I never saved $50,000.", False),
+    ("How much did you save?", "My colleague saved $50,000.", "My colleague saved $50,000.", False),
+    ("How much did you save?", "I saved $2,170.", "I saved $1,170.", False),
+    ("How much did you save?", "I saved $².", "I saved $².", False),
+    (
+        "What did you lead?",
+        "I led the Docker migration.",
+        "I led the PostgreSQL migration. My colleague led the Docker migration.",
+        False,
+    ),
+    (
+        "What did you lead?",
+        "I led the PostgreSQL migration [project].",
+        "I led the PostgreSQL migration.",
+        False,
+    ),
+    (
+        "How did you reduce latency?",
+        "I reduced AWS latency from 100ms to 200ms.",
+        "I reduced AWS latency from 200ms to 100ms.",
+        False,
+    ),
+    (
+        "How did you reduce latency?",
+        "I reduced AWS latency to 200ms.",
+        "I reduced AWS latency from 200ms to 100ms and database latency from 300ms to 200ms.",
+        False,
+    ),
+    (
+        "What AWS experience do you have?",
+        "Practice: I have worked with AWS to lead the production migration.",
+        "Cloud support role working with AWS infrastructure.",
+        False,
+    ),
+    (
+        "What AWS experience do you have?",
+        "Practice: I have worked with AWS to [task], and led production migrations. "
+        "Use a truthful example.",
+        "Cloud support role using AWS. My colleague led production migrations.",
+        False,
+    ),
+    ("What was the metric?", "٢١٧٠%.", "١١٧٠%.", False),
+]
+
+
+@pytest.mark.parametrize(("front", "back", "quote", "supported"), EVALUATION_CASES)
+def test_question_support(front, back, quote, supported):
+    assert supports_question(front, back, quote, quote) is supported
+
+
+@pytest.mark.parametrize(("front", "back", "source", "supported"), EVALUATION_CASES)
+def test_evaluation_context_approval(client, front, back, source, supported):
+    payload = draft_payload(
+        client, front, back, source if len(source) >= 10 else f"Metric: {source}"
+    )
+    payload.update(kind="behavioral", quote=source)
+    evaluated = client.post("/cards/generate/evaluate", json=payload)
+    assert evaluated.status_code == 200
+    evaluation_id = evaluated.json()["evaluation_id"]
+    assert bool(evaluation_id) is supported
+    approval = client.post(
+        "/cards/generate/approve", json={**payload, "evaluation_id": evaluation_id or "0" * 64}
+    )
+    assert approval.status_code == (201 if supported else 422)
+    due = client.get(f"/decks/{payload['deck_id']}/due").json()
+    assert due == ([approval.json()] if supported else [])
 
 
 @pytest.mark.parametrize(
@@ -258,7 +352,16 @@ def test_approval_rejects_missing_evidence_and_draft_tampering(client):
         client, "Which control is stateful?", "Security groups", "Security groups are stateful."
     )
     add_evaluation(client, payload)
-    for edits in ({"quote": "SECURITY GROUPS"}, {"back": "Network ACLs"}):
+    placeholder_claim = "I led the PostgreSQL migration [project]."
+    for edits in (
+        {"quote": "SECURITY GROUPS"},
+        {"back": "Network ACLs"},
+        {"kind": "sentence", "explanation": placeholder_claim},
+        {"kind": "sentence", "accepted_answers": [placeholder_claim]},
+    ):
+        evaluated = client.post("/cards/generate/evaluate", json={**payload, **edits})
+        assert evaluated.status_code == 200
+        assert evaluated.json()["evaluation_id"] is None
         assert client.post("/cards/generate/approve", json={**payload, **edits}).status_code == 422
     for edits in (
         {"source_text": "Security groups are stateful. Network ACLs are stateless."},
