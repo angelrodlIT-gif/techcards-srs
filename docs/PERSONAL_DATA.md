@@ -40,6 +40,16 @@ cards, reviews or error-to-card links because upgrading again would detach
 their relationships. To return to 0006 in those cases, restore the pre-0007
 backup. Keep a backup of the current database if you need its newer data.
 
+### Offline migration SQL
+
+Generate SQL for the target engine by setting `DATABASE_URL` and running
+`uv run alembic upgrade 0006:0007 --sql` or
+`uv run alembic downgrade 0007:0006 --sql`. Run the full script in a dedicated
+connection with no open transaction, using a client that stops on the first
+SQL error. The script runs the downgrade checks against the target data before
+changing any application tables. If a check fails, close the connection and
+follow the pre-0007 backup instructions above.
+
 ## Lock order
 
 PostgreSQL takes transaction advisory lock 1626040207 before reading or
