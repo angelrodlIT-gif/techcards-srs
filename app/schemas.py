@@ -202,10 +202,13 @@ class CardOut(BaseModel):
         return [] if value is None else value
 
 
+GeneratedDeckId = Annotated[int, Field(gt=0, le=2**63 - 1)]
+
+
 class GenerateInput(BaseModel):
     _validate_strings = model_validator(mode="before")(validate_generated_input_strings)
 
-    deck_id: int = Field(gt=0)
+    deck_id: GeneratedDeckId
     text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=10, max_length=20000)]
     max_cards: int = Field(default=6, ge=1, le=20)
 

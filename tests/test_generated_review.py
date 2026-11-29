@@ -1,5 +1,6 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
+from random import Random
 from uuid import uuid4
 
 import pytest
@@ -447,7 +448,7 @@ def test_generated_routes_reject_malformed_strings(client, db_engine, route, esc
     result = response.json()
     assert "evaluation_id" not in result
     # Approval must fail during input validation even when the edit invalidates the signature.
-    assert isinstance(result["detail"], list) or result == {"detail": "Text must be valid UTF-8"}
+    assert result == {"detail": "Invalid generated-card request"}
     with Session(db_engine) as session:
         assert session.scalar(select(func.count()).select_from(Card)) == 0
         assert session.scalar(select(func.count()).select_from(GeneratedApproval)) == 0
@@ -482,3 +483,85 @@ def test_generated_routes_reject_duplicate_json_keys(client, db_engine, route, d
     with Session(db_engine) as session:
         assert session.scalar(select(func.count()).select_from(Card)) == 0
         assert session.scalar(select(func.count()).select_from(GeneratedApproval)) == 0
+
+
+@pytest.mark.parametrize("route", ["", "/evaluate", "/approve"])
+def test_generated_routes_fail_closed_on_malformed_json(client, db_engine, caplog, route):
+    payload = draft_payload(
+        client, "Which control is stateful?", "Security groups", "Security groups are stateful."
+    )
+    add_evaluation(client, payload)
+    payload["text"] = payload["source_text"]
+    valid = json.dumps(payload).encode("ascii")
+    private_text = b"private-test-passage"
+
+    def extra(raw):
+        return b'{"extra":' + raw + b"," + valid[1:]
+
+    def invalid_field(field, raw):
+        prefix = json.dumps(field).encode("ascii") + b": "
+        return valid.replace(prefix + json.dumps(payload[field]).encode("ascii"), prefix + raw, 1)
+
+    invalid_texts = [
+        b'"' + private_text + escape + b'"' for escape in (rb"\u0000", rb"\ud800", rb"\udfff")
+    ]
+    numbers = [b"NaN", b"Infinity", b"-Infinity", b"1e9999", b"-1e9999", b"9" * 5000]
+    malformed_values = [
+        *numbers,
+        b'{"x":1,"x":1}',
+        b"[" * 65 + b"0" + b"]" * 65,
+        b"[" * 1500 + b"0" + b"]" * 1500,
+        *invalid_texts,
+    ]
+    bodies = [extra(b"[1e9999," + invalid_texts[0] + b"]")]
+    bodies.extend(extra(value) for value in malformed_values)
+    bodies.extend([b"", b"not JSON", b"null", b"[]", b'"scalar"', b"{}"])
+    bodies.extend(
+        invalid_field("deck_id", value)
+        for value in (
+            b'{"note":"' + private_text + b'"}',
+            b"9223372036854775808",
+            b'"9223372036854775808"',
+        )
+    )
+    rng = Random(18)
+    for number in numbers:
+        bodies.append(extra(b"[" + number + b"," + rng.choice(invalid_texts) + b"]"))
+    for _ in range(20):
+        values = rng.sample(malformed_values, 2)
+        bodies.append(extra(b"[" + b",".join(values) + b"]"))
+
+    for index, body in enumerate(bodies):
+        response = client.post(
+            f"/cards/generate{route}", content=body, headers={"Content-Type": "application/json"}
+        )
+        assert 400 <= response.status_code < 500, index
+        assert "evaluation_id" not in response.json(), index
+        assert private_text not in response.content, index
+    assert private_text.decode() not in caplog.text
+
+    with Session(db_engine) as session:
+        assert session.scalar(select(func.count()).select_from(Card)) == 0
+        assert session.scalar(select(func.count()).select_from(GeneratedApproval)) == 0
+
+
+def test_generated_approval_handles_deck_id_above_postgres_integer_range(client, db_engine):
+    deck_id = 2**31
+    payload = draft_payload(
+        client, "Which control is stateful?", "Security groups", "Security groups are stateful."
+    )
+    payload["deck_id"] = deck_id
+    if db_engine.dialect.name == "sqlite":
+        with Session(db_engine) as session:
+            session.add(Deck(id=deck_id, name="Large ID"))
+            session.commit()
+        generated = client.post(
+            "/cards/generate", json={"deck_id": deck_id, "text": payload["source_text"]}
+        )
+        assert generated.status_code == 200
+        draft = generated.json()[0]
+        payload.update(draft_id=draft["draft_id"], draft_token=draft["draft_token"])
+    add_evaluation(client, payload)
+    response = client.post("/cards/generate/approve", json=payload)
+    expected = 201 if db_engine.dialect.name == "sqlite" else 404
+    assert response.status_code == expected

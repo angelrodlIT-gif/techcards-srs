@@ -20,6 +20,7 @@ from app.schemas import (
     MAX_ACCEPTED_ANSWERS,
     CardInput,
     Excerpt,
+    GeneratedDeckId,
     Kind,
     NoNul,
     Text,
@@ -43,7 +44,7 @@ class GeneratedDraft(BaseModel):
 class GeneratedEvaluationInput(BaseModel):
     _validate_strings = model_validator(mode="before")(validate_generated_input_strings)
 
-    deck_id: int | None = Field(default=None, gt=0)
+    deck_id: GeneratedDeckId | None = None
     draft_id: UUID | None = None
     draft_token: ReviewToken | None = None
     source_label: str | None = None
@@ -76,6 +77,7 @@ class HumanChecks(BaseModel):
 class GeneratedApprovalInput(CardInput):
     _validate_strings = model_validator(mode="before")(validate_generated_input_strings)
 
+    deck_id: GeneratedDeckId
     draft_token: ReviewToken
     draft_id: UUID
     source_text: Excerpt

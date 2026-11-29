@@ -120,6 +120,8 @@ def database_failure() -> JSONResponse:
 
 @app.exception_handler(RequestValidationError)
 async def handle_request_validation_error(request: Request, exc: RequestValidationError):
+    if isinstance(request.scope.get("route"), BoundedReviewRoute):
+        return JSONResponse(status_code=422, content={"detail": "Invalid generated-card request"})
     try:
         return await request_validation_exception_handler(request, exc)
     except UnicodeEncodeError:
@@ -253,6 +255,8 @@ def approve_generated_card(payload: GeneratedApprovalInput, db: DB, clock: Clock
     if not matches_evaluation(payload):
         raise HTTPException(422, "Evaluate the exact draft and source before approving")
     deck_id = payload.deck_id
+    if db.get_bind().dialect.name == "postgresql" and deck_id > 2**31 - 1:
+        raise HTTPException(404, "Deck not found")
     draft_id = payload.draft_id.hex
     receipt = GeneratedApproval(draft_id=draft_id, deck_id=deck_id)
     try:
