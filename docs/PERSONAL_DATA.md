@@ -16,6 +16,26 @@ private text. Store it with the same access controls as a database backup.
   known creation date require individual deletion. Retention uses the same
   derivative deletion rules as individual personal-data deletion.
 
+## Save an export on the host
+
+Run from the repository root. This command works with a host API and through
+the default Compose port for the JSON export without audio.
+
+```bash
+python3 scripts/save_private_export.py --format-version 1 techcards-personal-data-v1.json \
+  curl --fail --silent --show-error http://127.0.0.1:8000/personal-data/export
+```
+
+Save exports in a directory you own where group and other users cannot
+write, such as a directory created with `mkdir -m 700`. If the repository
+directory does not meet this requirement, give the helper an output path
+in a directory that does.
+
+The helper writes to a private temporary file beside the destination. It
+checks the requested JSON format, then atomically publishes a mode `0600`
+file. A failed download or invalid response leaves the previous export in
+place.
+
 ## SQLite upgrade and restoration
 
 Take a database backup before upgrading to 0007. Stop old application processes
@@ -61,3 +81,81 @@ snapshot across all included collections. Generation releases its connection
 for the outbound call, then checks that the deck still has the same identity
 without taking a write lock. Approval takes the write lock before inserting
 the receipt and checking that the draft still matches the deck.
+
+## Temporary pronunciation recordings
+
+For a JSON export with audio, call
+`GET /personal-data/export?include_recordings=true` directly over loopback.
+The response uses format version 2 and adds `data.recordings`. Each entry
+contains the card ID, media type and base64-encoded audio bytes. The export
+includes clips available in the serving process at capture time that match the
+exported card revisions. The regular version 1 export keeps its existing
+coverage. Audio exports use `Cache-Control: no-store`.
+
+Delete a current clip with `DELETE /personal-data/recordings/{card_id}` over
+direct loopback. The card and its reviews are preserved. A missing current
+clip returns 404. Deleting the card or a verified parent also discards the
+clip. Changing the card's pronunciation reference discards its previous clip.
+
+With Docker Compose, run these commands from the project directory. The
+published host port forwards connections into the container, where the API
+sees a non-loopback peer and returns 403. Run the request from inside the
+`api` service to reach its loopback interface. The export file is written
+on the host.
+
+```bash
+python3 scripts/save_private_export.py --format-version 2 techcards-personal-data-v2.json \
+  docker compose exec -T api python -c '
+import sys
+from urllib.request import urlopen
+
+with urlopen("http://127.0.0.1:8000/personal-data/export?include_recordings=true") as response:
+    sys.stdout.buffer.write(response.read())
+'
+```
+
+For an API running directly on the host, request the audio export over
+loopback with the same helper.
+
+```bash
+python3 scripts/save_private_export.py --format-version 2 techcards-personal-data-v2.json \
+  curl --fail --silent --show-error \
+  'http://127.0.0.1:8000/personal-data/export?include_recordings=true'
+```
+
+Set `card_id` to the entry's `card_id` from `data.recordings`. The command
+prints 204 on success.
+
+```bash
+card_id=1
+docker compose exec -T api python -c '
+import sys
+from urllib.request import Request, urlopen
+
+card_id = int(sys.argv[1])
+url = f"http://127.0.0.1:8000/personal-data/recordings/{card_id}"
+with urlopen(Request(url, method="DELETE")) as response:
+    print(response.status)
+' "$card_id"
+```
+
+The loopback check rejects forwarding headers, including `Forwarded`,
+`X-Forwarded-*`, `Via`, and known client-IP headers. A local proxy that
+strips all such headers is indistinguishable from a direct local client.
+Keep these routes off reverse proxies.
+
+The in-memory store expires clips after one hour, evicts older clips at
+capacity, and clears them on process shutdown. Backups restore the database
+only. Save the audio export before expiry if you need a portable copy. Decode
+`audio_base64` to recover the original bytes.
+
+## Historical derivatives
+
+Reconstructing unverified historical provenance remains open in issue #31.
+Treat `source_label` and detached `legacy_card_id` values as clues for manual
+review. They can match labels or numeric IDs reused by unrelated records.
+Automatic deletion follows the verified `source_id` and active error-log
+`card_id` links. If you can confirm a historical derivative from an independent
+record, delete the card by its current exported ID to remove its linked reviews
+and recording. Use the exported review IDs for independently verified detached
+reviews.

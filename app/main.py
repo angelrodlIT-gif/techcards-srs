@@ -43,7 +43,7 @@ from app.listening import AudioUnavailable, SynthesisLimitReached, listening_aud
 from app.models import Card, Deck, ErrorLog, GeneratedApproval, Review, Source
 from app.personal_data import delete_rows
 from app.personal_data import router as personal_data_router
-from app.pronunciation import MAX_BYTES, MEDIA_TYPES, TTL, comparison, recordings
+from app.pronunciation import MAX_BYTES, MEDIA_TYPES, TTL, comparison, recordings, require_loopback
 from app.remediation import STAR_PREFIX, build_remediation_draft
 from app.review_body import BoundedReviewRoute
 from app.schemas import (
@@ -341,13 +341,24 @@ def get_card(card_id: int, db: DB):
 @app.put("/cards/{card_id}", response_model=CardOut)
 def update_card(card_id: int, payload: CardInput, db: DB):
     lock_personal_write(db)
-    card = require(db, Card, card_id)
+    card = db.get(Card, card_id, with_for_update=True)
+    if card is None:
+        raise HTTPException(404, "Card not found")
     require(db, Deck, payload.deck_id)
-    if (card.deck_id, card.kind, card.back) != (payload.deck_id, payload.kind, payload.back):
+    old_recording = recording_key(card)
+    reference_changed = (card.deck_id, card.kind, card.back) != (
+        payload.deck_id,
+        payload.kind,
+        payload.back,
+    )
+    if reference_changed:
         card.pronunciation_revision = uuid4().hex
     for key, value in payload.model_dump().items():
         setattr(card, key, value)
-    return save(db, card)
+    saved = save(db, card)
+    if reference_changed:
+        recordings.delete(old_recording)
+    return saved
 
 
 @app.delete("/cards/{card_id}", status_code=204)
@@ -455,17 +466,6 @@ def study_reveal(card_id: int, db: DB):
         accepted_answers=card.accepted_answers,
         explanation=card.explanation,
     )
-
-
-def require_loopback(request: Request, detail: str) -> None:
-    if (
-        request.client is None
-        or request.client.host not in {"127.0.0.1", "::1"}
-        or request.url.hostname not in {"127.0.0.1", "::1", "localhost"}
-        or "forwarded" in request.headers
-        or "x-forwarded-for" in request.headers
-    ):
-        raise HTTPException(403, detail)
 
 
 @app.post(

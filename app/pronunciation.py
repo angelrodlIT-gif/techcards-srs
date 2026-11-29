@@ -2,7 +2,7 @@ import re
 from collections import OrderedDict
 from threading import Lock, Timer
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
 from app.models import Card
 from app.schemas import PronunciationCompareInput, PronunciationCompareOut
@@ -11,6 +11,19 @@ MAX_BYTES = 512 * 1024
 MAX_CLIPS = 32
 TTL = 3600
 MEDIA_TYPES = {"audio/webm", "audio/ogg", "audio/wav", "audio/x-wav", "audio/mpeg", "audio/mp4"}
+PROXY_HEADERS = frozenset(
+    {
+        "forwarded",
+        "via",
+        "x-real-ip",
+        "cf-connecting-ip",
+        "cf-connecting-ipv6",
+        "true-client-ip",
+        "x-client-ip",
+        "x-cluster-client-ip",
+        "fastly-client-ip",
+    }
+)
 RecordingKey = tuple[int, str | None]
 
 
@@ -44,6 +57,14 @@ class RecordingStore:
             self._clips.move_to_end(key)
             return clip[0], clip[1]
 
+    def snapshot(self, keys: set[RecordingKey]) -> dict[RecordingKey, tuple[str, bytes]]:
+        with self._lock:
+            return {
+                key: (media_type, audio)
+                for key, (media_type, audio, _) in self._clips.items()
+                if key in keys
+            }
+
     def _delete(self, key: RecordingKey):
         clip = self._clips.pop(key, None)
         if clip is not None:
@@ -61,6 +82,19 @@ class RecordingStore:
 
 
 recordings = RecordingStore()
+
+
+def require_loopback(request: Request, detail: str) -> None:
+    if (
+        request.client is None
+        or request.client.host not in {"127.0.0.1", "::1"}
+        or request.url.hostname not in {"127.0.0.1", "::1", "localhost"}
+        or any(
+            name.lower() in PROXY_HEADERS or name.lower().startswith("x-forwarded-")
+            for name in request.headers
+        )
+    ):
+        raise HTTPException(403, detail)
 
 
 def comparison(card: Card, payload: PronunciationCompareInput, has_recording: bool):

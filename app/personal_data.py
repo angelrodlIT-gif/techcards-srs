@@ -1,18 +1,20 @@
+from base64 import b64encode
 from datetime import UTC, datetime
 from typing import Annotated, Literal
+from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, field_validator
 from sqlalchemy import delete, select, text
 from sqlalchemy.orm import Session
 
 from app.db import get_db, lock_personal_write
 from app.models import Card, Deck, ErrorLog, Review, Source
-from app.pronunciation import recordings
+from app.pronunciation import recordings, require_loopback
 
 router = APIRouter(prefix="/personal-data", tags=["personal data"])
 DB = Annotated[Session, Depends(get_db)]
-Collection = Literal["decks", "cards", "reviews", "error_logs", "sources"]
+Collection = Literal["decks", "cards", "reviews", "error_logs", "sources", "recordings"]
 TimedCollection = Literal["reviews", "error_logs"]
 
 # The export format names its fields explicitly so new storage stays private until reviewed.
@@ -41,7 +43,7 @@ class RetentionInput(BaseModel):
     @field_validator("before", mode="before")
     @classmethod
     def require_date_time(cls, value):
-        if not isinstance(value, str) or "T" not in value:
+        if not isinstance(value, str) or len(value) > 64 or "T" not in value:
             raise ValueError("Use an ISO 8601 date and time with a timezone offset")
         return value
 
@@ -60,7 +62,11 @@ def export_value(value):
 
 
 @router.get("/export")
-def export_personal_data(db: DB, response: Response):
+def export_personal_data(
+    db: DB, response: Response, request: Request, include_recordings: bool = False
+):
+    if include_recordings:
+        require_loopback(request, "Recording export requires a direct loopback connection")
     if db.get_bind().dialect.name == "postgresql":
         db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
     elif db.get_bind().dialect.name == "sqlite":
@@ -68,17 +74,36 @@ def export_personal_data(db: DB, response: Response):
         db.execute(text("BEGIN"))
 
     tables = {}
+    recording_keys = set()
     for model, fields in EXPORT_FIELDS.items():
         columns = [model.__table__.c[name] for name in fields.split()]
+        if model is Card and include_recordings:
+            columns.append(Card.pronunciation_revision)
         rows = db.execute(select(*columns).order_by(model.id)).mappings()
-        tables[model.__tablename__] = [
-            {key: export_value(value) for key, value in row.items()} for row in rows
+        exported = []
+        for row in rows:
+            entry = {key: export_value(value) for key, value in row.items()}
+            if model is Card and include_recordings:
+                recording_keys.add((entry["id"], entry.pop("pronunciation_revision")))
+            exported.append(entry)
+        tables[model.__tablename__] = exported
+    if include_recordings:
+        tables["recordings"] = [
+            {
+                "card_id": card_id,
+                "media_type": media_type,
+                "audio_base64": b64encode(audio).decode("ascii"),
+            }
+            for (card_id, _), (media_type, audio) in sorted(
+                recordings.snapshot(recording_keys).items()
+            )
         ]
     response.headers["Cache-Control"] = "no-store"
+    version = 2 if include_recordings else 1
     response.headers["Content-Disposition"] = (
-        'attachment; filename="techcards-personal-data-v1.json"'
+        f'attachment; filename="techcards-personal-data-v{version}.json"'
     )
-    return {"format_version": 1, "data": tables}
+    return {"format_version": version, "data": tables}
 
 
 def delete_rows(db: Session, model, predicate) -> int:
@@ -108,10 +133,26 @@ def delete_rows(db: Session, model, predicate) -> int:
 @router.delete("/{collection}/{identifier}", status_code=204)
 def erase_personal_row(
     collection: Collection,
-    identifier: Annotated[int, Path(gt=0)],
+    identifier: Annotated[int, Path(gt=0, le=2**63 - 1)],
     db: DB,
+    request: Request,
 ):
+    if collection == "recordings":
+        require_loopback(request, "Recording deletion requires a direct loopback connection")
+    if db.get_bind().dialect.name == "postgresql" and identifier > 2**31 - 1:
+        raise HTTPException(422, "Personal data ID exceeds database range")
     lock_personal_write(db)
+    if collection == "recordings":
+        card = db.scalar(select(Card).where(Card.id == identifier).with_for_update())
+        if card is None:
+            raise HTTPException(404, "Recording not found")
+        key = (card.id, card.pronunciation_revision)
+        if not recordings.snapshot({key}):
+            raise HTTPException(404, "Recording not found")
+        card.pronunciation_revision = uuid4().hex
+        db.commit()
+        recordings.delete(key)
+        return Response(status_code=204)
     model = MODELS[collection]
     predicate = model.id == identifier
     if db.scalar(select(model.id).where(predicate)) is None:
@@ -123,7 +164,10 @@ def erase_personal_row(
 @router.post("/retention", response_model=RetentionResult)
 def retain(payload: RetentionInput, db: DB):
     model = MODELS[payload.collection]
-    before = payload.before.astimezone(UTC)
+    try:
+        before = payload.before.astimezone(UTC)
+    except OverflowError:
+        raise HTTPException(422, "Retention cutoff is outside the UTC date range") from None
     predicate = RETENTION_TIMESTAMPS[payload.collection] < before
     lock_personal_write(db)
     matched = delete_rows(db, model, predicate)

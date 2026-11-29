@@ -211,3 +211,60 @@ def test_stale_upload_cannot_evict_recreated_cards_recording(client, monkeypatch
         rejected = stale.result(timeout=5)
     replay = client.get(current_recording)
     assert (rejected.status_code, replay.status_code, replay.content) == (409, 200, b"new")
+
+
+def test_personal_export_and_erasure_of_current_recording(client):
+    deck = client.post("/decks", json={"name": "Practice"}).json()
+    card = client.post(
+        "/cards", json={"deck_id": deck["id"], "front": "Repeat", "back": "Answer"}
+    ).json()
+    card_id = card["id"]
+    recording = f"/study/{card_id}/pronunciation/recording"
+    assert client.post(recording, content=b"sample", headers=HEADERS).status_code == 201
+
+    export = "/personal-data/export"
+    assert "recordings" not in client.get(export).json()["data"]
+    audio_export = f"{export}?include_recordings=true"
+    assert client.get(audio_export, headers={"Forwarded": "for=localhost"}).status_code == 403
+    snapshot = client.get(audio_export)
+    assert snapshot.headers["Cache-Control"] == "no-store"
+    assert snapshot.json()["data"]["recordings"] == [
+        {"card_id": card_id, "media_type": "audio/webm", "audio_base64": "c2FtcGxl"}
+    ]
+
+    erase = f"/personal-data/recordings/{card_id}"
+    assert client.delete(erase, headers={"Forwarded": "for=localhost"}).status_code == 403
+    assert client.delete(erase).status_code == 204
+    assert client.delete(erase).status_code == 404
+    assert client.get(recording).status_code == 404
+    assert client.get(audio_export).json()["data"]["recordings"] == []
+    assert client.get(f"/cards/{card_id}").status_code == 200
+
+
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+@pytest.mark.parametrize(
+    "header",
+    [
+        "Forwarded",
+        "X-Forwarded-For",
+        "X-Forwarded-Host",
+        "X-Forwarded-Proto",
+        "X-Forwarded-Port",
+        "X-Forwarded-Prefix",
+        "X-Forwarded-Custom",
+        "X-Real-IP",
+        "Via",
+        "CF-Connecting-IP",
+        "True-Client-IP",
+        "X-Client-IP",
+        "X-Cluster-Client-IP",
+        "Fastly-Client-IP",
+    ],
+)
+def test_recording_controls_reject_proxy_headers(client, header, method):
+    path = (
+        "/personal-data/export?include_recordings=true"
+        if method == "GET"
+        else "/personal-data/recordings/1"
+    )
+    assert client.request(method, path, headers={header: "proxy"}).status_code == 403
