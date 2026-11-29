@@ -273,7 +273,7 @@ def test_card_source_label_migration_round_trip(tmp_path, monkeypatch):
                 )
             )
 
-        command.upgrade(cfg, "head")
+        command.upgrade(cfg, "0002")
         cols = {c["name"]: c for c in inspect(engine).get_columns("cards")}
         assert "source_label" in cols and cols["source_label"]["nullable"] is True
         with engine.begin() as conn:
@@ -297,7 +297,7 @@ def test_card_source_label_migration_round_trip(tmp_path, monkeypatch):
             ).one()
             assert tuple(row) == ("Q", "A", 2, 6, 2.6, "2026-05-10")
 
-        command.upgrade(cfg, "head")
+        command.upgrade(cfg, "0002")
         cols = {c["name"]: c for c in inspect(engine).get_columns("cards")}
         assert "source_label" in cols and cols["source_label"]["nullable"] is True
         with engine.connect() as conn:

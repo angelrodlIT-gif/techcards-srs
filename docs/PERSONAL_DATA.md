@@ -1,0 +1,61 @@
+# Personal data controls
+
+Use these endpoints on the local API with a trusted client. An export contains
+private text. Store it with the same access controls as a database backup.
+
+- `GET /personal-data/export` downloads a consistent JSON snapshot of decks,
+  cards, reviews, error logs and sources. It excludes audio, credentials and
+  service configuration. Use a database backup for restoration.
+- `DELETE /personal-data/{collection}/{id}` accepts a row ID from the snapshot.
+  A deck removes its linked cards. A source or error log removes cards with
+  verified approval provenance. Removing a card removes its reviews and its
+  current local recording. A missing row returns 404.
+- `POST /personal-data/retention` deletes matching rows immediately. Send
+  `collection` as `reviews` or `error_logs` and `before` as an ISO 8601
+  timestamp with a timezone. The cutoff is exclusive. Error logs without a
+  known creation date require individual deletion. Retention uses the same
+  derivative deletion rules as individual personal-data deletion.
+
+## SQLite upgrade and restoration
+
+Take a database backup before upgrading to 0007. Stop old application processes
+during the upgrade. SQLite allocates IDs above the highest known ID or
+historical foreign-key reference. PostgreSQL already uses sequences. Saved IDs
+are safe within the database history that produced them. Discard saved selectors
+from before 0007 and after a point-in-time restore or database replacement.
+
+Pre-0007 SQLite could reuse an ID and leave an orphaned or misattributed
+relationship. Migration 0007 preserves all rows, keeps the original references
+in the exported `legacy_deck_id` and `legacy_card_id` fields, and clears the
+unverified active links. A deck or card deletion cannot cascade along those
+historical references. Review the references manually. Use the card update
+endpoint to assign a deck once you verify the association.
+
+## Downgrade
+
+Downgrade to 0006 is rejected before schema changes if it would discard source
+provenance, error creation dates or historical references. It also rejects
+cards or reviews without their required parent. On SQLite, it rejects any
+cards, reviews or error-to-card links because upgrading again would detach
+their relationships. To return to 0006 in those cases, restore the pre-0007
+backup. Keep a backup of the current database if you need its newer data.
+
+### Offline migration SQL
+
+Generate SQL for the target engine by setting `DATABASE_URL` and running
+`uv run alembic upgrade 0006:0007 --sql` or
+`uv run alembic downgrade 0007:0006 --sql`. Run the full script in a dedicated
+connection with no open transaction, using a client that stops on the first
+SQL error. The script runs the downgrade checks against the target data before
+changing any application tables. If a check fails, close the connection and
+follow the pre-0007 backup instructions above.
+
+## Lock order
+
+PostgreSQL takes transaction advisory lock 1626040207 before reading or
+locking rows for related writes. SQLite uses BEGIN IMMEDIATE at the same
+boundary. Deck, card, draft mutations, personal deletion and retention share that order. A
+PostgreSQL review or recording write locks one card and acquires no deck or
+error-log locks. Export uses a read
+snapshot across all included collections. Generation releases its connection
+for the outbound call and rechecks the deck under the write lock.

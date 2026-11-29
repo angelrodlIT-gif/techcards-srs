@@ -356,7 +356,7 @@ def test_error_logs_migration_round_trip(tmp_path, monkeypatch):
                     "VALUES (1, 1, 'Q', 'A', 'vocabulary', 'M1', 2, 6, 2.6, '2026-06-10')"
                 )
             )
-        command.upgrade(cfg, "head")
+        command.upgrade(cfg, "0005")
         assert "error_logs" in inspect(engine).get_table_names()
         assert inspect(engine).get_indexes("error_logs")[0]["unique"]
         with engine.connect() as conn:
@@ -373,7 +373,7 @@ def test_error_logs_migration_round_trip(tmp_path, monkeypatch):
             ).one()
             assert tuple(row) == ("Q", "A", 2, 6, 2.6, "2026-06-10")
 
-        command.upgrade(cfg, "head")
+        command.upgrade(cfg, "0005")
         assert "error_logs" in inspect(engine).get_table_names()
     finally:
         engine.dispose()
@@ -381,7 +381,13 @@ def test_error_logs_migration_round_trip(tmp_path, monkeypatch):
         get_settings.cache_clear()
 
 
-def test_error_suggest_validation_and_boundaries(client):
+@pytest.fixture
+def allow_sqlite_interview_test_storage(db_engine, monkeypatch):
+    if db_engine.dialect.name == "sqlite":
+        monkeypatch.setattr("app.main.uses_local_postgres", lambda db: True)
+
+
+def test_error_suggest_validation_and_boundaries(client, allow_sqlite_interview_test_storage):
     did = create_deck(client, name="Remediation Validation")
 
     bad_payloads = [
@@ -413,7 +419,9 @@ def test_error_suggest_validation_and_boundaries(client):
     assert approved.status_code == 201 and len(approved.json()["card"]["front"]) == 5000
 
 
-def test_remediation_loop_suggest_approve_study_export_and_delete(client, set_clock):
+def test_remediation_loop_suggest_approve_study_export_and_delete(
+    client, set_clock, allow_sqlite_interview_test_storage
+):
     set_clock(datetime(2026, 7, 1, 10, 0, 0, tzinfo=UTC))
     did = create_deck(client, name="Interview Prep")
     plain = client.post(
@@ -544,3 +552,40 @@ def test_remediation_loop_suggest_approve_study_export_and_delete(client, set_cl
     )
     assert tech_star_app.status_code == 201
     assert tech_star_app.json()["card"]["kind"] == "interview_phrase"
+
+
+def test_interview_suggestion_rejects_sqlite_without_saving(client, db_engine):
+    if db_engine.dialect.name != "sqlite":
+        pytest.skip("SQLite storage policy")
+    response = client.post("/errors/suggest", json={"answer": "Private example", "consent": True})
+    assert response.status_code == 403
+    assert "Private example" not in response.text
+    assert client.get("/errors").json() == []
+
+
+def test_interview_suggestion_rejects_remote_postgres_before_writing(client):
+    from unittest.mock import Mock
+
+    from app.db import get_db
+    from app.main import app
+
+    db = Mock(spec=Session)
+    db.get_bind.return_value.dialect.name = "postgresql"
+    db.get_bind.return_value.dialect.driver = "psycopg"
+    info = db.connection.return_value.connection.driver_connection.info
+    info.hostaddr = "192.0.2.10"
+    info.host = "remote.example"
+    previous = app.dependency_overrides[get_db]
+    app.dependency_overrides[get_db] = lambda: db
+    try:
+        response = client.post(
+            "/errors/suggest", json={"answer": "Private example", "consent": True}
+        )
+    finally:
+        app.dependency_overrides[get_db] = previous
+    assert response.status_code == 403
+    assert "Private example" not in response.text
+    db.add.assert_not_called()
+    db.execute.assert_not_called()
+    db.flush.assert_not_called()
+    db.commit.assert_not_called()

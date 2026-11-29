@@ -1958,6 +1958,8 @@ def test_generate_cards_returns_404_when_deck_deleted_during_generation(client, 
 
 
 def test_generate_cards_returns_404_when_deck_deleted_just_before_commit(client, db_engine):
+    if db_engine.dialect.name == "sqlite":
+        pytest.skip("A separate writer cannot delete the deck while SQLite holds its write lock")
     did = _create_deck(client)
     deleted_once = False
 

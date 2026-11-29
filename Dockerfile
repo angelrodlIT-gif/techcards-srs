@@ -16,6 +16,8 @@ FROM base AS test
 USER root
 RUN uv sync --frozen
 COPY tests ./tests
+COPY scripts/verify_backup_restore.sh ./scripts/
+COPY compose.yaml ./
 USER appuser
 CMD ["pytest"]
 
