@@ -1,29 +1,8 @@
 import json
 
 import pytest
-from sqlalchemy import event
 
-
-@pytest.fixture(autouse=True)
-def private_postgres_logging(db_engine):
-    if db_engine.dialect.name != "postgresql":
-        yield
-        return
-
-    def configure(connection, *_):
-        with connection.cursor() as cursor:
-            cursor.execute("SET log_error_verbosity = terse")
-            cursor.execute("SET log_min_error_statement = panic")
-            cursor.execute("SET log_parameter_max_length_on_error = 0")
-            cursor.execute("SET log_parameter_max_length = 0")
-            cursor.execute("SET log_statement = none")
-        connection.commit()
-
-    event.listen(db_engine, "checkout", configure)
-    try:
-        yield
-    finally:
-        event.remove(db_engine, "checkout", configure)
+pytestmark = pytest.mark.usefixtures("private_postgres_logging")
 
 
 @pytest.mark.parametrize("role", ["cloud_support", "junior_aws", "python_backend"])
