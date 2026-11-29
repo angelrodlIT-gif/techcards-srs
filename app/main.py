@@ -7,6 +7,8 @@ from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from sqlalchemy import select, update
@@ -114,6 +116,15 @@ def handle_generator_error(_request: Request, exc: GeneratorError) -> JSONRespon
 def database_failure() -> JSONResponse:
     logging.getLogger(__name__).error("Database operation failed")
     return JSONResponse(status_code=500, content={"detail": "Database operation failed"})
+
+
+@app.exception_handler(RequestValidationError)
+async def handle_request_validation_error(request: Request, exc: RequestValidationError):
+    try:
+        return await request_validation_exception_handler(request, exc)
+    except UnicodeEncodeError:
+        # Validation errors can include the original malformed text.
+        return JSONResponse(status_code=422, content={"detail": "Text must be valid UTF-8"})
 
 
 @app.exception_handler(DBAPIError)

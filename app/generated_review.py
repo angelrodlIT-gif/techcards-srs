@@ -6,7 +6,14 @@ from typing import Annotated, Literal
 from unicodedata import decimal, normalize
 from uuid import UUID
 
-from pydantic import BaseModel, Field, StrictBool, StringConstraints, ValidationError
+from pydantic import (
+    BaseModel,
+    Field,
+    StrictBool,
+    StringConstraints,
+    ValidationError,
+    model_validator,
+)
 
 from app.schemas import (
     MAX_ACCEPTED_ANSWER_CHARS,
@@ -16,6 +23,7 @@ from app.schemas import (
     Kind,
     NoNul,
     Text,
+    require_utf8_input,
 )
 
 ReviewToken = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
@@ -33,6 +41,8 @@ class GeneratedDraft(BaseModel):
 
 
 class GeneratedEvaluationInput(BaseModel):
+    _require_utf8 = model_validator(mode="before")(require_utf8_input)
+
     deck_id: int | None = Field(default=None, gt=0)
     draft_id: UUID | None = None
     draft_token: ReviewToken | None = None
@@ -64,6 +74,8 @@ class HumanChecks(BaseModel):
 
 
 class GeneratedApprovalInput(CardInput):
+    _require_utf8 = model_validator(mode="before")(require_utf8_input)
+
     draft_token: ReviewToken
     draft_id: UUID
     source_text: Excerpt

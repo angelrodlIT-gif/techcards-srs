@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from app.db import get_db
-from app.main import app
+from app.main import app, get_generator
 from app.models import Deck
 
 
@@ -382,3 +382,51 @@ def test_documented_vacancy_study_session(client):
     assert review.json()["card_id"] == card_id
     assert client.get(f"/cards/{card_id}").json()["repetitions"] == 1
     assert client.get(due_path).json() == []
+
+
+@pytest.mark.parametrize(
+    ("route", "field"),
+    [
+        ("", "text"),
+        *[
+            (route, field)
+            for route in ("/evaluate", "/approve")
+            for field in (
+                "source_text",
+                "quote",
+                "front",
+                "back",
+                "source_label",
+                "explanation",
+                "accepted_answers",
+                "kind",
+                "draft_token",
+                "draft_id",
+            )
+        ],
+        ("/approve", "evaluation_id"),
+    ],
+)
+def test_generated_routes_reject_unpaired_surrogate(client, route, field):
+    payload = draft_payload(
+        client, "Which control is stateful?", "Security groups", "Security groups are stateful."
+    )
+    if route == "/approve":
+        add_evaluation(client, payload)
+    if not route:
+        payload = {"deck_id": payload["deck_id"], "text": payload["source_text"]}
+
+        class UnusedGenerator:
+            def generate(self, text, max_cards):
+                pytest.fail("Malformed text reached the generator")
+
+        app.dependency_overrides[get_generator] = UnusedGenerator
+
+    invalid = (payload.get(field) or "") + "\ud800" if field != "accepted_answers" else ["\ud800"]
+    body = json.dumps({**payload, field: invalid}).encode("ascii")
+    assert rb"\ud800" in body
+    response = client.post(
+        f"/cards/generate{route}", content=body, headers={"Content-Type": "application/json"}
+    )
+    assert response.status_code == 422
+    assert client.get(f"/decks/{payload['deck_id']}/due").json() == []

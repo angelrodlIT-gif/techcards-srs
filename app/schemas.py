@@ -22,6 +22,23 @@ def reject_nul(value: str) -> str:
     return value
 
 
+def require_utf8_input(value: object) -> object:
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError("Text must be valid UTF-8") from None
+        elif isinstance(item, dict):
+            pending.extend(item)
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+    return value
+
+
 NoNul = AfterValidator(reject_nul)
 Text = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=5000), NoNul
@@ -185,6 +202,8 @@ class CardOut(BaseModel):
 
 
 class GenerateInput(BaseModel):
+    _require_utf8 = model_validator(mode="before")(require_utf8_input)
+
     deck_id: int = Field(gt=0)
     text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=10, max_length=20000)]
     max_cards: int = Field(default=6, ge=1, le=20)
