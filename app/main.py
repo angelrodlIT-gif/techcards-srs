@@ -14,7 +14,7 @@ from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, contains_eager, joinedload, selectinload
 from starlette.concurrency import run_in_threadpool
 
-from app.db import get_db
+from app.db import get_db, lock_personal_write, lock_sqlite_write, uses_local_postgres
 from app.generated_review import (
     GeneratedApprovalInput,
     GeneratedDraft,
@@ -33,6 +33,8 @@ from app.generator import (
 from app.learning import LearningSummary, summarize_learning
 from app.listening import AudioUnavailable, SynthesisLimitReached, listening_audio
 from app.models import Card, Deck, ErrorLog, GeneratedApproval, Review, Source
+from app.personal_data import delete_rows
+from app.personal_data import router as personal_data_router
 from app.pronunciation import MAX_BYTES, MEDIA_TYPES, TTL, comparison, recordings
 from app.remediation import STAR_PREFIX, build_remediation_draft
 from app.review_body import BoundedReviewRoute
@@ -98,6 +100,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="TechCards SRS", version="0.1.0", lifespan=lifespan)
+app.include_router(personal_data_router)
 DB = Annotated[Session, Depends(get_db)]
 Generator = Annotated[CardGenerator, Depends(get_generator)]
 Clock = Annotated[Callable[[], datetime], Depends(get_clock)]
@@ -154,6 +157,7 @@ def get_deck(deck_id: int, db: DB):
 
 @app.put("/decks/{deck_id}", response_model=DeckOut)
 def update_deck(deck_id: int, payload: DeckInput, db: DB):
+    lock_personal_write(db)
     deck = require(db, Deck, deck_id)
     deck.name, deck.description = payload.name, payload.description
     return save(db, deck)
@@ -161,8 +165,9 @@ def update_deck(deck_id: int, payload: DeckInput, db: DB):
 
 @app.delete("/decks/{deck_id}", status_code=204)
 def delete_deck(deck_id: int, db: DB):
-    db.delete(require(db, Deck, deck_id))
-    db.commit()
+    lock_personal_write(db)
+    require(db, Deck, deck_id)
+    delete_rows(db, Deck, Deck.id == deck_id)
     return Response(status_code=204)
 
 
@@ -240,6 +245,7 @@ def approve_generated_card(payload: GeneratedApprovalInput, db: DB, clock: Clock
     draft_id = payload.draft_id.hex
     receipt = GeneratedApproval(draft_id=draft_id, deck_id=deck_id)
     try:
+        lock_personal_write(db)
         db.add(receipt)
         # The insert acquires SQLite's write lock or PostgreSQL's FK lock on the deck.
         db.flush()
@@ -277,6 +283,7 @@ app.include_router(review_router)
 
 @app.post("/cards", response_model=CardOut, status_code=201)
 def create_card(payload: CardInput, db: DB, clock: Clock):
+    lock_personal_write(db)
     require(db, Deck, payload.deck_id)
     today = normalize_utc(clock()).date()
     return save(db, Card(**payload.model_dump(), due_date=today))
@@ -303,6 +310,7 @@ def get_card(card_id: int, db: DB):
 
 @app.put("/cards/{card_id}", response_model=CardOut)
 def update_card(card_id: int, payload: CardInput, db: DB):
+    lock_personal_write(db)
     card = require(db, Card, card_id)
     require(db, Deck, payload.deck_id)
     if (card.deck_id, card.kind, card.back) != (payload.deck_id, payload.kind, payload.back):
@@ -314,15 +322,16 @@ def update_card(card_id: int, payload: CardInput, db: DB):
 
 @app.delete("/cards/{card_id}", status_code=204)
 def delete_card(card_id: int, db: DB):
-    db.delete(require(db, Card, card_id))
-    db.commit()
+    lock_personal_write(db)
+    require(db, Card, card_id)
+    delete_rows(db, Card, Card.id == card_id)
     return Response(status_code=204)
 
 
 def record_review(
     db: Session, card_id: int, quality: int, clock: Callable[[], datetime]
 ) -> ReviewOut:
-    # PostgreSQL serializes reviews for the same card; SQLite is for sequential unit tests.
+    lock_sqlite_write(db)
     try:
         card = db.scalar(select(Card).where(Card.id == card_id).with_for_update())
         if card is None:
@@ -590,6 +599,7 @@ def get_template(template_id: str):
 
 @app.post("/templates/{template_id}/cards", response_model=CardOut, status_code=201)
 def create_card_from_template(template_id: str, payload: TemplateCardInput, db: DB, clock: Clock):
+    lock_personal_write(db)
     template = require_template(template_id)
     require(db, Deck, payload.deck_id)
     today = normalize_utc(clock()).date()
@@ -629,6 +639,7 @@ def save_source(db: Session, source: Source) -> Source:
 
 
 def lock_draft(db: Session, model, identifier: int, action: str, label: str):
+    lock_personal_write(db)
     row = db.scalar(select(model).where(model.id == identifier).with_for_update())
     if row is None:
         raise HTTPException(404, f"{model.__name__} not found")
@@ -691,6 +702,7 @@ def update_source(source_id: int, payload: SourceInput, db: DB):
 
 @app.delete("/sources/{source_id}", status_code=204)
 def delete_source(source_id: int, db: DB):
+    lock_personal_write(db)
     db.delete(require(db, Source, source_id))
     db.commit()
     return Response(status_code=204)
@@ -719,6 +731,7 @@ def approve_source(source_id: int, payload: SourceApproveInput, db: DB, clock: C
             back=payload.back,
             kind=payload.kind,
             source_label=source.label,
+            source_id=source.id,
             accepted_answers=payload.accepted_answers,
             explanation=payload.explanation,
             due_date=today,
@@ -768,6 +781,8 @@ def suggest_error(payload: ErrorSuggestionInput, db: DB):
         )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+    if not uses_local_postgres(db):
+        raise HTTPException(403, "Interview suggestions require a local PostgreSQL database")
     err = save(
         db,
         ErrorLog(
@@ -835,18 +850,16 @@ def update_error(error_id: int, payload: ErrorLogInput, db: DB):
 
 @app.delete("/errors/{error_id}", status_code=204)
 def delete_error(error_id: int, db: DB, delete_card: bool = Query(False)):
+    lock_personal_write(db)
     try:
         err = db.scalar(select(ErrorLog).where(ErrorLog.id == error_id).with_for_update())
         if err is None:
             raise HTTPException(404, "ErrorLog not found")
-        card_id = err.card_id
-        db.delete(err)
-        if delete_card and card_id is not None:
-            db.flush()
-            card = db.scalar(select(Card).where(Card.id == card_id).with_for_update())
-            if card is not None:
-                db.delete(card)
-        db.commit()
+        if delete_card:
+            delete_rows(db, ErrorLog, ErrorLog.id == error_id)
+        else:
+            db.delete(err)
+            db.commit()
     except Exception:
         db.rollback()
         raise

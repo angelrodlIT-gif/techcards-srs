@@ -47,6 +47,18 @@ Generation and evaluation store no input text. Approval stores the edited
 card and an approval receipt. Manual card creation and the separate source
 and error approval flows are outside generated-card review.
 
+### Migration 0008
+
+For a database at revision 0007, generate the upgrade with
+`uv run alembic upgrade 0007:0008 --sql`. The script assigns an identity
+to every existing deck when it runs. Generate the reverse migration with
+`uv run alembic downgrade 0008:0007 --sql`. The database rejects the downgrade
+if any approval receipts exist.
+
+Set `DATABASE_URL` to select SQLite or PostgreSQL when generating SQL. Run the
+complete script in a dedicated connection that stops on the first error
+(`sqlite3 -bail` or `psql -v ON_ERROR_STOP=1`).
+
 ### Observations from the reviewed fixtures
 
 - **Synthetic vacancy.** “Python scripting” directly answers which scripting
@@ -114,7 +126,7 @@ the bytes may remain in memory until expiry, eviction, or restart.
 - `POST /errors`, `GET /errors` (optional `status`, `offset`, `limit`), `GET/PUT/DELETE /errors/{id}`, `POST /errors/{id}/discard`, `POST /errors/{id}/approve`.
 - `POST /errors/{id}/approve` (`201`, `409` if not `draft`) atomically marks the error `approved`, creates a card (`kind` defaults to `behavioral` when omitted on `[STAR remediation]` entries and `interview_phrase` otherwise; explicit `kind`, `front`, `back`, `explanation` overrides are honored), and links them (`error_logs.card_id` FK `ON DELETE SET NULL`, exposed as `error.card_id` and `card.error_id`).
 - `GET /errors/export` (optional `status`, `offset`, `limit` `1..1000`) returns a UTC-timestamped JSON snapshot (`exported_at`, `count`, `items`) preserving each original `attempted` answer alongside its linked `card` schedule snapshot (or `null`).
-- **Consent, privacy, and retention:** Submitted interview text is stored only after explicit `consent: true`, exclusively in local loopback PostgreSQL (`127.0.0.1`) with zero third-party uploads. Do **not** submit employer-confidential, client, PII, or NDA material. Entries are retained locally until the learner deletes them (`GET /errors/export` is a read-only snapshot and does not delete stored rows): `DELETE /errors/{id}` (`204`) removes only the error log (keeping the card with `error_id: null`), while `DELETE /errors/{id}?delete_card=true` (`204`) atomically hard-deletes both the error log and its linked card (cascading that card's reviews).
+- **Consent, privacy, and retention:** Submitted interview text is stored only after explicit `consent: true`, exclusively in PostgreSQL through a local Unix socket (the default in Compose) or a loopback connection (`127.0.0.1` or `::1`), with zero third-party uploads. SQLite and non-loopback PostgreSQL connections return `403` before saving the interview. Do **not** submit employer-confidential, client, PII, or NDA material. Entries are retained locally until the learner deletes them (`GET /errors/export` is a read-only snapshot and does not delete stored rows): `DELETE /errors/{id}` (`204`) removes only the error log (keeping the card with `error_id: null`), while `DELETE /errors/{id}?delete_card=true` (`204`) atomically hard-deletes both the error log and its linked card (cascading that card's reviews).
 
 ## Pronunciation practice
 

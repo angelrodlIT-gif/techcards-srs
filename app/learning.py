@@ -69,7 +69,7 @@ def summarize_learning(db: Session, start: date | None, end: date | None) -> Lea
     statuses: Counter[str] = Counter()
     approved_cards: set[int] = set()
     undated_cards: set[int] = set()
-    dated_reviews: list[tuple[datetime, int, int, int]] = []
+    dated_reviews: list[tuple[datetime, int, int | None, int]] = []
     data_quality = DataQuality()
     for review_id, card_id, quality, reviewed_at, error_status in rows:
         if review_id is None:
@@ -77,7 +77,8 @@ def summarize_learning(db: Session, start: date | None, end: date | None) -> Lea
             if error_status == "approved" and card_id is not None:
                 approved_cards.add(card_id)
         elif reviewed_at is None:
-            undated_cards.add(card_id)
+            if card_id is not None:
+                undated_cards.add(card_id)
             data_quality.reviews_without_timestamp += 1
         else:
             # SQLite drops the offset when storing the app's UTC timestamps.
@@ -99,26 +100,29 @@ def summarize_learning(db: Session, start: date | None, end: date | None) -> Lea
         first_review = card_id not in previous_grade
         was_passing = previous_grade.get(card_id)
         if type(quality) is not int or not 0 <= quality <= 5:
-            previous_grade[card_id] = None
+            if card_id is not None:
+                previous_grade[card_id] = None
             data_quality.reviews_with_invalid_grade += in_range
             continue
         passing = quality >= 3
-        previous_grade[card_id] = passing
+        if card_id is not None:
+            previous_grade[card_id] = passing
         if not in_range:
             continue
 
         reviews.recall.denominator += 1
         reviews.recall.numerator += passing
-        if was_passing and card_id not in undated_cards:
-            reviews.lapse.denominator += 1
-            reviews.lapse.numerator += not passing
-        if first_review and card_id in approved_cards and card_id not in undated_cards:
-            first_review_recall.denominator += 1
-            first_review_recall.numerator += passing
+        if card_id is not None:
+            if was_passing and card_id not in undated_cards:
+                reviews.lapse.denominator += 1
+                reviews.lapse.numerator += not passing
+            if first_review and card_id in approved_cards and card_id not in undated_cards:
+                first_review_recall.denominator += 1
+                first_review_recall.numerator += passing
 
-        attempt = (card_id, reviewed_at, quality)
-        data_quality.possible_duplicate_reviews += attempt in seen_attempts
-        seen_attempts.add(attempt)
+            attempt = (card_id, reviewed_at, quality)
+            data_quality.possible_duplicate_reviews += attempt in seen_attempts
+            seen_attempts.add(attempt)
         if practice.last_review_at is None:
             practice.first_review_at = reviewed_at
             practice.first_review_cancun_date = cancun_date

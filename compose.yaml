@@ -17,8 +17,9 @@ services:
       - "127.0.0.1:${POSTGRES_HOST_PORT:-5435}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - postgres_socket:/var/run/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 3s
       timeout: 3s
       retries: 20
@@ -27,11 +28,13 @@ services:
       context: .
       target: runtime
     environment: &app_environment
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-techcards}:${POSTGRES_PASSWORD:-local-development-only}@db:5432/${POSTGRES_DB:-techcards}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-techcards}:${POSTGRES_PASSWORD:-local-development-only}@/${POSTGRES_DB:-techcards}?host=/var/run/postgresql
       GENERATOR_PROVIDER: ${GENERATOR_PROVIDER:-mock}
     depends_on:
       db:
         condition: service_healthy
+    volumes:
+      - postgres_socket:/var/run/postgresql:ro
     command: ["alembic", "upgrade", "head"]
   api:
     build:
@@ -44,6 +47,8 @@ services:
       GENERATOR_BASE_URL: ${GENERATOR_BASE_URL:-https://api.openai.com/v1}
       GENERATOR_TIMEOUT_SECONDS: ${GENERATOR_TIMEOUT_SECONDS:-30}
       GENERATOR_MAX_INPUT_CHARS: ${GENERATOR_MAX_INPUT_CHARS:-8000}
+    volumes:
+      - postgres_socket:/var/run/postgresql:ro
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
@@ -63,4 +68,5 @@ services:
       DATABASE_URL: sqlite://
     command: ["pytest", "-q"]
 volumes:
+  postgres_socket:
   postgres_data:

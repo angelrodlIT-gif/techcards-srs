@@ -874,6 +874,12 @@ volumes:
       techcards.verify.run_id: {q_safe_ascii(run_id)}
       techcards.verify.run_nonce: {q_safe_ascii(run_nonce)}
       techcards.verify.instance_dir_sha256: {q_safe_ascii(instance_dir_sha256)}
+  postgres_socket:
+    name: {q_safe_ascii(f"{compose_project}_postgres_socket")}
+    labels:
+      techcards.verify.run_id: {q_safe_ascii(run_id)}
+      techcards.verify.run_nonce: {q_safe_ascii(run_nonce)}
+      techcards.verify.instance_dir_sha256: {q_safe_ascii(instance_dir_sha256)}
 networks:
   default:
     name: {q_safe_ascii(f"{compose_project}_default")}

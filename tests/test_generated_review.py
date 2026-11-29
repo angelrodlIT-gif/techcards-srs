@@ -4,10 +4,12 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import event
+from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from app.db import get_db
 from app.main import app
+from app.models import Deck
 
 
 @pytest.mark.parametrize(
@@ -270,14 +272,16 @@ def test_approval_rejects_missing_evidence_and_draft_tampering(client):
 
 def test_recreated_sqlite_deck_rejects_stale_draft(client, db_engine):
     if db_engine.dialect.name != "sqlite":
-        pytest.skip("SQLite can reuse a deleted deck ID")
+        pytest.skip("Exercises SQLite with an explicitly restored deck ID")
     payload = draft_payload(
         client, "Which control is stateful?", "Security groups", "Security groups are stateful."
     )
     add_evaluation(client, payload)
     deck_id = payload["deck_id"]
     assert client.delete(f"/decks/{deck_id}").status_code == 204
-    assert client.post("/decks", json={"name": "Replacement"}).json()["id"] == deck_id
+    with Session(db_engine) as db:
+        db.add(Deck(id=deck_id, name="Replacement"))
+        db.commit()
     assert client.post("/cards/generate/approve", json=payload).status_code == 404
     assert client.get(f"/decks/{deck_id}/due").json() == []
 

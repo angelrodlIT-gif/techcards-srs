@@ -164,7 +164,7 @@ class CardInput(CardPayloadBase):
 
 class CardOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
-    deck_id: int
+    deck_id: int | None
     front: str
     back: str
     kind: Kind
@@ -269,7 +269,7 @@ class StudyCardPrompt(BaseModel):
 
 class StudyCardReveal(BaseModel):
     card_id: int
-    deck_id: int
+    deck_id: int | None
     back: str
     accepted_answers: list[str] = Field(default_factory=list)
     explanation: str | None = None
@@ -306,7 +306,7 @@ class PronunciationCompareInput(BaseModel):
 
 class PronunciationCompareOut(BaseModel):
     card_id: int
-    deck_id: int
+    deck_id: int | None
     kind: Kind
     reference_text: str
     card_explanation: str | None = None
@@ -396,7 +396,7 @@ class ErrorSuggestionOut(BaseModel):
 class ErrorExportCardOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int
-    deck_id: int
+    deck_id: int | None
     front: str
     back: str
     kind: Kind
