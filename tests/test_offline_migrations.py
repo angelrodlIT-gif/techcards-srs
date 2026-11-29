@@ -18,7 +18,7 @@ def test_sqlite_offline_upgrade_to_head(tmp_path):
     sql = alembic(f"sqlite:///{path}", "upgrade", "head", "--sql")
     with sqlite3.connect(path) as db:
         db.executescript(sql)
-        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == ("0008",)
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == ("0009",)
 
 
 def test_sqlite_offline_personal_data_round_trip(tmp_path):
@@ -159,7 +159,7 @@ def test_generated_review_offline_matches_online(tmp_path, db_engine, dialect):
                 if offline:
                     apply_offline_sql(db, url, "upgrade", "head")
                     alembic(url, "check")
-                    apply_offline_sql(db, url, "downgrade", "0008:0007")
+                    apply_offline_sql(db, url, "downgrade", "0009:0007")
                 else:
                     alembic(url, "upgrade", "0007")
 
@@ -172,7 +172,6 @@ def test_generated_review_offline_matches_online(tmp_path, db_engine, dialect):
                     apply_offline_sql(db, url, "upgrade", "0007:0008")
                 else:
                     alembic(url, "upgrade", "0008")
-                alembic(url, "check")
 
                 decks = db.exec_driver_sql(
                     "SELECT id, name, incarnation FROM decks ORDER BY id"
@@ -225,6 +224,7 @@ def test_generated_review_offline_matches_online(tmp_path, db_engine, dialect):
                     apply_offline_sql(db, url, "upgrade", "0007:0008")
                 else:
                     alembic(url, "upgrade", "0008")
+                alembic(url, "upgrade", "head")
                 alembic(url, "check")
         finally:
             engine.dispose()
@@ -233,3 +233,62 @@ def test_generated_review_offline_matches_online(tmp_path, db_engine, dialect):
                     db.execute(sa.schema.DropSchema(schema, cascade=True))
 
     assert snapshots[0] == snapshots[1] == [(42, "First", ""), (43, "Second", "")]
+
+
+@pytest.mark.parametrize("offline", [False, True])
+@pytest.mark.parametrize("dialect", ["sqlite", "postgresql"])
+def test_interviews_migration_round_trip(tmp_path, db_engine, offline, dialect):
+    schema = None
+    if dialect == "sqlite":
+        engine = sa.create_engine(f"sqlite:///{tmp_path / 'interviews.sqlite'}")
+    else:
+        if db_engine.dialect.name != dialect:
+            pytest.skip("Requires the disposable PostgreSQL test database")
+        schema = f"offline_{uuid4().hex}"
+        with db_engine.begin() as db:
+            db.execute(sa.schema.CreateSchema(schema))
+        engine = sa.create_engine(
+            db_engine.url.update_query_dict({"options": f"-csearch_path={schema}"})
+        )
+
+    def migrate(db, direction, start, end):
+        if offline:
+            apply_offline_sql(db, url, direction, f"{start}:{end}")
+        else:
+            alembic(url, direction, end)
+
+    try:
+        url = engine.url.render_as_string(hide_password=False)
+        alembic(url, "upgrade", "0008")
+        with engine.connect() as db:
+            migrate(db, "upgrade", "0008", "0009")
+            alembic(url, "check")
+            db.exec_driver_sql(
+                "INSERT INTO interview_sessions VALUES "
+                "('sample', 'cloud_support', NULL, '2026-11-29 12:00:00', FALSE, '[]')"
+            )
+            db.commit()
+            error = sa.exc.DBAPIError if dialect == "postgresql" else sqlite3.IntegrityError
+            if offline:
+                with pytest.raises(error, match="would delete interview sessions"):
+                    migrate(db, "downgrade", "0009", "0008")
+            else:
+                with pytest.raises(subprocess.CalledProcessError):
+                    migrate(db, "downgrade", "0009", "0008")
+            db.rollback()
+            assert db.exec_driver_sql("SELECT id FROM interview_sessions").scalar_one() == "sample"
+            assert db.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == (
+                "0009"
+            )
+            db.exec_driver_sql("DELETE FROM interview_sessions")
+            db.commit()
+            migrate(db, "downgrade", "0009", "0008")
+            assert not sa.inspect(db).has_table("interview_sessions")
+            db.commit()
+            migrate(db, "upgrade", "0008", "0009")
+            assert db.exec_driver_sql("SELECT count(*) FROM interview_sessions").scalar_one() == 0
+    finally:
+        engine.dispose()
+        if schema is not None:
+            with db_engine.begin() as db:
+                db.execute(sa.schema.DropSchema(schema, cascade=True))

@@ -38,6 +38,7 @@ from app.generator import (
     GeneratorUpstreamError,
     get_generator,
 )
+from app.interviews import router as interviews_router
 from app.learning import LearningSummary, summarize_learning
 from app.listening import AudioUnavailable, SynthesisLimitReached, listening_audio
 from app.models import Card, Deck, ErrorLog, GeneratedApproval, Review, Source
@@ -109,6 +110,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="TechCards SRS", version="0.1.0", lifespan=lifespan)
 app.include_router(personal_data_router)
+app.include_router(interviews_router)
 DB = Annotated[Session, Depends(get_db)]
 Generator = Annotated[CardGenerator, Depends(get_generator)]
 Clock = Annotated[Callable[[], datetime], Depends(get_clock)]
@@ -127,7 +129,12 @@ def database_failure() -> JSONResponse:
 @app.exception_handler(RequestValidationError)
 async def handle_request_validation_error(request: Request, exc: RequestValidationError):
     if isinstance(request.scope.get("route"), BoundedReviewRoute):
-        return JSONResponse(status_code=422, content={"detail": "Invalid generated-card request"})
+        detail = (
+            "Invalid interview request"
+            if request.scope["route"].path.startswith("/interviews")
+            else "Invalid generated-card request"
+        )
+        return JSONResponse(status_code=422, content={"detail": detail})
     try:
         return await request_validation_exception_handler(request, exc)
     except UnicodeEncodeError:
