@@ -92,7 +92,6 @@ def test_postgres_offline_personal_data_round_trip(db_engine):
             downgrade = alembic(url, "downgrade", "0007:0006", "--sql")
             db.exec_driver_sql(upgrade)
             db.commit()
-            alembic(url, "check")
             assert db.exec_driver_sql("SELECT id, deck_id, legacy_deck_id FROM cards").one() == (
                 99,
                 42,

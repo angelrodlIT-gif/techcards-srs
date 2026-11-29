@@ -53,14 +53,16 @@ def downgrade():
             )
             op.execute("DROP TABLE _0008_guard")
         else:
-            op.execute(f"""
+            op.execute(
+                f"""
                 DO $$
                 BEGIN
                     IF EXISTS (SELECT 1 FROM generated_approvals) THEN
                         RAISE EXCEPTION '{LOSS_MESSAGE}';
                     END IF;
-                END $$;
-            """)
+                END $$
+                """.strip()
+            )
     elif op.get_bind().scalar(sa.text("SELECT 1 FROM generated_approvals LIMIT 1")):
         raise RuntimeError(f"{LOSS_MESSAGE}.")
     op.drop_table("generated_approvals")
