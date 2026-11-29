@@ -239,3 +239,32 @@ def test_personal_export_and_erasure_of_current_recording(client):
     assert client.get(recording).status_code == 404
     assert client.get(audio_export).json()["data"]["recordings"] == []
     assert client.get(f"/cards/{card_id}").status_code == 200
+
+
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+@pytest.mark.parametrize(
+    "header",
+    [
+        "Forwarded",
+        "X-Forwarded-For",
+        "X-Forwarded-Host",
+        "X-Forwarded-Proto",
+        "X-Forwarded-Port",
+        "X-Forwarded-Prefix",
+        "X-Forwarded-Custom",
+        "X-Real-IP",
+        "Via",
+        "CF-Connecting-IP",
+        "True-Client-IP",
+        "X-Client-IP",
+        "X-Cluster-Client-IP",
+        "Fastly-Client-IP",
+    ],
+)
+def test_recording_controls_reject_proxy_headers(client, header, method):
+    path = (
+        "/personal-data/export?include_recordings=true"
+        if method == "GET"
+        else "/personal-data/recordings/1"
+    )
+    assert client.request(method, path, headers={header: "proxy"}).status_code == 403

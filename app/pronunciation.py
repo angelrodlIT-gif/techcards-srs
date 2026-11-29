@@ -11,6 +11,19 @@ MAX_BYTES = 512 * 1024
 MAX_CLIPS = 32
 TTL = 3600
 MEDIA_TYPES = {"audio/webm", "audio/ogg", "audio/wav", "audio/x-wav", "audio/mpeg", "audio/mp4"}
+PROXY_HEADERS = frozenset(
+    {
+        "forwarded",
+        "via",
+        "x-real-ip",
+        "cf-connecting-ip",
+        "cf-connecting-ipv6",
+        "true-client-ip",
+        "x-client-ip",
+        "x-cluster-client-ip",
+        "fastly-client-ip",
+    }
+)
 RecordingKey = tuple[int, str | None]
 
 
@@ -76,8 +89,10 @@ def require_loopback(request: Request, detail: str) -> None:
         request.client is None
         or request.client.host not in {"127.0.0.1", "::1"}
         or request.url.hostname not in {"127.0.0.1", "::1", "localhost"}
-        or "forwarded" in request.headers
-        or "x-forwarded-for" in request.headers
+        or any(
+            name.lower() in PROXY_HEADERS or name.lower().startswith("x-forwarded-")
+            for name in request.headers
+        )
     ):
         raise HTTPException(403, detail)
 

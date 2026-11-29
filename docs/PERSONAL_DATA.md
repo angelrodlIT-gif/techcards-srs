@@ -77,6 +77,46 @@ direct loopback. The card and its reviews are preserved. A missing current
 clip returns 404. Deleting the card or a verified parent also discards the
 clip. Changing the card's pronunciation reference discards its previous clip.
 
+With Docker Compose, run these commands from the project directory. The
+published host port forwards connections into the container, where the API
+sees a non-loopback peer and returns 403. Run the request from inside the
+`api` service to reach its loopback interface. The export file is written
+on the host.
+
+```bash
+(
+  umask 077
+  docker compose exec -T api python -c '
+import sys
+from urllib.request import urlopen
+
+with urlopen("http://127.0.0.1:8000/personal-data/export?include_recordings=true") as response:
+    sys.stdout.buffer.write(response.read())
+' > techcards-personal-data-v2.json
+)
+```
+
+Set `card_id` to the entry's `card_id` from `data.recordings`. The command
+prints 204 on success.
+
+```bash
+card_id=1
+docker compose exec -T api python -c '
+import sys
+from urllib.request import Request, urlopen
+
+card_id = int(sys.argv[1])
+url = f"http://127.0.0.1:8000/personal-data/recordings/{card_id}"
+with urlopen(Request(url, method="DELETE")) as response:
+    print(response.status)
+' "$card_id"
+```
+
+The loopback check rejects forwarding headers, including `Forwarded`,
+`X-Forwarded-*`, `Via`, and known client-IP headers. A local proxy that
+strips all such headers is indistinguishable from a direct local client.
+Keep these routes off reverse proxies.
+
 The in-memory store expires clips after one hour, evicts older clips at
 capacity, and clears them on process shutdown. Backups restore the database
 only. Save the audio export before expiry if you need a portable copy. Decode
