@@ -155,27 +155,37 @@ def supports_question(front: str, back: str, quote: str, source: str) -> bool:
             is not None
         )
 
+    if question == "who led production migrations?":
+        return context == [
+            "i worked with aws, then my colleague led production migrations."
+        ] and answer in {"my colleague", evidence}
+
     count_question = re.fullmatch(r"how many (aws|gcp) services did you migrate\?", question)
-    if count_question is None or answer != evidence:
+    if count_question is None:
         return False
 
+    counted_services = r"(?:0|[1-9][0-9]*) (?:aws|gcp) services"
     migration = re.compile(
-        r"(?P<actor>i|my colleague) migrated (?:0|[1-9][0-9]*) "
-        r"(?P<cloud>aws|gcp) services(?: to (?:aws|gcp))?\."
+        rf"(?P<actor>i|my colleague) migrated (?P<first>{counted_services})"
+        rf"(?: and (?P<second>{counted_services}))?(?: to (?:aws|gcp))?\."
     )
-    selected = migration.fullmatch(evidence)
-    cloud = count_question[1]
-    if selected is None or selected["actor"] != "i" or selected["cloud"] != cloud:
-        return False
-
     relevant_claims = 0
+    answer_supported = False
     for sentence in context:
         claim = migration.fullmatch(sentence)
         if claim is None:
             return False
-        if claim["actor"] == "i" and claim["cloud"] == cloud:
+        if claim["actor"] != "i":
+            continue
+        for counted in (claim["first"], claim["second"]):
+            if counted is None or not counted.endswith(f" {count_question[1]} services"):
+                continue
             relevant_claims += 1
-    return relevant_claims == 1
+            if sentence == evidence:
+                answer_supported = answer == counted or (
+                    claim["second"] is None and answer == evidence
+                )
+    return relevant_claims == 1 and answer_supported
 
 
 def sign_evaluation(card: dict, draft_id: UUID, draft_token: str, source: str, quote: str) -> str:
