@@ -29,6 +29,9 @@ from app.schemas import (
 
 ReviewToken = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 _EVALUATION_KEY = token_bytes(32)
+_GROUPED_INTEGER = r"[1-9][0-9]{0,2}(?:(?:,[0-9]{3})+|(?: [0-9]{3})+)"
+_SAVINGS_AMOUNT = rf"(?:[0-9]+|{_GROUPED_INTEGER})(?:\.[0-9]{{2}})?"
+_SERVICE_COUNT = rf"(?:0|[1-9][0-9]*|{_GROUPED_INTEGER})"
 
 
 class GeneratedDraft(BaseModel):
@@ -151,8 +154,7 @@ def supports_question(front: str, back: str, quote: str, source: str) -> bool:
         return (
             context == [evidence]
             and answer == evidence
-            and re.fullmatch(r"i saved \$([0-9]+|[1-9][0-9]{0,2}(?:,[0-9]{3})+)\.", evidence)
-            is not None
+            and re.fullmatch(rf"i saved \${_SAVINGS_AMOUNT}\.", evidence) is not None
         )
 
     if question == "who led production migrations?":
@@ -164,7 +166,7 @@ def supports_question(front: str, back: str, quote: str, source: str) -> bool:
     if count_question is None:
         return False
 
-    counted_services = r"(?:0|[1-9][0-9]*) (?:aws|gcp) services"
+    counted_services = rf"{_SERVICE_COUNT} (?:aws|gcp) services"
     migration = re.compile(
         rf"(?P<actor>i|my colleague) migrated (?P<first>{counted_services})"
         rf"(?: and (?P<second>{counted_services}))?(?: to (?:aws|gcp))?\."

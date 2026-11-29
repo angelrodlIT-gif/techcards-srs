@@ -188,6 +188,24 @@ def test_evaluation_context_approval(client, front, back, source, supported):
             id="embedded-quote",
         ),
         pytest.param(
+            "How much did you save?",
+            "I saved $2,170.25.",
+            "I saved $1,170.25.",
+            id="different-complete-amount",
+        ),
+        pytest.param(
+            "How much did you save?",
+            "I saved $1,2,300.25.",
+            "I saved $1,2,300.25.",
+            id="malformed-amount",
+        ),
+        pytest.param(
+            "How many AWS services did you migrate?",
+            "I migrated 2 170 AWS services.",
+            "I migrated 1 170 AWS services. My colleague migrated 2 170 AWS services.",
+            id="grouped-count-wrong-actor",
+        ),
+        pytest.param(
             "What was the metric?", "2 170%.", "1 170% at first. 2 later.", id="space-grouping"
         ),
         pytest.param(
@@ -296,6 +314,25 @@ def add_evaluation(client, payload):
             "I migrated １２ AWS services.",
             "I migrated １２ AWS services.",
             id="fullwidth-count",
+        ),
+        *(
+            pytest.param(
+                "How much did you save?",
+                f"I saved ${amount}.",
+                f"I saved ${amount}.",
+                id=f"savings-{label}",
+            )
+            for label, amount in (
+                ("decimal", "50,000.25"),
+                ("thin-space", "50\u2009000"),
+                ("narrow-nbsp", "50\u202f000"),
+            )
+        ),
+        pytest.param(
+            "How many AWS services did you migrate?",
+            "I migrated 1,170 AWS services.",
+            "I migrated 1,170 AWS services. My colleague migrated 2,170 AWS services.",
+            id="grouped-count",
         ),
         pytest.param(
             "How much did you save?", "I saved $50,000.", "I saved $50,000.", id="exact-metric"
