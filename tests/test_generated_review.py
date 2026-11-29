@@ -325,6 +325,7 @@ def add_evaluation(client, payload):
             for label, amount in (
                 ("decimal", "50,000.25"),
                 ("thin-space", "50\u2009000"),
+                ("nbsp", "50\u00a0000"),
                 ("narrow-nbsp", "50\u202f000"),
             )
         ),
@@ -357,6 +358,40 @@ def test_reviewed_fixture_is_due_once(client, front, back, source):
     assert client.get(f"/decks/{payload['deck_id']}/due").json() == [approval.json()]
     assert client.delete(f"/cards/{approval.json()['id']}").status_code == 204
     assert client.post("/cards/generate/approve", json=payload).status_code == 409
+
+
+@pytest.mark.parametrize(
+    "separator",
+    [
+        pytest.param("\n\n", id="paragraph"),
+        pytest.param("\t", id="tab"),
+        pytest.param("\r", id="cr"),
+        pytest.param("\f", id="form-feed"),
+        pytest.param("\v", id="vertical-tab"),
+        pytest.param("\x85", id="nel"),
+        pytest.param("\u2028", id="line"),
+        pytest.param("\u2029", id="paragraph-separator"),
+        pytest.param("\u2002", id="en-space"),
+        pytest.param(" \u2009", id="mixed-spaces"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("front", "statement"),
+    [
+        ("How much did you save?", "I saved $50{}000.25."),
+        ("How many AWS services did you migrate?", "I migrated 50{}000 AWS services."),
+    ],
+    ids=["savings", "count"],
+)
+def test_control_whitespace_never_groups_metrics(client, separator, front, statement):
+    source = statement.format(separator)
+    payload = draft_payload(client, front, source, source)
+    result = client.post("/cards/generate/evaluate", json=payload)
+    assert result.status_code == 200
+    assert result.json()["evaluation_id"] is None
+    approval = client.post("/cards/generate/approve", json={**payload, "evaluation_id": "0" * 64})
+    assert approval.status_code == 422
+    assert client.get(f"/decks/{payload['deck_id']}/due").json() == []
 
 
 def test_evaluation_has_no_database_dependency(client):

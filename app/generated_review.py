@@ -29,6 +29,8 @@ from app.schemas import (
 
 ReviewToken = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 _EVALUATION_KEY = token_bytes(32)
+# Validate raw digit gaps before NFKC and whitespace folding erase the separators.
+_INVALID_METRIC_SPACE = re.compile(r"\d(?![ \u00a0\u2009\u202f]\d)\s+\d")
 _GROUPED_INTEGER = r"[1-9][0-9]{0,2}(?:(?:,[0-9]{3})+|(?: [0-9]{3})+)"
 _SAVINGS_AMOUNT = rf"(?:[0-9]+|{_GROUPED_INTEGER})(?:\.[0-9]{{2}})?"
 _SERVICE_COUNT = rf"(?:0|[1-9][0-9]*|{_GROUPED_INTEGER})"
@@ -126,6 +128,9 @@ def supports_question(front: str, back: str, quote: str, source: str) -> bool:
         for text in (front, back, quote, source)
         for char in text
     ):
+        return False
+
+    if any(_INVALID_METRIC_SPACE.search(text) for text in (front, back, quote, source)):
         return False
 
     # Match whole statements in a closed source grammar. Unknown surrounding
