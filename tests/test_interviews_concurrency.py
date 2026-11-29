@@ -148,30 +148,44 @@ def test_deleted_session_ids_cannot_modify_replacement(local_client, monkeypatch
         assert all(turn[field] is None for field in ("answer", "feedback", "review"))
 
 
-def test_sqlite_begins_write_transaction_before_read(local_client, db_engine):
-    if db_engine.dialect.name != "sqlite":
-        pytest.skip("pysqlite transaction trace")
-
-    client = local_client
-    _, turn_path = session_paths(create_session(client))
+@pytest.mark.parametrize("db_engine", ["configured", "file"], indirect=True)
+def test_answer_takes_write_lock_before_read(local_client, db_engine):
+    sqlite = db_engine.dialect.name == "sqlite"
+    _, turn_path = session_paths(create_session(local_client))
     trace = []
 
+    def transaction_active(connection):
+        raw = connection.connection.driver_connection
+        if sqlite:
+            return raw.in_transaction
+        return raw.info.transaction_status.name == "INTRANS"
+
+    def record(connection, operation):
+        trace.append((operation, connection.get_transaction(), transaction_active(connection)))
+
     def record_begin(connection):
-        trace.append(("SQLAlchemy begin", connection.connection.driver_connection.in_transaction))
+        record(connection, "SQLAlchemy begin")
 
     def record_sql(connection, _cursor, statement, *_):
-        raw = connection.connection.driver_connection
-        trace.append((statement, raw.in_transaction))
+        if statement == "BEGIN IMMEDIATE" or statement.startswith("SELECT pg_advisory_xact_lock("):
+            record(connection, "lock")
+        elif statement.startswith("SELECT") and "FROM interview_sessions" in statement:
+            record(connection, "read")
 
     event.listen(db_engine, "begin", record_begin)
-    event.listen(db_engine, "before_cursor_execute", record_sql)
+    # Observe successful SQL execution, so a lock call alone cannot satisfy the test.
+    event.listen(db_engine, "after_cursor_execute", record_sql)
     try:
-        assert client.post(f"{turn_path}/answer", json=ANSWERS[0]).status_code == 200
+        assert local_client.post(f"{turn_path}/answer", json=ANSWERS[0]).status_code == 200
     finally:
-        event.remove(db_engine, "before_cursor_execute", record_sql)
+        event.remove(db_engine, "after_cursor_execute", record_sql)
         event.remove(db_engine, "begin", record_begin)
 
-    assert trace[:2] == [("SQLAlchemy begin", False), ("BEGIN IMMEDIATE", False)]
-    statement, transaction_active = trace[2]
-    assert statement.startswith("SELECT") and "interview_sessions" in statement
-    assert transaction_active
+    assert [operation for operation, _, _ in trace] == ["SQLAlchemy begin", "lock", "read"]
+    if sqlite:
+        assert trace[0][2] is False
+    _, lock_transaction, lock_active = trace[1]
+    _, read_transaction, read_active = trace[2]
+    assert lock_transaction is not None
+    assert lock_transaction is read_transaction
+    assert lock_active and read_active
