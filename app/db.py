@@ -19,6 +19,10 @@ def get_engine():
     return engine
 
 
+def get_database_dialect() -> str:
+    return get_engine().dialect.name
+
+
 def lock_sqlite_write(db: Session) -> None:
     if db.get_bind().dialect.name == "sqlite":
         db.execute(text("BEGIN IMMEDIATE"))

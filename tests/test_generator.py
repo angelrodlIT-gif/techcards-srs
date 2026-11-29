@@ -8,7 +8,6 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import UTC, datetime
 
 import pytest
 from fastapi.testclient import TestClient
@@ -260,7 +259,7 @@ def test_mock_provider_ignores_invalid_ai_only_settings(client, monkeypatch, ai_
             "/cards/generate",
             json={"deck_id": did, "text": "AWS Python troubleshooting role", "max_cards": 3},
         )
-        assert res.status_code == 201
+        assert res.status_code == 200
         assert len(res.json()) == 3
     finally:
         _clear_generator_env(monkeypatch)
@@ -566,8 +565,7 @@ def test_network_error_maps_to_502_without_leaking_secret():
     assert secret not in str(exc_info.value)
 
 
-def test_api_generate_with_opt_in_adapter_persists_validated_cards(client, set_clock):
-    set_clock(datetime(2026, 11, 24, 15, 0, 0, tzinfo=UTC))
+def test_api_generate_with_opt_in_adapter_returns_validated_drafts(client):
     did = _create_deck(client)
     body = _chat_completion_bytes(
         {
@@ -596,16 +594,15 @@ def test_api_generate_with_opt_in_adapter_persists_validated_cards(client, set_c
         "/cards/generate",
         json={"deck_id": did, "text": "PostgreSQL transactional migrations role", "max_cards": 5},
     )
-    assert response.status_code == 201
+    assert response.status_code == 200
     cards = response.json()
     assert len(cards) == 2
     assert cards[0]["front"] == "Explain PostgreSQL transactions."
     assert cards[0]["back"] == "Atomic units of work that commit or roll back together."
     assert cards[0]["kind"] == "vocabulary"
-    assert cards[0]["due_date"] == "2026-11-24"
     assert cards[1]["kind"] == "behavioral"
     assert len(captured) == 1
-    assert len(client.get("/cards", params={"deck_id": did}).json()) == 2
+    assert client.get("/cards", params={"deck_id": did}).json() == []
 
 
 def test_api_generate_missing_deck_does_not_call_provider(client):
@@ -1913,7 +1910,7 @@ def test_generate_cards_releases_db_transaction_and_pool_connection_during_gener
                 "/cards/generate",
                 json={"deck_id": did, "text": "Connection pool hygiene in FastAPI", "max_cards": 1},
             )
-            assert res.status_code == 201
+            assert res.status_code == 200
             assert len(res.json()) == 1
             assert observed == {
                 "in_transaction": False,
@@ -1949,52 +1946,6 @@ def test_generate_cards_returns_404_when_deck_deleted_during_generation(client, 
     res = client.post(
         "/cards/generate",
         json={"deck_id": did, "text": "Concurrent deck deletion during generation", "max_cards": 1},
-    )
-    assert res.status_code == 404
-    assert res.json()["detail"] == "Deck not found"
-
-    with Session(db_engine) as check_session:
-        assert check_session.scalars(select(Card)).all() == []
-
-
-def test_generate_cards_returns_404_when_deck_deleted_just_before_commit(client, db_engine):
-    if db_engine.dialect.name == "sqlite":
-        pytest.skip("A separate writer cannot delete the deck while SQLite holds its write lock")
-    did = _create_deck(client)
-    deleted_once = False
-
-    def override_db_with_commit_race():
-        with Session(db_engine) as session:
-
-            @event.listens_for(session, "before_flush")
-            def delete_deck_before_flush(_sess, _flush_context, _instances):
-                nonlocal deleted_once
-                if deleted_once:
-                    return
-                deleted_once = True
-                with Session(db_engine) as other_session:
-                    deck = other_session.get(Deck, did)
-                    if deck is not None:
-                        other_session.delete(deck)
-                        other_session.commit()
-
-            yield session
-
-    class StaticGenerator:
-        def generate(self, text_input: str, max_cards: int) -> list[GeneratedCard]:
-            return [
-                GeneratedCard(
-                    front="Explain IntegrityError handling on commit.",
-                    back="Roll back and map missing parent deck FK errors to 404.",
-                    kind="vocabulary",
-                )
-            ]
-
-    app.dependency_overrides[get_db] = override_db_with_commit_race
-    app.dependency_overrides[get_generator] = lambda: StaticGenerator()
-    res = client.post(
-        "/cards/generate",
-        json={"deck_id": did, "text": "Concurrent deck deletion before commit", "max_cards": 1},
     )
     assert res.status_code == 404
     assert res.json()["detail"] == "Deck not found"
@@ -2116,12 +2067,12 @@ def test_concurrent_generation_burst_is_bounded_and_leaves_workers_free_for_othe
                 release_generation.set()
                 in_flight_responses = [future.result(timeout=5.0) for future in in_flight_futures]
                 assert [res.status_code for res in in_flight_responses] == [
-                    201
+                    200
                 ] * MAX_CONCURRENT_GENERATIONS
 
             # Slots must be released so a subsequent generation request succeeds.
             follow_up = concurrent_client.post("/cards/generate", json=payload)
-            assert follow_up.status_code == 201
+            assert follow_up.status_code == 200
             assert len(follow_up.json()) == 1
             assert total_provider_calls == MAX_CONCURRENT_GENERATIONS + 1
     finally:
@@ -2531,7 +2482,7 @@ def test_mock_generator_is_unaffected_by_hosted_concurrency_limit(tmp_path, monk
                     for _ in range(total_requests)
                 ]
                 responses = [future.result(timeout=5.0) for future in futures]
-            assert [res.status_code for res in responses] == [201] * total_requests
+            assert [res.status_code for res in responses] == [200] * total_requests
             assert all(len(res.json()) == 2 for res in responses)
     finally:
         for _ in range(MAX_CONCURRENT_GENERATIONS):
@@ -2930,7 +2881,7 @@ def test_chunked_strict_crlf_size_and_trailer_lines_return_502_and_persist_no_ca
     assert client.get("/cards", params={"deck_id": did}).json() == []
 
 
-def test_valid_chunked_response_with_extension_and_trailer_over_real_loopback_http_returns_201(
+def test_valid_chunked_response_with_extension_and_trailer_over_real_loopback_http_returns_draft(
     client,
 ):
     valid_body = _chat_completion_bytes(
@@ -2999,11 +2950,11 @@ def test_valid_chunked_response_with_extension_and_trailer_over_real_loopback_ht
             "/cards/generate",
             json={"deck_id": did, "text": "Valid HTTP chunked framing over loopback socket"},
         )
-        assert res.status_code == 201
+        assert res.status_code == 200
         cards = res.json()
         assert len(cards) == 1
         assert cards[0]["front"] == "What constitutes a valid HTTP/1.1 chunked response?"
-        assert len(client.get("/cards", params={"deck_id": did}).json()) == 1
+        assert client.get("/cards", params={"deck_id": did}).json() == []
     finally:
         server_thread.join(timeout=2.0)
 
@@ -3093,7 +3044,7 @@ def test_duplicate_zero_content_length_with_trailing_json_fake_response_returns_
     assert client.get("/cards", params={"deck_id": did}).json() == []
 
 
-def test_chunked_response_with_bws_before_extension_semicolon_returns_201_and_persists(client):
+def test_chunked_response_with_bws_before_extension_semicolon_returns_draft(client):
     valid_body = _chat_completion_bytes(
         {
             "cards": [
@@ -3127,11 +3078,11 @@ def test_chunked_response_with_bws_before_extension_semicolon_returns_201_and_pe
         "/cards/generate",
         json={"deck_id": did, "text": "HTTP/1.1 chunk extension BWS handling"},
     )
-    assert res.status_code == 201
+    assert res.status_code == 200
     cards = res.json()
     assert len(cards) == 1
     assert cards[0]["front"] == "Does HTTP/1.1 allow BWS before a chunk extension semicolon?"
-    assert len(client.get("/cards", params={"deck_id": did}).json()) == 1
+    assert client.get("/cards", params={"deck_id": did}).json() == []
 
 
 @pytest.mark.parametrize(

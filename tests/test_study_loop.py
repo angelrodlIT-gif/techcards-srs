@@ -90,7 +90,7 @@ def test_study_next_reveal_grade_and_existing_routes(client, set_clock):
     gen = client.post(
         "/cards/generate", json={"deck_id": did, "text": "AWS Linux Python network", "max_cards": 2}
     )
-    assert gen.status_code == 201 and len(gen.json()) == 2
+    assert gen.status_code == 200 and len(gen.json()) == 2
 
 
 @pytest.mark.parametrize("quality", [-1, 6, True, 2.5, "5"])

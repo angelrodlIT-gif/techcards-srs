@@ -1,18 +1,37 @@
+import logging
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime
+from hmac import compare_digest
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from sqlalchemy import select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, contains_eager, joinedload, selectinload
 from starlette.concurrency import run_in_threadpool
 
-from app.db import get_db, lock_personal_write, lock_sqlite_write, uses_local_postgres
+from app.db import (
+    get_database_dialect,
+    get_db,
+    lock_personal_write,
+    lock_sqlite_write,
+    uses_local_postgres,
+)
+from app.generated_review import (
+    GeneratedApprovalInput,
+    GeneratedDraft,
+    GeneratedEvaluation,
+    GeneratedEvaluationInput,
+    evaluate,
+    matches_evaluation,
+    sign_draft,
+)
 from app.generator import (
     CardGenerator,
     GeneratorError,
@@ -21,11 +40,12 @@ from app.generator import (
 )
 from app.learning import LearningSummary, summarize_learning
 from app.listening import AudioUnavailable, SynthesisLimitReached, listening_audio
-from app.models import Card, Deck, ErrorLog, Review, Source
+from app.models import Card, Deck, ErrorLog, GeneratedApproval, Review, Source
 from app.personal_data import delete_rows
 from app.personal_data import router as personal_data_router
 from app.pronunciation import MAX_BYTES, MEDIA_TYPES, TTL, comparison, recordings
 from app.remediation import STAR_PREFIX, build_remediation_draft
+from app.review_body import BoundedReviewRoute
 from app.schemas import (
     MAX_LISTENING_CHARS,
     CardInput,
@@ -99,6 +119,27 @@ def handle_generator_error(_request: Request, exc: GeneratorError) -> JSONRespon
     return JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})
 
 
+def database_failure() -> JSONResponse:
+    logging.getLogger(__name__).error("Database operation failed")
+    return JSONResponse(status_code=500, content={"detail": "Database operation failed"})
+
+
+@app.exception_handler(RequestValidationError)
+async def handle_request_validation_error(request: Request, exc: RequestValidationError):
+    if isinstance(request.scope.get("route"), BoundedReviewRoute):
+        return JSONResponse(status_code=422, content={"detail": "Invalid generated-card request"})
+    try:
+        return await request_validation_exception_handler(request, exc)
+    except UnicodeEncodeError:
+        # Validation errors can include the original malformed text.
+        return JSONResponse(status_code=422, content={"detail": "Text must be valid UTF-8"})
+
+
+@app.exception_handler(DBAPIError)
+def handle_database_error(_request: Request, _exc: DBAPIError) -> JSONResponse:
+    return database_failure()
+
+
 def require(db: Session, model, identifier: int):
     obj = db.get(model, identifier)
     if obj is None:
@@ -169,40 +210,105 @@ def due_cards(
     ).all()
 
 
-# Register this static path before /cards/{card_id}.
-@app.post("/cards/generate", response_model=list[CardOut], status_code=201)
-def generate_cards(payload: GenerateInput, db: DB, generator: Generator, clock: Clock):
-    require(db, Deck, payload.deck_id)
-    # Release the read transaction and pooled connection before the outbound call.
+review_router = APIRouter(prefix="/cards/generate", route_class=BoundedReviewRoute)
+
+
+def resolve_generated_deck_id(deck_id: int, dialect: str) -> int:
+    if dialect == "postgresql" and deck_id > 2**31 - 1:
+        raise HTTPException(404, "Deck not found")
+    return deck_id
+
+
+# Register static paths before /cards/{card_id}.
+@review_router.post("", response_model=list[GeneratedDraft], status_code=200)
+def generate_cards(payload: GenerateInput, db: DB, generator: Generator):
+    deck_id = resolve_generated_deck_id(payload.deck_id, db.get_bind().dialect.name)
+    incarnation = require(db, Deck, deck_id).incarnation
     db.rollback()
     generated = generator.generate(payload.text, payload.max_cards)
     if not generated:
         raise GeneratorUpstreamError("Generator returned no cards.")
-    today = normalize_utc(clock()).date()
-    # Validate provider output before any rows are persisted.
+    if (
+        incarnation is None
+        or db.scalar(select(Deck.incarnation).where(Deck.id == deck_id)) != incarnation
+    ):
+        raise HTTPException(404, "Deck not found")
     try:
         cards = [
-            Card(
-                **CardInput(
-                    deck_id=payload.deck_id, front=c.front, back=c.back, kind=c.kind
-                ).model_dump(),
-                due_date=today,
-            )
-            for c in generated[: payload.max_cards]
+            CardInput(deck_id=deck_id, front=card.front, back=card.back, kind=card.kind)
+            for card in generated[: payload.max_cards]
         ]
     except ValidationError as exc:
         raise GeneratorUpstreamError("Generator returned invalid card output.") from exc
-    lock_personal_write(db)
-    require(db, Deck, payload.deck_id)
-    db.add_all(cards)
-    try:
-        db.commit()
-    except IntegrityError as exc:
-        db.rollback()
-        raise HTTPException(404, "Deck not found") from exc
+    drafts = []
     for card in cards:
-        db.refresh(card)
-    return cards
+        draft_id = uuid4()
+        drafts.append(
+            GeneratedDraft(
+                deck_id=card.deck_id,
+                draft_id=draft_id,
+                draft_token=sign_draft(incarnation, draft_id, payload.text),
+                front=card.front,
+                back=card.back,
+                kind=card.kind,
+            )
+        )
+    return drafts
+
+
+@review_router.post("/evaluate", response_model=GeneratedEvaluation)
+def evaluate_generated_card(
+    payload: GeneratedEvaluationInput, dialect: Annotated[str, Depends(get_database_dialect)]
+):
+    if payload.deck_id is not None:
+        resolve_generated_deck_id(payload.deck_id, dialect)
+    return evaluate(payload)
+
+
+@review_router.post("/approve", response_model=CardOut, status_code=201)
+def approve_generated_card(payload: GeneratedApprovalInput, db: DB, clock: Clock):
+    if not all(payload.confirmation.model_dump().values()):
+        raise HTTPException(422, "All four human checks must be confirmed")
+    deck_id = resolve_generated_deck_id(payload.deck_id, db.get_bind().dialect.name)
+    if not matches_evaluation(payload):
+        raise HTTPException(422, "Evaluate the exact draft and source before approving")
+    draft_id = payload.draft_id.hex
+    receipt = GeneratedApproval(draft_id=draft_id, deck_id=deck_id)
+    try:
+        lock_personal_write(db)
+        db.add(receipt)
+        # The insert acquires SQLite's write lock or PostgreSQL's FK lock on the deck.
+        db.flush()
+        incarnation = db.scalar(select(Deck.incarnation).where(Deck.id == deck_id))
+        if incarnation is None or not compare_digest(
+            payload.draft_token, sign_draft(incarnation, payload.draft_id, payload.source_text)
+        ):
+            raise HTTPException(404, "Draft does not match this deck and source")
+        card = Card(
+            **payload.card_fields(),
+            due_date=normalize_utc(clock()).date(),
+        )
+        db.add(card)
+        db.flush()
+        result = CardOut.model_validate(card)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        if db.get(GeneratedApproval, draft_id) is not None:
+            raise HTTPException(409, "Draft was already approved") from None
+        if db.get(Deck, deck_id) is None:
+            raise HTTPException(404, "Deck not found") from None
+        return database_failure()
+    except SQLAlchemyError:
+        db.rollback()
+        return database_failure()
+    except Exception:
+        db.rollback()
+        raise
+    return result
+
+
+app.include_router(review_router)
 
 
 @app.post("/cards", response_model=CardOut, status_code=201)

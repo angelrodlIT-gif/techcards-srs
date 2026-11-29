@@ -53,13 +53,24 @@ docker compose down
 
 ## Try a study session
 
-Use **Try it out** in `/docs`, in this order (use IDs returned by the API):
+Use **Try it out** in `/docs` with the offline mock. For copy-and-paste
+commands, use the [runbook walkthrough](docs/API_RUNBOOK.md#local-study-session-walkthrough).
 
-1. `POST /decks`: `{"name":"Cloud interviews","description":"Technical English practice"}`.
-2. `POST /cards/generate`: `{"deck_id":1,"text":"AWS support role using Python, Linux and troubleshooting","max_cards":6}`.
-3. `GET /decks/1/due`: inspect cards due today.
-4. Answer a card aloud, then `POST /reviews`: `{"card_id":1,"quality":4}`.
-5. `GET /cards/1`: see its updated interval, ease and UTC due date.
+1. Create a deck with `POST /decks` and copy its returned `id`.
+2. Call `POST /cards/generate` with that `deck_id` and
+   `"text": "This support role requires Python scripting and Linux troubleshooting."`.
+   `GET /decks/{deck_id}/due` returns an empty array.
+3. Take the first draft and set `front` to `What scripting skill does the vacancy require?`
+   and `back` to `Python scripting`. Set both `source_text` and `quote` to the full
+   vacancy sentence from step 2. Send the edited draft to `POST /cards/generate/evaluate`.
+4. Review the draft, then send the same payload to `POST /cards/generate/approve`
+   with the returned `evaluation_id` and
+   `"confirmation": {"english_usefulness":true,"technical_accuracy":true,"unambiguous":true,"source_grounding":true}`.
+   Copy the card `id` from the `201` response. The due queue now contains that card,
+   and repeating the approval returns `409`.
+5. Answer the card aloud, then `POST /reviews` with the approved card's `id` as
+   `card_id` and `"quality": 4`. `GET /cards/{card_id}` shows the updated
+   schedule and the due queue is empty again.
 
 Grades: 0–2 recall failure, 3 difficult correct recall, 4 correct with hesitation,
 5 easy correct recall. Failed cards return tomorrow. `POST /reviews` is intentionally

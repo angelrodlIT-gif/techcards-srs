@@ -58,4 +58,6 @@ boundary. Deck, card, draft mutations, personal deletion and retention share tha
 PostgreSQL review or recording write locks one card and acquires no deck or
 error-log locks. Export uses a read
 snapshot across all included collections. Generation releases its connection
-for the outbound call and rechecks the deck under the write lock.
+for the outbound call, then checks that the deck still has the same identity
+without taking a write lock. Approval takes the write lock before inserting
+the receipt and checking that the draft still matches the deck.

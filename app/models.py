@@ -15,6 +15,14 @@ class Deck(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(120))
     description: Mapped[str] = mapped_column(Text, default="")
+    incarnation: Mapped[str | None] = mapped_column(String(32), default=lambda: uuid4().hex)
+
+
+class GeneratedApproval(Base):
+    __tablename__ = "generated_approvals"
+
+    draft_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    deck_id: Mapped[int] = mapped_column(ForeignKey("decks.id", ondelete="CASCADE"))
 
 
 class Card(Base):

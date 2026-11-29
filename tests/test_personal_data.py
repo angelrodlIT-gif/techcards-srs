@@ -2,10 +2,12 @@
 
 import pytest
 
-from app.models import Base
+from app.personal_data import MODELS
 
 
-@pytest.mark.parametrize("table", Base.metadata.sorted_tables, ids=lambda table: table.name)
+@pytest.mark.parametrize(
+    "table", [model.__table__ for model in MODELS.values()], ids=lambda table: table.name
+)
 def test_sqlite_personal_ids_have_persistent_high_water_mark(table, db_engine):
     if db_engine.dialect.name != "sqlite":
         pytest.skip("SQLite allocation policy")
@@ -361,7 +363,7 @@ def test_downgrade_rejects_loss_without_modifying_data(client, db_engine, monkey
     get_settings.cache_clear()
     cfg = Config("alembic.ini")
     try:
-        command.stamp(cfg, "0007")
+        command.stamp(cfg, "head")
         with pytest.raises(RuntimeError, match="pre-0007 backup"):
             command.downgrade(cfg, "0006")
         assert client.get("/personal-data/export").json() == before
