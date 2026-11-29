@@ -1,7 +1,7 @@
 from base64 import b64encode
 from datetime import UTC, datetime
 from typing import Annotated, Literal
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, field_validator
@@ -9,7 +9,8 @@ from sqlalchemy import delete, select, text
 from sqlalchemy.orm import Session
 
 from app.db import get_db, lock_personal_write
-from app.models import Card, Deck, ErrorLog, Review, Source
+from app.interviews import erase_session, require_interview_request
+from app.models import Card, Deck, ErrorLog, InterviewSession, Review, Source
 from app.pronunciation import recordings, require_loopback
 
 router = APIRouter(prefix="/personal-data", tags=["personal data"])
@@ -30,8 +31,9 @@ EXPORT_FIELDS = {
     ),
     ErrorLog: "id attempted corrected rationale status card_id legacy_card_id created_at",
     Source: "id label url normalized_url excerpt status",
+    InterviewSession: "id role source_id created_at completed turns",
 }
-MODELS = {model.__tablename__: model for model in EXPORT_FIELDS}
+MODELS = {model.__tablename__: model for model in (Deck, Card, Review, ErrorLog, Source)}
 RETENTION_TIMESTAMPS = {"reviews": Review.reviewed_at, "error_logs": ErrorLog.created_at}
 
 
@@ -86,6 +88,8 @@ def export_personal_data(
             if model is Card and include_recordings:
                 recording_keys.add((entry["id"], entry.pop("pronunciation_revision")))
             exported.append(entry)
+        if model is InterviewSession and exported:
+            require_interview_request(request)
         tables[model.__tablename__] = exported
     if include_recordings:
         tables["recordings"] = [
@@ -128,6 +132,12 @@ def delete_rows(db: Session, model, predicate) -> int:
     for key in recording_keys:
         recordings.delete(tuple(key))
     return result.rowcount
+
+
+@router.delete("/interview_sessions/{session_id}", status_code=204)
+def erase_interview_session(session_id: UUID, db: DB, request: Request):
+    require_interview_request(request)
+    erase_session(db, session_id)
 
 
 @router.delete("/{collection}/{identifier}", status_code=204)

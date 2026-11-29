@@ -126,3 +126,16 @@ class ErrorLog(Base):
         ForeignKey("cards.id", ondelete="SET NULL"), nullable=True, default=None
     )
     card: Mapped[Card | None] = relationship("Card", back_populates="error_log")
+
+
+class InterviewSession(Base):
+    __tablename__ = "interview_sessions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    role: Mapped[str] = mapped_column(String(30))
+    source_id: Mapped[int | None] = mapped_column(
+        ForeignKey("sources.id", ondelete="SET NULL"), index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    completed: Mapped[bool]
+    turns: Mapped[list[dict]] = mapped_column(JSON)

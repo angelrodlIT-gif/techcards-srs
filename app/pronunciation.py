@@ -84,10 +84,10 @@ class RecordingStore:
 recordings = RecordingStore()
 
 
-def require_loopback(request: Request, detail: str) -> None:
+def require_loopback(request: Request, detail: str, *, gateway: str | None = None) -> None:
     if (
         request.client is None
-        or request.client.host not in {"127.0.0.1", "::1"}
+        or request.client.host not in {"127.0.0.1", "::1", gateway}
         or request.url.hostname not in {"127.0.0.1", "::1", "localhost"}
         or any(
             name.lower() in PROXY_HEADERS or name.lower().startswith("x-forwarded-")
