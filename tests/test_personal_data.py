@@ -101,8 +101,12 @@ def test_migration_keeps_unverified_history_and_backup(tmp_path, monkeypatch):
 
     from alembic import command
     from alembic.config import Config
+    from fastapi.testclient import TestClient
+    from sqlalchemy import create_engine
 
+    from app import db as app_db
     from app.config import get_settings
+    from app.main import app
 
     path = tmp_path / "legacy.db"
     restored = tmp_path / "restored.db"
@@ -131,6 +135,23 @@ def test_migration_keeps_unverified_history_and_backup(tmp_path, monkeypatch):
             db.backup(backup)
         command.upgrade(cfg, "head")
         command.check(cfg)
+        engine = create_engine(f"sqlite:///{path}")
+        monkeypatch.setattr(app_db, "get_engine", lambda: engine)
+        try:
+            with TestClient(app) as client:
+                response = client.get("/analytics/learning")
+            assert response.status_code == 200
+            summary = response.json()
+            assert summary["reviews"]["recall"] == {"numerator": 1, "denominator": 1}
+            assert summary["practice"]["sessions"] == 1
+            assert summary["practice"]["first_review_cancun_date"] == "2025-12-31"
+            assert summary["reviews"]["lapse"] == {"numerator": 0, "denominator": 0}
+            assert summary["error_correction"]["first_review_recall"] == {
+                "numerator": 0,
+                "denominator": 0,
+            }
+        finally:
+            engine.dispose()
         with sqlite3.connect(path) as db:
             db.execute("PRAGMA foreign_keys=ON")
             assert db.execute(
