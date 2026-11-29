@@ -61,3 +61,33 @@ snapshot across all included collections. Generation releases its connection
 for the outbound call, then checks that the deck still has the same identity
 without taking a write lock. Approval takes the write lock before inserting
 the receipt and checking that the draft still matches the deck.
+
+## Temporary pronunciation recordings
+
+For a JSON export with audio, call
+`GET /personal-data/export?include_recordings=true` directly over loopback.
+The response uses format version 2 and adds `data.recordings`. Each entry
+contains the card ID, media type and base64-encoded audio bytes. The export
+includes clips available in the serving process at capture time that match the
+exported card revisions. The regular version 1 export keeps its existing
+coverage. Audio exports use `Cache-Control: no-store`.
+
+Delete a current clip with `DELETE /personal-data/recordings/{card_id}` over
+direct loopback. The card and its reviews are preserved. A missing current
+clip returns 404. Deleting the card or a verified parent also discards the
+clip. Changing the card's pronunciation reference discards its previous clip.
+
+The in-memory store expires clips after one hour, evicts older clips at
+capacity, and clears them on process shutdown. Backups restore the database
+only. Save the audio export before expiry if you need a portable copy. Decode
+`audio_base64` to recover the original bytes.
+
+## Historical derivatives
+
+Treat `source_label` and detached `legacy_card_id` values as clues for manual
+review. They can match labels or numeric IDs reused by unrelated records.
+Automatic deletion follows the verified `source_id` and active error-log
+`card_id` links. If you can confirm a historical derivative from an independent
+record, delete the card by its current exported ID to remove its linked reviews
+and recording. Use the exported review IDs for independently verified detached
+reviews.
