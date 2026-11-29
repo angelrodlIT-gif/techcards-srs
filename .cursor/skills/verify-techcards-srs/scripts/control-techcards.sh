@@ -768,7 +768,7 @@ cmd_launch() {
   if ! mkdir -p "$evidence_parent" 2>/dev/null; then
     die "Failed to create evidence parent directory '$evidence_parent' (check permissions and that no path component is a regular file)"
   fi
-  if ! mkdir "$evidence_dir" 2>/dev/null; then
+  if ! mkdir -m 700 "$evidence_dir" 2>/dev/null; then
     if [[ -e "$evidence_dir" ]]; then
       die "Evidence directory already exists ($evidence_dir). Use a fresh --run-id or --evidence-dir so runs are never mixed."
     else
@@ -797,7 +797,8 @@ cmd_launch() {
 
   assert_project_unused "$compose_project"
 
-  mkdir -p "$evidence_dir/steps" "$evidence_dir/db" "$evidence_dir/logs"
+  mkdir -m 700 "$evidence_dir/steps"
+  mkdir -p "$evidence_dir/db" "$evidence_dir/logs"
 
   cat >"$instance_dir/verify.env" <<EOF
 POSTGRES_USER=${VERIFY_POSTGRES_USER}
@@ -1281,7 +1282,7 @@ cmd_req() {
   fi
 
   load_instance "$run_id"
-  mkdir -p "$EVIDENCE_DIR/steps"
+  mkdir -p -m 700 "$EVIDENCE_DIR/steps"
 
   local url="${BASE_URL}${path}"
   local hdr_tmp body_tmp err_tmp

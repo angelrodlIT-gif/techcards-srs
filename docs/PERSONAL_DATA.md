@@ -22,14 +22,19 @@ Run from the repository root. This command works with a host API and through
 the default Compose port for the JSON export without audio.
 
 ```bash
-python3 scripts/save_private_export.py techcards-personal-data-v1.json \
+python3 scripts/save_private_export.py --format-version 1 techcards-personal-data-v1.json \
   curl --fail --silent --show-error http://127.0.0.1:8000/personal-data/export
 ```
 
-Use the same helper to save other JSON exports, such as `GET /errors/export`.
-The helper writes to a private temporary file beside the destination and
-atomically replaces the destination with a mode `0600` file after a
-successful download. A failed download leaves the previous file as it was.
+Save exports in a directory you own where group and other users cannot
+write, such as a directory created with `mkdir -m 700`. If the repository
+directory does not meet this requirement, give the helper an output path
+in a directory that does.
+
+The helper writes to a private temporary file beside the destination. It
+checks the requested JSON format, then atomically publishes a mode `0600`
+file. A failed download or invalid response leaves the previous export in
+place.
 
 ## SQLite upgrade and restoration
 
@@ -99,7 +104,7 @@ sees a non-loopback peer and returns 403. Run the request from inside the
 on the host.
 
 ```bash
-python3 scripts/save_private_export.py techcards-personal-data-v2.json \
+python3 scripts/save_private_export.py --format-version 2 techcards-personal-data-v2.json \
   docker compose exec -T api python -c '
 import sys
 from urllib.request import urlopen
@@ -113,7 +118,7 @@ For an API running directly on the host, request the audio export over
 loopback with the same helper.
 
 ```bash
-python3 scripts/save_private_export.py techcards-personal-data-v2.json \
+python3 scripts/save_private_export.py --format-version 2 techcards-personal-data-v2.json \
   curl --fail --silent --show-error \
   'http://127.0.0.1:8000/personal-data/export?include_recordings=true'
 ```
