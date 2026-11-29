@@ -23,7 +23,7 @@ from app.schemas import (
     Kind,
     NoNul,
     Text,
-    require_utf8_input,
+    validate_generated_input_strings,
 )
 
 ReviewToken = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
@@ -41,7 +41,7 @@ class GeneratedDraft(BaseModel):
 
 
 class GeneratedEvaluationInput(BaseModel):
-    _require_utf8 = model_validator(mode="before")(require_utf8_input)
+    _validate_strings = model_validator(mode="before")(validate_generated_input_strings)
 
     deck_id: int | None = Field(default=None, gt=0)
     draft_id: UUID | None = None
@@ -74,7 +74,7 @@ class HumanChecks(BaseModel):
 
 
 class GeneratedApprovalInput(CardInput):
-    _require_utf8 = model_validator(mode="before")(require_utf8_input)
+    _validate_strings = model_validator(mode="before")(validate_generated_input_strings)
 
     draft_token: ReviewToken
     draft_id: UUID

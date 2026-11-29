@@ -3,13 +3,13 @@ from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import event
+from sqlalchemy import event, func, select
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from app.db import get_db
-from app.main import app, get_generator
-from app.models import Deck
+from app.main import app
+from app.models import Card, Deck, GeneratedApproval
 
 
 @pytest.mark.parametrize(
@@ -384,49 +384,70 @@ def test_documented_vacancy_study_session(client):
     assert client.get(due_path).json() == []
 
 
+@pytest.mark.parametrize("route", ["", "/evaluate", "/approve"])
+@pytest.mark.parametrize("escape", [rb"\u0000", rb"\ud800", rb"\udfff"])
 @pytest.mark.parametrize(
-    ("route", "field"),
+    "path",
     [
-        ("", "text"),
-        *[
-            (route, field)
-            for route in ("/evaluate", "/approve")
-            for field in (
-                "source_text",
-                "quote",
-                "front",
-                "back",
-                "source_label",
-                "explanation",
-                "accepted_answers",
-                "kind",
-                "draft_token",
-                "draft_id",
-            )
-        ],
-        ("/approve", "evaluation_id"),
+        ("text",),
+        ("source_text",),
+        ("quote",),
+        ("front",),
+        ("back",),
+        ("source_label",),
+        ("explanation",),
+        ("accepted_answers", 0),
+        ("kind",),
+        ("draft_token",),
+        ("draft_id",),
+        ("evaluation_id",),
+        ("confirmation", "english_usefulness"),
+        ("confirmation", "technical_accuracy"),
+        ("confirmation", "unambiguous"),
+        ("confirmation", "source_grounding"),
+        ("deck_id",),
+        ("max_cards",),
+        ("status",),
+        ("question",),
+        ("answer",),
+        ("evidence",),
+        ("tags", 0),
+        ("deck", "title"),
+        ("source_url",),
+        ("extra", 0, "value"),
+        ("extra", 0, "key-MALFORMED"),
+        ("key-MALFORMED",),
     ],
+    ids=lambda path: ".".join(map(str, path)),
 )
-def test_generated_routes_reject_unpaired_surrogate(client, route, field):
+def test_generated_routes_reject_malformed_strings(client, db_engine, route, escape, path):
     payload = draft_payload(
         client, "Which control is stateful?", "Security groups", "Security groups are stateful."
     )
-    if route == "/approve":
-        add_evaluation(client, payload)
-    if not route:
-        payload = {"deck_id": payload["deck_id"], "text": payload["source_text"]}
-
-        class UnusedGenerator:
-            def generate(self, text, max_cards):
-                pytest.fail("Malformed text reached the generator")
-
-        app.dependency_overrides[get_generator] = UnusedGenerator
-
-    invalid = (payload.get(field) or "") + "\ud800" if field != "accepted_answers" else ["\ud800"]
-    body = json.dumps({**payload, field: invalid}).encode("ascii")
-    assert rb"\ud800" in body
+    add_evaluation(client, payload)
+    payload.update(
+        text=payload["source_text"],
+        accepted_answers=["Security groups"],
+        tags=["security"],
+        deck={"title": "Review"},
+        extra=[{}],
+    )
+    target = payload
+    for part in path[:-1]:
+        target = target[part]
+    field = path[-1]
+    target[field] = "label-MALFORMED-with-invalid-text" if field != "key-MALFORMED" else "value"
+    body = json.dumps(payload).encode("ascii").replace(b"MALFORMED", escape)
+    assert escape in body
     response = client.post(
         f"/cards/generate{route}", content=body, headers={"Content-Type": "application/json"}
     )
+
     assert response.status_code == 422
-    assert client.get(f"/decks/{payload['deck_id']}/due").json() == []
+    result = response.json()
+    assert "evaluation_id" not in result
+    # Approval must fail during input validation even when the edit invalidates the signature.
+    assert isinstance(result["detail"], list) or result == {"detail": "Text must be valid UTF-8"}
+    with Session(db_engine) as session:
+        assert session.scalar(select(func.count()).select_from(Card)) == 0
+        assert session.scalar(select(func.count()).select_from(GeneratedApproval)) == 0

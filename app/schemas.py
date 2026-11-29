@@ -22,11 +22,12 @@ def reject_nul(value: str) -> str:
     return value
 
 
-def require_utf8_input(value: object) -> object:
+def validate_generated_input_strings(value: object) -> object:
     pending = [value]
     while pending:
         item = pending.pop()
         if isinstance(item, str):
+            reject_nul(item)
             try:
                 item.encode("utf-8")
             except UnicodeEncodeError:
@@ -202,7 +203,7 @@ class CardOut(BaseModel):
 
 
 class GenerateInput(BaseModel):
-    _require_utf8 = model_validator(mode="before")(require_utf8_input)
+    _validate_strings = model_validator(mode="before")(validate_generated_input_strings)
 
     deck_id: int = Field(gt=0)
     text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=10, max_length=20000)]
