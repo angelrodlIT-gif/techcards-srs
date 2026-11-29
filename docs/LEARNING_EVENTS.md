@@ -71,3 +71,27 @@ correction or changes in performance on the original mistake.
   and quality counts. A zero denominator means the rate is unavailable. Small
   counts and repeated reviews of the same cards can make rates swing sharply.
   Grades from this summary alone cannot establish proficiency or durable recall.
+
+## Progress breakdown
+
+`GET /analytics/progress` adds current due load, recall by format and topic,
+and recurring error groups. It accepts the same inclusive Cancun date window
+as the learning summary, with optional boundaries in strict `YYYY-MM-DD` form.
+The route requires a trusted local request and sends `Cache-Control: no-store`.
+
+- `due` counts cards due on or before `due_as_of` over all current cards.
+  The snapshot uses today's UTC scheduling date and is independent of the event
+  window. Historical due load is unmeasured.
+- `by_format` and `by_topic` use the recall numerator and denominator above.
+  Format and topic come from the card's current kind and deck. A null deck
+  identifies unassigned cards. Historical changes to classification are
+  unmeasured. Groups without usable reviews are omitted.
+- `recurring_errors` groups at least two dated, non-discarded error logs in the
+  window with exactly the same stored attempted and corrected text. Only
+  member IDs are returned. The group size counts observations, and similar
+  wording may produce separate groups.
+
+Use `GET /analytics/learning` for overall recall, lapses, and recall on the
+first review of a correction card. `GET /interviews` provides separate local
+rubric history with uncertainty and review decisions. These observations
+do not establish CEFR levels.

@@ -38,12 +38,14 @@ from app.generator import (
     GeneratorUpstreamError,
     get_generator,
 )
+from app.interviews import compose_gateway
 from app.interviews import router as interviews_router
 from app.learning import LearningSummary, summarize_learning
 from app.listening import AudioUnavailable, SynthesisLimitReached, listening_audio
 from app.models import Card, Deck, ErrorLog, GeneratedApproval, Review, Source
 from app.personal_data import delete_rows
 from app.personal_data import router as personal_data_router
+from app.progress import ProgressSummary, summarize_progress
 from app.pronunciation import MAX_BYTES, MEDIA_TYPES, TTL, comparison, recordings, require_loopback
 from app.remediation import STAR_PREFIX, build_remediation_draft
 from app.review_body import BoundedReviewRoute
@@ -423,6 +425,33 @@ def learning_summary(db: DB, start: date | None = None, end: date | None = None)
     if start is not None and end is not None and start > end:
         raise HTTPException(422, "start must be on or before end")
     return summarize_learning(db, start, end)
+
+
+ProgressDate = Annotated[
+    str, Query(min_length=10, max_length=10, pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+]
+
+
+def private_progress(request: Request, response: Response) -> None:
+    require_loopback(request, "Progress requires a local connection", gateway=compose_gateway())
+    origin = request.headers.get("origin")
+    if origin is not None and origin != str(request.base_url).rstrip("/"):
+        raise HTTPException(403, "Cross-origin progress requests are unavailable")
+    response.headers["Cache-Control"] = "no-store"
+
+
+@app.get("/analytics/progress", dependencies=[Depends(private_progress)])
+def progress_summary(
+    db: DB, clock: Clock, start: ProgressDate | None = None, end: ProgressDate | None = None
+) -> ProgressSummary:
+    try:
+        start_date = date.fromisoformat(start) if start is not None else None
+        end_date = date.fromisoformat(end) if end is not None else None
+    except ValueError as exc:
+        raise HTTPException(422, "Invalid calendar date") from exc
+    if start_date is not None and end_date is not None and start_date > end_date:
+        raise HTTPException(422, "start must be on or before end")
+    return summarize_progress(db, start_date, end_date, normalize_utc(clock()).date())
 
 
 @app.get(
