@@ -545,23 +545,42 @@ def test_generated_routes_fail_closed_on_malformed_json(client, db_engine, caplo
         assert session.scalar(select(func.count()).select_from(GeneratedApproval)) == 0
 
 
-def test_generated_approval_handles_deck_id_above_postgres_integer_range(client, db_engine):
-    deck_id = 2**31
+@pytest.mark.parametrize("deck_id", [0, -1, 2**31 - 1, 2**31, 2**63 - 1, 2**63])
+def test_generated_routes_respect_deck_id_range(client, db_engine, deck_id):
     payload = draft_payload(
         client, "Which control is stateful?", "Security groups", "Security groups are stateful."
     )
+    add_evaluation(client, payload)
     payload["deck_id"] = deck_id
-    if db_engine.dialect.name == "sqlite":
+    if deck_id <= 0 or deck_id >= 2**63:
+        expected = (422, 422, 422)
+    elif db_engine.dialect.name == "postgresql" and deck_id >= 2**31:
+        expected = (404, 404, 404)
+    else:
+        expected = (200, 200, 201)
         with Session(db_engine) as session:
-            session.add(Deck(id=deck_id, name="Large ID"))
+            session.add(Deck(id=deck_id, name="Boundary ID"))
             session.commit()
-        generated = client.post(
-            "/cards/generate", json={"deck_id": deck_id, "text": payload["source_text"]}
-        )
-        assert generated.status_code == 200
+
+    generated = client.post(
+        "/cards/generate", json={"deck_id": deck_id, "text": payload["source_text"]}
+    )
+    assert generated.status_code == expected[0]
+    if generated.status_code == 200:
         draft = generated.json()[0]
         payload.update(draft_id=draft["draft_id"], draft_token=draft["draft_token"])
-    add_evaluation(client, payload)
-    response = client.post("/cards/generate/approve", json=payload)
-    expected = 201 if db_engine.dialect.name == "sqlite" else 404
-    assert response.status_code == expected
+
+    evaluation = client.post("/cards/generate/evaluate", json=payload)
+    assert evaluation.status_code == expected[1]
+    if evaluation.status_code == 200:
+        payload["evaluation_id"] = evaluation.json()["evaluation_id"]
+        assert payload["evaluation_id"]
+    else:
+        assert "evaluation_id" not in evaluation.json()
+
+    approval = client.post("/cards/generate/approve", json=payload)
+    assert approval.status_code == expected[2]
+    count = int(approval.status_code == 201)
+    with Session(db_engine) as session:
+        assert session.scalar(select(func.count()).select_from(Card)) == count
+        assert session.scalar(select(func.count()).select_from(GeneratedApproval)) == count

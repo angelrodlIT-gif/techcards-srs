@@ -16,7 +16,13 @@ from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, contains_eager, joinedload, selectinload
 from starlette.concurrency import run_in_threadpool
 
-from app.db import get_db, lock_personal_write, lock_sqlite_write, uses_local_postgres
+from app.db import (
+    get_database_dialect,
+    get_db,
+    lock_personal_write,
+    lock_sqlite_write,
+    uses_local_postgres,
+)
 from app.generated_review import (
     GeneratedApprovalInput,
     GeneratedDraft,
@@ -207,22 +213,29 @@ def due_cards(
 review_router = APIRouter(prefix="/cards/generate", route_class=BoundedReviewRoute)
 
 
+def resolve_generated_deck_id(deck_id: int, dialect: str) -> int:
+    if dialect == "postgresql" and deck_id > 2**31 - 1:
+        raise HTTPException(404, "Deck not found")
+    return deck_id
+
+
 # Register static paths before /cards/{card_id}.
 @review_router.post("", response_model=list[GeneratedDraft], status_code=200)
 def generate_cards(payload: GenerateInput, db: DB, generator: Generator):
-    incarnation = require(db, Deck, payload.deck_id).incarnation
+    deck_id = resolve_generated_deck_id(payload.deck_id, db.get_bind().dialect.name)
+    incarnation = require(db, Deck, deck_id).incarnation
     db.rollback()
     generated = generator.generate(payload.text, payload.max_cards)
     if not generated:
         raise GeneratorUpstreamError("Generator returned no cards.")
     if (
         incarnation is None
-        or db.scalar(select(Deck.incarnation).where(Deck.id == payload.deck_id)) != incarnation
+        or db.scalar(select(Deck.incarnation).where(Deck.id == deck_id)) != incarnation
     ):
         raise HTTPException(404, "Deck not found")
     try:
         cards = [
-            CardInput(deck_id=payload.deck_id, front=card.front, back=card.back, kind=card.kind)
+            CardInput(deck_id=deck_id, front=card.front, back=card.back, kind=card.kind)
             for card in generated[: payload.max_cards]
         ]
     except ValidationError as exc:
@@ -244,7 +257,11 @@ def generate_cards(payload: GenerateInput, db: DB, generator: Generator):
 
 
 @review_router.post("/evaluate", response_model=GeneratedEvaluation)
-def evaluate_generated_card(payload: GeneratedEvaluationInput):
+def evaluate_generated_card(
+    payload: GeneratedEvaluationInput, dialect: Annotated[str, Depends(get_database_dialect)]
+):
+    if payload.deck_id is not None:
+        resolve_generated_deck_id(payload.deck_id, dialect)
     return evaluate(payload)
 
 
@@ -252,11 +269,9 @@ def evaluate_generated_card(payload: GeneratedEvaluationInput):
 def approve_generated_card(payload: GeneratedApprovalInput, db: DB, clock: Clock):
     if not all(payload.confirmation.model_dump().values()):
         raise HTTPException(422, "All four human checks must be confirmed")
+    deck_id = resolve_generated_deck_id(payload.deck_id, db.get_bind().dialect.name)
     if not matches_evaluation(payload):
         raise HTTPException(422, "Evaluate the exact draft and source before approving")
-    deck_id = payload.deck_id
-    if db.get_bind().dialect.name == "postgresql" and deck_id > 2**31 - 1:
-        raise HTTPException(404, "Deck not found")
     draft_id = payload.draft_id.hex
     receipt = GeneratedApproval(draft_id=draft_id, deck_id=deck_id)
     try:

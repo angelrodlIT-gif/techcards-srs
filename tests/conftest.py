@@ -6,7 +6,7 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
-from app.db import get_db
+from app.db import get_database_dialect, get_db
 from app.main import app, get_clock
 from app.models import Base
 
@@ -38,6 +38,7 @@ def client(db_engine):
             yield session
 
     app.dependency_overrides[get_db] = override_db
+    app.dependency_overrides[get_database_dialect] = lambda: db_engine.dialect.name
     try:
         with TestClient(app, client=("127.0.0.1", 50000)) as test_client:
             yield test_client
