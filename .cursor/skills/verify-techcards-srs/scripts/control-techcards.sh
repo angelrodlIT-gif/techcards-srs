@@ -1298,6 +1298,7 @@ cmd_req() {
   local curl_rc=0
   http_code="$(curl "${curl_args[@]}" -w '%{http_code}' "$url" 2>"$err_tmp")" || curl_rc=$?
 
+  local save_private="$REPO_ROOT/scripts/save_private_export.py"
   local transcript="$EVIDENCE_DIR/steps/${step_name}.http.txt"
   local body_file="$EVIDENCE_DIR/steps/${step_name}.body.json"
   local timestamp
@@ -1340,21 +1341,16 @@ PY
     else
       echo "<empty body>"
     fi
-  } >"$transcript"
+  } | python3 "$save_private" "$transcript" cat
 
-  if [[ -s "$body_tmp" ]]; then
-    python3 - "$body_tmp" "$body_file" <<'PY'
+  python3 "$save_private" "$body_file" python3 - "$body_tmp" <<'PY'
 import json, pathlib, sys
 raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
-out = pathlib.Path(sys.argv[2])
 try:
-    out.write_text(json.dumps(json.loads(raw), indent=2) + "\n", encoding="utf-8")
-except Exception:
-    out.write_text(raw, encoding="utf-8")
+    print(json.dumps(json.loads(raw), indent=2))
+except json.JSONDecodeError:
+    sys.stdout.write(raw)
 PY
-  else
-    : >"$body_file"
-  fi
 
   local err_msg=""
   if [[ -s "$err_tmp" ]]; then

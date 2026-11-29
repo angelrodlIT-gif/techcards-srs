@@ -16,6 +16,21 @@ private text. Store it with the same access controls as a database backup.
   known creation date require individual deletion. Retention uses the same
   derivative deletion rules as individual personal-data deletion.
 
+## Save an export on the host
+
+Run from the repository root. This command works with a host API and through
+the default Compose port for the JSON export without audio.
+
+```bash
+python3 scripts/save_private_export.py techcards-personal-data-v1.json \
+  curl --fail --silent --show-error http://127.0.0.1:8000/personal-data/export
+```
+
+Use the same helper to save other JSON exports, such as `GET /errors/export`.
+The helper writes to a private temporary file beside the destination and
+atomically replaces the destination with a mode `0600` file after a
+successful download. A failed download leaves the previous file as it was.
+
 ## SQLite upgrade and restoration
 
 Take a database backup before upgrading to 0007. Stop old application processes
@@ -84,16 +99,23 @@ sees a non-loopback peer and returns 403. Run the request from inside the
 on the host.
 
 ```bash
-(
-  umask 077
+python3 scripts/save_private_export.py techcards-personal-data-v2.json \
   docker compose exec -T api python -c '
 import sys
 from urllib.request import urlopen
 
 with urlopen("http://127.0.0.1:8000/personal-data/export?include_recordings=true") as response:
     sys.stdout.buffer.write(response.read())
-' > techcards-personal-data-v2.json
-)
+'
+```
+
+For an API running directly on the host, request the audio export over
+loopback with the same helper.
+
+```bash
+python3 scripts/save_private_export.py techcards-personal-data-v2.json \
+  curl --fail --silent --show-error \
+  'http://127.0.0.1:8000/personal-data/export?include_recordings=true'
 ```
 
 Set `card_id` to the entry's `card_id` from `data.recordings`. The command
@@ -124,6 +146,7 @@ only. Save the audio export before expiry if you need a portable copy. Decode
 
 ## Historical derivatives
 
+Reconstructing unverified historical provenance remains open in issue #31.
 Treat `source_label` and detached `legacy_card_id` values as clues for manual
 review. They can match labels or numeric IDs reused by unrelated records.
 Automatic deletion follows the verified `source_id` and active error-log
