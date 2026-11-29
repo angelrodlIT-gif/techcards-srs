@@ -202,8 +202,11 @@ def due_cards(
     ).all()
 
 
+review_router = APIRouter(prefix="/cards/generate", route_class=BoundedReviewRoute)
+
+
 # Register static paths before /cards/{card_id}.
-@app.post("/cards/generate", response_model=list[GeneratedDraft], status_code=200)
+@review_router.post("", response_model=list[GeneratedDraft], status_code=200)
 def generate_cards(payload: GenerateInput, db: DB, generator: Generator):
     incarnation = require(db, Deck, payload.deck_id).incarnation
     db.rollback()
@@ -236,9 +239,6 @@ def generate_cards(payload: GenerateInput, db: DB, generator: Generator):
             )
         )
     return drafts
-
-
-review_router = APIRouter(prefix="/cards/generate", route_class=BoundedReviewRoute)
 
 
 @review_router.post("/evaluate", response_model=GeneratedEvaluation)

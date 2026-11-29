@@ -315,7 +315,7 @@ def test_approval_requires_evaluation_of_exact_edits(client):
     assert client.post("/cards/generate/approve", json=edited).status_code == 201
 
 
-@pytest.mark.parametrize("path", ["evaluate", "approve"])
+@pytest.mark.parametrize("path", ["", "/evaluate", "/approve"])
 @pytest.mark.parametrize("chunked", [False, True])
 def test_generated_review_rejects_oversized_body_before_parsing(client, path, chunked):
     payload = draft_payload(
@@ -325,7 +325,7 @@ def test_generated_review_rejects_oversized_body_before_parsing(client, path, ch
     body = json.dumps({**payload, "extra": "x" * (3 * 1024 * 1024)}).encode()
     content = (body[i : i + 65536] for i in range(0, len(body), 65536)) if chunked else body
     response = client.post(
-        f"/cards/generate/{path}", content=content, headers={"Content-Type": "application/json"}
+        f"/cards/generate{path}", content=content, headers={"Content-Type": "application/json"}
     )
     assert response.status_code == 413
     if chunked:
@@ -448,6 +448,37 @@ def test_generated_routes_reject_malformed_strings(client, db_engine, route, esc
     assert "evaluation_id" not in result
     # Approval must fail during input validation even when the edit invalidates the signature.
     assert isinstance(result["detail"], list) or result == {"detail": "Text must be valid UTF-8"}
+    with Session(db_engine) as session:
+        assert session.scalar(select(func.count()).select_from(Card)) == 0
+        assert session.scalar(select(func.count()).select_from(GeneratedApproval)) == 0
+
+
+@pytest.mark.parametrize("route", ["", "/evaluate", "/approve"])
+@pytest.mark.parametrize(
+    "duplicate",
+    [
+        rb'"text":"bad\u0000", "source_text":"bad\u0000",',
+        rb'"source_label":"bad\u0000",',
+        rb'"front":"bad\u0000",',
+        rb'"extra":[{"label":"bad\u0000","l\u0061bel":"valid"}],',
+        rb'"source_label":null,',
+    ],
+    ids=["source-text", "source-label", "front", "nested-escaped-key", "same-value"],
+)
+def test_generated_routes_reject_duplicate_json_keys(client, db_engine, route, duplicate):
+    payload = draft_payload(
+        client, "Which control is stateful?", "Security groups", "Security groups are stateful."
+    )
+    payload["source_label"] = None
+    add_evaluation(client, payload)
+    payload["text"] = payload["source_text"]
+    body = b"{" + duplicate + json.dumps(payload).encode("ascii")[1:]
+    response = client.post(
+        f"/cards/generate{route}", content=body, headers={"Content-Type": "application/json"}
+    )
+
+    assert response.status_code == 422
+    assert "evaluation_id" not in response.json()
     with Session(db_engine) as session:
         assert session.scalar(select(func.count()).select_from(Card)) == 0
         assert session.scalar(select(func.count()).select_from(GeneratedApproval)) == 0

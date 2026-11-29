@@ -1,8 +1,26 @@
+import json
+
 from fastapi import HTTPException, Request
 from fastapi.routing import APIRoute
 from starlette.responses import Response
 
 MAX_REVIEW_BYTES = 2 * 1024 * 1024
+
+
+def reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise HTTPException(422, "Duplicate JSON object key")
+        result[key] = value
+    return result
+
+
+class ReviewRequest(Request):
+    async def json(self):
+        if not hasattr(self, "_json"):
+            self._json = json.loads(await self.body(), object_pairs_hook=reject_duplicate_keys)
+        return self._json
 
 
 class BoundedReviewRoute(APIRoute):
@@ -33,6 +51,6 @@ class BoundedReviewRoute(APIRoute):
                 body = None
                 return message
 
-            return await handle(Request(request.scope, receive))
+            return await handle(ReviewRequest(request.scope, receive))
 
         return bounded
