@@ -67,12 +67,12 @@ shell state):
 1. Pins Compose explicitly to the repository's `compose.yaml` (`-f` and
    `--project-directory`) while clearing `COMPOSE_FILE`, `COMPOSE_PROFILES`,
    and `COMPOSE_PROJECT_NAME` so local override files or inherited env vars
-   cannot redirect `postgres_data`. Generates unique timestamp+random Compose
-   project names (`techcards-backup-src-*` and `techcards-backup-dst-*`),
-   inspects the rendered Compose config to verify `postgres_data` resolves to
-   `<project>_postgres_data`, and fails closed if any Docker query fails or any
-   container, volume, or network already exists before claiming ownership or
-   running startup/cleanup.
+   cannot redirect the database volumes. Generates unique Compose project names
+   (`techcards-backup-src-*` and `techcards-backup-dst-*`). Requires exactly two
+   database mounts, `postgres_data` at `/var/lib/postgresql/data` and
+   `postgres_socket` at `/var/run/postgresql`, with both volume names scoped to
+   the project. Stops before startup or cleanup if a Docker query fails or a
+   project resource already exists.
 2. Starts the disposable source PostgreSQL 16 database, runs `alembic upgrade
    head`, and seeds disposable `decks`, `cards`, and `reviews`.
 3. Creates a private `0700` temporary directory (`umask 077`, `mktemp -d`) and

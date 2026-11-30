@@ -1,19 +1,54 @@
+import logging
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime
+from hmac import compare_digest
 from typing import Annotated, Literal
+from uuid import uuid4
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from pydantic import ValidationError
-from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import select, update
+from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, contains_eager, joinedload, selectinload
+from starlette.concurrency import run_in_threadpool
 
-from app.db import get_db
-from app.generator import CardGenerator, get_generator
+from app.db import (
+    get_database_dialect,
+    get_db,
+    lock_personal_write,
+    lock_sqlite_write,
+    uses_local_postgres,
+)
+from app.generated_review import (
+    GeneratedApprovalInput,
+    GeneratedDraft,
+    GeneratedEvaluation,
+    GeneratedEvaluationInput,
+    evaluate,
+    matches_evaluation,
+    sign_draft,
+)
+from app.generator import (
+    CardGenerator,
+    GeneratorError,
+    GeneratorUpstreamError,
+    get_generator,
+)
+from app.interviews import compose_gateway
+from app.interviews import router as interviews_router
 from app.learning import LearningSummary, summarize_learning
 from app.listening import AudioUnavailable, SynthesisLimitReached, listening_audio
-from app.models import Card, Deck, ErrorLog, Review, Source
+from app.models import Card, Deck, ErrorLog, GeneratedApproval, Review, Source
+from app.personal_data import delete_rows
+from app.personal_data import router as personal_data_router
+from app.progress import ProgressSummary, summarize_progress
+from app.pronunciation import MAX_BYTES, MEDIA_TYPES, TTL, comparison, recordings, require_loopback
 from app.remediation import STAR_PREFIX, build_remediation_draft
+from app.review_body import BoundedReviewRoute
 from app.schemas import (
     MAX_LISTENING_CHARS,
     CardInput,
@@ -32,6 +67,9 @@ from app.schemas import (
     ErrorSuggestionOut,
     GenerateInput,
     Kind,
+    PronunciationCompareInput,
+    PronunciationCompareOut,
+    PronunciationRecordingOut,
     ReviewInput,
     ReviewOut,
     SourceApproveInput,
@@ -65,11 +103,52 @@ def normalize_utc(value: datetime) -> datetime:
     return value.astimezone(UTC)
 
 
-app = FastAPI(title="TechCards SRS", version="0.1.0")
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    try:
+        yield
+    finally:
+        recordings.clear()
+
+
+app = FastAPI(title="TechCards SRS", version="0.1.0", lifespan=lifespan)
+app.include_router(personal_data_router)
+app.include_router(interviews_router)
 app.include_router(ui_router)
 DB = Annotated[Session, Depends(get_db)]
 Generator = Annotated[CardGenerator, Depends(get_generator)]
 Clock = Annotated[Callable[[], datetime], Depends(get_clock)]
+
+
+@app.exception_handler(GeneratorError)
+def handle_generator_error(_request: Request, exc: GeneratorError) -> JSONResponse:
+    return JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})
+
+
+def database_failure() -> JSONResponse:
+    logging.getLogger(__name__).error("Database operation failed")
+    return JSONResponse(status_code=500, content={"detail": "Database operation failed"})
+
+
+@app.exception_handler(RequestValidationError)
+async def handle_request_validation_error(request: Request, exc: RequestValidationError):
+    if isinstance(request.scope.get("route"), BoundedReviewRoute):
+        detail = (
+            "Invalid interview request"
+            if request.scope["route"].path.startswith("/interviews")
+            else "Invalid generated-card request"
+        )
+        return JSONResponse(status_code=422, content={"detail": detail})
+    try:
+        return await request_validation_exception_handler(request, exc)
+    except UnicodeEncodeError:
+        # Validation errors can include the original malformed text.
+        return JSONResponse(status_code=422, content={"detail": "Text must be valid UTF-8"})
+
+
+@app.exception_handler(DBAPIError)
+def handle_database_error(_request: Request, _exc: DBAPIError) -> JSONResponse:
+    return database_failure()
 
 
 def require(db: Session, model, identifier: int):
@@ -108,6 +187,7 @@ def get_deck(deck_id: int, db: DB):
 
 @app.put("/decks/{deck_id}", response_model=DeckOut)
 def update_deck(deck_id: int, payload: DeckInput, db: DB):
+    lock_personal_write(db)
     deck = require(db, Deck, deck_id)
     deck.name, deck.description = payload.name, payload.description
     return save(db, deck)
@@ -115,8 +195,9 @@ def update_deck(deck_id: int, payload: DeckInput, db: DB):
 
 @app.delete("/decks/{deck_id}", status_code=204)
 def delete_deck(deck_id: int, db: DB):
-    db.delete(require(db, Deck, deck_id))
-    db.commit()
+    lock_personal_write(db)
+    require(db, Deck, deck_id)
+    delete_rows(db, Deck, Deck.id == deck_id)
     return Response(status_code=204)
 
 
@@ -140,31 +221,110 @@ def due_cards(
     ).all()
 
 
-# Register this static path before /cards/{card_id}.
-@app.post("/cards/generate", response_model=list[CardOut], status_code=201)
-def generate_cards(payload: GenerateInput, db: DB, generator: Generator, clock: Clock):
-    require(db, Deck, payload.deck_id)
+review_router = APIRouter(prefix="/cards/generate", route_class=BoundedReviewRoute)
+
+
+def resolve_generated_deck_id(deck_id: int, dialect: str) -> int:
+    if dialect == "postgresql" and deck_id > 2**31 - 1:
+        raise HTTPException(404, "Deck not found")
+    return deck_id
+
+
+# Register static paths before /cards/{card_id}.
+@review_router.post("", response_model=list[GeneratedDraft], status_code=200)
+def generate_cards(payload: GenerateInput, db: DB, generator: Generator):
+    deck_id = resolve_generated_deck_id(payload.deck_id, db.get_bind().dialect.name)
+    incarnation = require(db, Deck, deck_id).incarnation
+    db.rollback()
     generated = generator.generate(payload.text, payload.max_cards)
-    today = normalize_utc(clock()).date()
-    # Validate provider output before any rows are persisted.
-    cards = [
-        Card(
-            **CardInput(
-                deck_id=payload.deck_id, front=c.front, back=c.back, kind=c.kind
-            ).model_dump(),
-            due_date=today,
-        )
-        for c in generated[: payload.max_cards]
-    ]
-    db.add_all(cards)
-    db.commit()
+    if not generated:
+        raise GeneratorUpstreamError("Generator returned no cards.")
+    if (
+        incarnation is None
+        or db.scalar(select(Deck.incarnation).where(Deck.id == deck_id)) != incarnation
+    ):
+        raise HTTPException(404, "Deck not found")
+    try:
+        cards = [
+            CardInput(deck_id=deck_id, front=card.front, back=card.back, kind=card.kind)
+            for card in generated[: payload.max_cards]
+        ]
+    except ValidationError as exc:
+        raise GeneratorUpstreamError("Generator returned invalid card output.") from exc
+    drafts = []
     for card in cards:
-        db.refresh(card)
-    return cards
+        draft_id = uuid4()
+        drafts.append(
+            GeneratedDraft(
+                deck_id=card.deck_id,
+                draft_id=draft_id,
+                draft_token=sign_draft(incarnation, draft_id, payload.text),
+                front=card.front,
+                back=card.back,
+                kind=card.kind,
+            )
+        )
+    return drafts
+
+
+@review_router.post("/evaluate", response_model=GeneratedEvaluation)
+def evaluate_generated_card(
+    payload: GeneratedEvaluationInput, dialect: Annotated[str, Depends(get_database_dialect)]
+):
+    if payload.deck_id is not None:
+        resolve_generated_deck_id(payload.deck_id, dialect)
+    return evaluate(payload)
+
+
+@review_router.post("/approve", response_model=CardOut, status_code=201)
+def approve_generated_card(payload: GeneratedApprovalInput, db: DB, clock: Clock):
+    if not all(payload.confirmation.model_dump().values()):
+        raise HTTPException(422, "All four human checks must be confirmed")
+    deck_id = resolve_generated_deck_id(payload.deck_id, db.get_bind().dialect.name)
+    if not matches_evaluation(payload):
+        raise HTTPException(422, "Evaluate the exact draft and source before approving")
+    draft_id = payload.draft_id.hex
+    receipt = GeneratedApproval(draft_id=draft_id, deck_id=deck_id)
+    try:
+        lock_personal_write(db)
+        db.add(receipt)
+        # The insert acquires SQLite's write lock or PostgreSQL's FK lock on the deck.
+        db.flush()
+        incarnation = db.scalar(select(Deck.incarnation).where(Deck.id == deck_id))
+        if incarnation is None or not compare_digest(
+            payload.draft_token, sign_draft(incarnation, payload.draft_id, payload.source_text)
+        ):
+            raise HTTPException(404, "Draft does not match this deck and source")
+        card = Card(
+            **payload.card_fields(),
+            due_date=normalize_utc(clock()).date(),
+        )
+        db.add(card)
+        db.flush()
+        result = CardOut.model_validate(card)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        if db.get(GeneratedApproval, draft_id) is not None:
+            raise HTTPException(409, "Draft was already approved") from None
+        if db.get(Deck, deck_id) is None:
+            raise HTTPException(404, "Deck not found") from None
+        return database_failure()
+    except SQLAlchemyError:
+        db.rollback()
+        return database_failure()
+    except Exception:
+        db.rollback()
+        raise
+    return result
+
+
+app.include_router(review_router)
 
 
 @app.post("/cards", response_model=CardOut, status_code=201)
 def create_card(payload: CardInput, db: DB, clock: Clock):
+    lock_personal_write(db)
     require(db, Deck, payload.deck_id)
     today = normalize_utc(clock()).date()
     return save(db, Card(**payload.model_dump(), due_date=today))
@@ -191,24 +351,39 @@ def get_card(card_id: int, db: DB):
 
 @app.put("/cards/{card_id}", response_model=CardOut)
 def update_card(card_id: int, payload: CardInput, db: DB):
-    card = require(db, Card, card_id)
+    lock_personal_write(db)
+    card = db.get(Card, card_id, with_for_update=True)
+    if card is None:
+        raise HTTPException(404, "Card not found")
     require(db, Deck, payload.deck_id)
+    old_recording = recording_key(card)
+    reference_changed = (card.deck_id, card.kind, card.back) != (
+        payload.deck_id,
+        payload.kind,
+        payload.back,
+    )
+    if reference_changed:
+        card.pronunciation_revision = uuid4().hex
     for key, value in payload.model_dump().items():
         setattr(card, key, value)
-    return save(db, card)
+    saved = save(db, card)
+    if reference_changed:
+        recordings.delete(old_recording)
+    return saved
 
 
 @app.delete("/cards/{card_id}", status_code=204)
 def delete_card(card_id: int, db: DB):
-    db.delete(require(db, Card, card_id))
-    db.commit()
+    lock_personal_write(db)
+    require(db, Card, card_id)
+    delete_rows(db, Card, Card.id == card_id)
     return Response(status_code=204)
 
 
 def record_review(
     db: Session, card_id: int, quality: int, clock: Callable[[], datetime]
 ) -> ReviewOut:
-    # PostgreSQL serializes reviews for the same card; SQLite is for sequential unit tests.
+    lock_sqlite_write(db)
     try:
         card = db.scalar(select(Card).where(Card.id == card_id).with_for_update())
         if card is None:
@@ -252,6 +427,33 @@ def learning_summary(db: DB, start: date | None = None, end: date | None = None)
     if start is not None and end is not None and start > end:
         raise HTTPException(422, "start must be on or before end")
     return summarize_learning(db, start, end)
+
+
+ProgressDate = Annotated[
+    str, Query(min_length=10, max_length=10, pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+]
+
+
+def private_progress(request: Request, response: Response) -> None:
+    require_loopback(request, "Progress requires a local connection", gateway=compose_gateway())
+    origin = request.headers.get("origin")
+    if origin is not None and origin != str(request.base_url).rstrip("/"):
+        raise HTTPException(403, "Cross-origin progress requests are unavailable")
+    response.headers["Cache-Control"] = "no-store"
+
+
+@app.get("/analytics/progress", dependencies=[Depends(private_progress)])
+def progress_summary(
+    db: DB, clock: Clock, start: ProgressDate | None = None, end: ProgressDate | None = None
+) -> ProgressSummary:
+    try:
+        start_date = date.fromisoformat(start) if start is not None else None
+        end_date = date.fromisoformat(end) if end is not None else None
+    except ValueError as exc:
+        raise HTTPException(422, "Invalid calendar date") from exc
+    if start_date is not None and end_date is not None and start_date > end_date:
+        raise HTTPException(422, "start must be on or before end")
+    return summarize_progress(db, start_date, end_date, normalize_utc(clock()).date())
 
 
 @app.get(
@@ -319,24 +521,126 @@ def study_reveal(card_id: int, db: DB):
 def study_audio(
     card_id: int, db: DB, request: Request, polly_opt_in: Annotated[Literal["true"], Header()]
 ):
-    if (
-        request.client is None
-        or request.client.host not in {"127.0.0.1", "::1"}
-        or request.url.hostname not in {"127.0.0.1", "::1", "localhost"}
-        or "forwarded" in request.headers
-        or "x-forwarded-for" in request.headers
-    ):
-        raise HTTPException(403, "Listening audio requires a direct loopback connection")
+    require_loopback(request, "Listening audio requires a direct loopback connection")
     card = require(db, Card, card_id)
     if card.kind != "listening" or not 1 <= len(card.back) <= MAX_LISTENING_CHARS:
         raise HTTPException(409, "Card is ineligible for listening audio")
+    return reference_audio(card.back)
+
+
+def reference_audio(text: str) -> Response:
     try:
-        audio = listening_audio.get(card.back)
+        audio = listening_audio.get(text)
     except SynthesisLimitReached as exc:
         raise HTTPException(429, "Synthesis budget exhausted. Reveal for the transcript.") from exc
     except AudioUnavailable as exc:
         raise HTTPException(503, "Audio unavailable. Reveal for the transcript.") from exc
     return Response(audio, media_type="audio/mpeg", headers={"Cache-Control": "no-store"})
+
+
+def pronunciation_card(db: Session, card_id: int, request: Request) -> Card:
+    require_loopback(request, "Pronunciation practice requires a direct loopback connection")
+    card = require(db, Card, card_id)
+    if (
+        card.kind
+        not in {"pronunciation", "vocabulary", "sentence", "interview_phrase", "listening"}
+        or not 1 <= len(card.back) <= MAX_LISTENING_CHARS
+    ):
+        raise HTTPException(409, "Card is ineligible for pronunciation practice")
+    return card
+
+
+def recording_key(card: Card) -> tuple[int, str | None]:
+    return card.id, card.pronunciation_revision
+
+
+@app.post("/study/{card_id}/pronunciation/audio", response_class=Response)
+def pronunciation_audio(
+    card_id: int, db: DB, request: Request, polly_opt_in: Annotated[Literal["true"], Header()]
+):
+    reference = pronunciation_card(db, card_id, request).back
+    db.rollback()
+    return reference_audio(reference)
+
+
+@app.post(
+    "/study/{card_id}/pronunciation/recording",
+    response_model=PronunciationRecordingOut,
+    status_code=201,
+)
+async def upload_pronunciation_recording(
+    card_id: int, db: DB, request: Request, recording_consent: Annotated[Literal["true"], Header()]
+):
+    def snapshot():
+        try:
+            return recording_key(pronunciation_card(db, card_id, request))
+        finally:
+            db.rollback()
+
+    initial = await run_in_threadpool(snapshot)
+    media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if media_type not in MEDIA_TYPES:
+        raise HTTPException(415, "Unsupported recording media type")
+    audio = bytearray()
+    async for chunk in request.stream():
+        if len(audio) + len(chunk) > MAX_BYTES:
+            raise HTTPException(413, "Recording exceeds 512 KiB limit")
+        audio.extend(chunk)
+    if not audio:
+        raise HTTPException(422, "Recording audio must not be empty")
+    if await run_in_threadpool(snapshot) != initial:
+        raise HTTPException(409, "Card changed during recording upload; retry recording")
+
+    def store_if_current() -> None:
+        try:
+            # Lock the matching revision through the cache write on both PostgreSQL and SQLite.
+            result = db.execute(
+                update(Card)
+                .where(Card.id == initial[0], Card.pronunciation_revision == initial[1])
+                .values(pronunciation_revision=Card.pronunciation_revision)
+            )
+            if result.rowcount != 1:
+                raise HTTPException(409, "Card changed during recording upload; retry recording")
+            recordings.put(initial, media_type, bytes(audio))
+        finally:
+            db.rollback()
+
+    await run_in_threadpool(store_if_current)
+    return PronunciationRecordingOut(
+        card_id=card_id, media_type=media_type, size_bytes=len(audio), expires_in_seconds=TTL
+    )
+
+
+@app.get("/study/{card_id}/pronunciation/recording", response_class=Response)
+def get_pronunciation_recording(card_id: int, db: DB, request: Request):
+    clip = recordings.get(recording_key(pronunciation_card(db, card_id, request)))
+    if clip is None:
+        raise HTTPException(404, "Recording not found")
+    media_type, audio = clip
+    return Response(audio, media_type=media_type, headers={"Cache-Control": "no-store"})
+
+
+@app.delete("/study/{card_id}/pronunciation/recording", status_code=204)
+def delete_pronunciation_recording(card_id: int, db: DB, request: Request):
+    key = recording_key(pronunciation_card(db, card_id, request))
+    result = db.execute(
+        update(Card)
+        .where(Card.id == key[0], Card.pronunciation_revision == key[1])
+        .values(pronunciation_revision=uuid4().hex)
+    )
+    db.commit()
+    if result.rowcount != 1:
+        raise HTTPException(409, "Card changed during recording deletion; retry deletion")
+    recordings.delete(key)
+    return Response(status_code=204)
+
+
+@app.post("/study/{card_id}/pronunciation/compare", response_model=PronunciationCompareOut)
+def compare_pronunciation(
+    card_id: int, db: DB, request: Request, payload: PronunciationCompareInput
+):
+    card = pronunciation_card(db, card_id, request)
+    return comparison(card, payload, recordings.get(recording_key(card)) is not None)
 
 
 @app.post("/study/{card_id}/grade", response_model=ReviewOut, status_code=201)
@@ -363,6 +667,7 @@ def get_template(template_id: str):
 
 @app.post("/templates/{template_id}/cards", response_model=CardOut, status_code=201)
 def create_card_from_template(template_id: str, payload: TemplateCardInput, db: DB, clock: Clock):
+    lock_personal_write(db)
     template = require_template(template_id)
     require(db, Deck, payload.deck_id)
     today = normalize_utc(clock()).date()
@@ -402,6 +707,7 @@ def save_source(db: Session, source: Source) -> Source:
 
 
 def lock_draft(db: Session, model, identifier: int, action: str, label: str):
+    lock_personal_write(db)
     row = db.scalar(select(model).where(model.id == identifier).with_for_update())
     if row is None:
         raise HTTPException(404, f"{model.__name__} not found")
@@ -464,6 +770,7 @@ def update_source(source_id: int, payload: SourceInput, db: DB):
 
 @app.delete("/sources/{source_id}", status_code=204)
 def delete_source(source_id: int, db: DB):
+    lock_personal_write(db)
     db.delete(require(db, Source, source_id))
     db.commit()
     return Response(status_code=204)
@@ -492,6 +799,7 @@ def approve_source(source_id: int, payload: SourceApproveInput, db: DB, clock: C
             back=payload.back,
             kind=payload.kind,
             source_label=source.label,
+            source_id=source.id,
             accepted_answers=payload.accepted_answers,
             explanation=payload.explanation,
             due_date=today,
@@ -541,6 +849,8 @@ def suggest_error(payload: ErrorSuggestionInput, db: DB):
         )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+    if not uses_local_postgres(db):
+        raise HTTPException(403, "Interview suggestions require a local PostgreSQL database")
     err = save(
         db,
         ErrorLog(
@@ -608,18 +918,16 @@ def update_error(error_id: int, payload: ErrorLogInput, db: DB):
 
 @app.delete("/errors/{error_id}", status_code=204)
 def delete_error(error_id: int, db: DB, delete_card: bool = Query(False)):
+    lock_personal_write(db)
     try:
         err = db.scalar(select(ErrorLog).where(ErrorLog.id == error_id).with_for_update())
         if err is None:
             raise HTTPException(404, "ErrorLog not found")
-        card_id = err.card_id
-        db.delete(err)
-        if delete_card and card_id is not None:
-            db.flush()
-            card = db.scalar(select(Card).where(Card.id == card_id).with_for_update())
-            if card is not None:
-                db.delete(card)
-        db.commit()
+        if delete_card:
+            delete_rows(db, ErrorLog, ErrorLog.id == error_id)
+        else:
+            db.delete(err)
+            db.commit()
     except Exception:
         db.rollback()
         raise

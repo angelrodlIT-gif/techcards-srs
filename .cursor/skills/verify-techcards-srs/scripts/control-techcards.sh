@@ -768,7 +768,7 @@ cmd_launch() {
   if ! mkdir -p "$evidence_parent" 2>/dev/null; then
     die "Failed to create evidence parent directory '$evidence_parent' (check permissions and that no path component is a regular file)"
   fi
-  if ! mkdir "$evidence_dir" 2>/dev/null; then
+  if ! mkdir -m 700 "$evidence_dir" 2>/dev/null; then
     if [[ -e "$evidence_dir" ]]; then
       die "Evidence directory already exists ($evidence_dir). Use a fresh --run-id or --evidence-dir so runs are never mixed."
     else
@@ -797,7 +797,8 @@ cmd_launch() {
 
   assert_project_unused "$compose_project"
 
-  mkdir -p "$evidence_dir/steps" "$evidence_dir/db" "$evidence_dir/logs"
+  mkdir -m 700 "$evidence_dir/steps"
+  mkdir -p "$evidence_dir/db" "$evidence_dir/logs"
 
   cat >"$instance_dir/verify.env" <<EOF
 POSTGRES_USER=${VERIFY_POSTGRES_USER}
@@ -870,6 +871,12 @@ content = f"""services:
 volumes:
   postgres_data:
     name: {q_safe_ascii(f"{compose_project}_postgres_data")}
+    labels:
+      techcards.verify.run_id: {q_safe_ascii(run_id)}
+      techcards.verify.run_nonce: {q_safe_ascii(run_nonce)}
+      techcards.verify.instance_dir_sha256: {q_safe_ascii(instance_dir_sha256)}
+  postgres_socket:
+    name: {q_safe_ascii(f"{compose_project}_postgres_socket")}
     labels:
       techcards.verify.run_id: {q_safe_ascii(run_id)}
       techcards.verify.run_nonce: {q_safe_ascii(run_nonce)}
@@ -1175,7 +1182,7 @@ import json, pathlib, sys
 doc = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 info = doc.get("info", {})
 paths = set(doc.get("paths", {}).keys())
-required = {"/health", "/decks", "/decks/{deck_id}", "/decks/{deck_id}/due", "/cards", "/cards/{card_id}", "/cards/generate", "/reviews"}
+required = {"/health", "/decks", "/decks/{deck_id}", "/decks/{deck_id}/due", "/cards", "/cards/{card_id}", "/cards/generate", "/cards/generate/evaluate", "/cards/generate/approve", "/reviews"}
 if info.get("title") != "TechCards SRS" or not required.issubset(paths):
     sys.exit(1)
 print(f"title={info.get('title')!r} version={info.get('version')!r} routes={len(paths)}")
@@ -1275,7 +1282,7 @@ cmd_req() {
   fi
 
   load_instance "$run_id"
-  mkdir -p "$EVIDENCE_DIR/steps"
+  mkdir -p -m 700 "$EVIDENCE_DIR/steps"
 
   local url="${BASE_URL}${path}"
   local hdr_tmp body_tmp err_tmp
@@ -1292,6 +1299,7 @@ cmd_req() {
   local curl_rc=0
   http_code="$(curl "${curl_args[@]}" -w '%{http_code}' "$url" 2>"$err_tmp")" || curl_rc=$?
 
+  local save_private="$REPO_ROOT/scripts/save_private_export.py"
   local transcript="$EVIDENCE_DIR/steps/${step_name}.http.txt"
   local body_file="$EVIDENCE_DIR/steps/${step_name}.body.json"
   local timestamp
@@ -1334,21 +1342,16 @@ PY
     else
       echo "<empty body>"
     fi
-  } >"$transcript"
+  } | python3 "$save_private" "$transcript" cat
 
-  if [[ -s "$body_tmp" ]]; then
-    python3 - "$body_tmp" "$body_file" <<'PY'
+  python3 "$save_private" "$body_file" python3 - "$body_tmp" <<'PY'
 import json, pathlib, sys
 raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
-out = pathlib.Path(sys.argv[2])
 try:
-    out.write_text(json.dumps(json.loads(raw), indent=2) + "\n", encoding="utf-8")
-except Exception:
-    out.write_text(raw, encoding="utf-8")
+    print(json.dumps(json.loads(raw), indent=2))
+except json.JSONDecodeError:
+    sys.stdout.write(raw)
 PY
-  else
-    : >"$body_file"
-  fi
 
   local err_msg=""
   if [[ -s "$err_tmp" ]]; then

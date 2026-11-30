@@ -54,13 +54,24 @@ docker compose down
 
 ## Try a study session
 
-Use **Try it out** in `/docs`, in this order (use IDs returned by the API):
+Use **Try it out** in `/docs` with the offline mock. For copy-and-paste
+commands, use the [runbook walkthrough](docs/API_RUNBOOK.md#local-study-session-walkthrough).
 
-1. `POST /decks`: `{"name":"Cloud interviews","description":"Technical English practice"}`.
-2. `POST /cards/generate`: `{"deck_id":1,"text":"AWS support role using Python, Linux and troubleshooting","max_cards":6}`.
-3. `GET /decks/1/due`: inspect cards due today.
-4. Answer a card aloud, then `POST /reviews`: `{"card_id":1,"quality":4}`.
-5. `GET /cards/1`: see its updated interval, ease and UTC due date.
+1. Create a deck with `POST /decks` and copy its returned `id`.
+2. Call `POST /cards/generate` with that `deck_id` and
+   `"text": "This support role requires Python scripting and Linux troubleshooting."`.
+   `GET /decks/{deck_id}/due` returns an empty array.
+3. Take the first draft and set `front` to `What scripting skill does the vacancy require?`
+   and `back` to `Python scripting`. Set both `source_text` and `quote` to the full
+   vacancy sentence from step 2. Send the edited draft to `POST /cards/generate/evaluate`.
+4. Review the draft, then send the same payload to `POST /cards/generate/approve`
+   with the returned `evaluation_id` and
+   `"confirmation": {"english_usefulness":true,"technical_accuracy":true,"unambiguous":true,"source_grounding":true}`.
+   Copy the card `id` from the `201` response. The due queue now contains that card,
+   and repeating the approval returns `409`.
+5. Answer the card aloud, then `POST /reviews` with the approved card's `id` as
+   `card_id` and `"quality": 4`. `GET /cards/{card_id}` shows the updated
+   schedule and the due queue is empty again.
 
 Grades: 0–2 recall failure, 3 difficult correct recall, 4 correct with hesitation,
 5 easy correct recall. Failed cards return tomorrow. `POST /reviews` is intentionally
@@ -104,11 +115,14 @@ published host port. If running Python on the host with a different port, also u
 set `POSTGRES_HOST_PORT=5540` and use `localhost:5540` in `DATABASE_URL`. For special-character passwords provide a properly
 URL-encoded database URL when configuring a custom environment.
 
-`GENERATOR_PROVIDER=mock` is the only implemented setting; unknown providers fail validation.
-`CardGenerator` in `app/generator.py` is the provider protocol. Add an adapter implementing
-`generate(text, max_cards)`, then select it in `get_generator`. Tests demonstrate replacing
-that dependency. Future hosted adapters must add timeouts, explicit opt-in and structured
-output/error handling; no network fallback or hidden data upload exists now.
+`GENERATOR_PROVIDER=mock` is the default offline deterministic provider (no API keys or network calls).
+`GENERATOR_PROVIDER=openai_compatible` is an explicit opt-in HTTP JSON adapter configured via
+environment variables (`GENERATOR_API_KEY`, `GENERATOR_MODEL`, `GENERATOR_BASE_URL`,
+`GENERATOR_TIMEOUT_SECONDS`, `GENERATOR_MAX_INPUT_CHARS`); misconfiguration or upstream failure
+returns `503`/`504`/`502` with no silent fallback to `mock`. Unknown providers fail validation.
+See [Opt-in AI generator](docs/API_RUNBOOK.md#opt-in-ai-generator-generator_provideropenai_compatible)
+for cost, privacy, and error semantics. `CardGenerator` in `app/generator.py` remains the
+injectable provider protocol.
 
 ## Project map and troubleshooting
 

@@ -32,7 +32,7 @@ Both optional fields work on every card `kind`:
 - **No auto-grading:** `POST /reviews` stays integer `quality` (`0`–`5`) with
   identical SM-2 scheduling across all kinds. `accepted_answers` and
   `explanation` are stored for learner self-review, not scored by the API.
-- **Generator unchanged:** `POST /cards/generate` (`MockGenerator`) continues to
+- **Generated drafts:** `POST /cards/generate` (`MockGenerator`) continues to
   emit only `vocabulary`, `interview_phrase`, and `behavioral`.
 - **Safe migration (`0004`):** adds nullable `accepted_answers` (JSON) and
   `explanation` (Text) to `cards` without rewriting existing rows or schedules.

@@ -1372,6 +1372,10 @@ const actions = {
       toast.show(res.error, { tone: "error" });
       return false;
     }
+    if (Array.isArray(res.data) && res.data.some((card) => !card.id)) {
+      toast.show("Se generaron propuestas sin guardar. Usa Tarjeta manual para crear una tarjeta.");
+      return false;
+    }
     const created = Array.isArray(res.data) ? res.data : [];
     state.lastGeneratedCards = created;
     toast.show(`${pluralize(created.length, "tarjeta generada", "tarjetas generadas")} y listas hoy.`, {

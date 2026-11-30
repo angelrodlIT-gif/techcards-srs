@@ -86,7 +86,7 @@ Interactive schemas and examples are available at `/docs` and `/openapi.json`.
 | GET / PUT / DELETE | /cards/{id} | Read / replace editable fields / delete |
 | GET | /decks/{id}/due | Cards due on or before UTC today |
 | POST | /reviews | Record quality and update schedule atomically |
-| POST | /cards/generate | Persist cards from pasted text in a selected deck |
+| POST | /cards/generate | Generate editable drafts from pasted text for a selected deck |
 | POST / GET | /sources | Create draft source / list (optional `status` filter) |
 | GET / PUT / DELETE | /sources/{id} | Read / edit draft / delete source (cards stay intact) |
 | POST | /sources/{id}/approve | Approve draft into a scheduled card with `source_label` |

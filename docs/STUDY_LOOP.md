@@ -7,6 +7,74 @@
 - `POST /study/{card_id}/grade` accepts `{"quality": 0..5}` and applies the same atomic SM-2 path as `POST /reviews`.
 - Existing `GET /decks/{deck_id}/due` (returns full `CardOut`) and `POST /reviews` remain unchanged.
 
+## Review generated cards
+
+1. Call `POST /cards/generate` with `deck_id`, `text`, and optionally
+   `max_cards`. The response contains editable drafts with `draft_id`,
+   `draft_token`, and status `needs_human_review`. Keep the source text
+   and the draft token until review is complete.
+2. Edit the prompt and answer, then call `POST /cards/generate/evaluate`
+   with the edited draft, original `source_text`, and a complete sentence as
+   the selected `quote`. The response shows whether the quote matches the source
+   and contains the answer. It reports the original indices of nonblank
+   `accepted_answers`. All drafts remain in `needs_human_review`.
+3. Review the English usefulness, technical accuracy, ambiguity and grounding.
+   An `evaluation_id` means the server recognized the question and evidence.
+   A null ID means approval is unavailable for that draft. Edit the draft and
+   evaluate again, or discard it.
+4. Send the same evaluated draft, source, quote, and `evaluation_id` to
+   `POST /cards/generate/approve` with
+   `"confirmation": {"english_usefulness":true,"technical_accuracy":true,"unambiguous":true,"source_grounding":true}`.
+   After any edit, run evaluation again. Approval writes the card and its
+   approval receipt in one transaction.
+
+The server recognizes a limited set of complete question and source forms
+for AWS VPC statefulness, the vacancy fixture, and first-person migration
+counts and dollar savings. Unknown statements, multiple counts for the same actor and provider, optional
+explanations and nonblank alternative answers are ineligible for approval.
+Evidence must match the original UTF-8 text. NFKC, case folding and decimal
+digit normalization are used only for comparing supported statement forms.
+
+Approval returns `422` for missing confirmation or an invalid evaluation ID,
+`404` for a draft that no longer matches its deck, and `409` for replay.
+Both review routes reject bodies over 2 MiB with `413`. Evaluation IDs are
+process-local. Use a single API worker and re-evaluate after a restart.
+Draft tokens have no time limit because approval always requires a current
+evaluation and a live matching deck. Each approved draft is consumed once.
+
+Use the offline mock and local PostgreSQL for private interview material.
+Generation and evaluation store no input text. Approval stores the edited
+card and an approval receipt. Manual card creation and the separate source
+and error approval flows are outside generated-card review.
+
+### Migration 0008
+
+For a database at revision 0007, generate the upgrade with
+`uv run alembic upgrade 0007:0008 --sql`. The script assigns an identity
+to every existing deck when it runs. Generate the reverse migration with
+`uv run alembic downgrade 0008:0007 --sql`. The database rejects the downgrade
+if any approval receipts exist.
+
+Set `DATABASE_URL` to select SQLite or PostgreSQL when generating SQL. Run the
+complete script in a dedicated connection that stops on the first error
+(`sqlite3 -bail` or `psql -v ON_ERROR_STOP=1`).
+
+### Observations from the reviewed fixtures
+
+- **Synthetic vacancy.** “Python scripting” directly answers which scripting
+  skill the vacancy requires. The complete mock-generated definition is
+  useful practice but may require editing to match the vacancy excerpt.
+- **AWS VPC documentation.** “Security groups” answers which control is
+  stateful. A literal quote about stateless ACLs does not answer that question.
+  See [AWS infrastructure security](https://docs.aws.amazon.com/vpc/latest/userguide/infrastructure-security.html).
+- **Synthetic interview.** “I migrated 10 AWS services” keeps the candidate
+  and the counted services together. The colleague’s GCP count is irrelevant,
+  even when AWS is the destination. An exact savings metric can be approved
+  after explicit review.
+
+These fixtures exercise the approval gate. They do not estimate the accuracy
+of a hosted model or measure learning outcomes.
+
 ## Listening cards
 
 Create a card with `kind: "listening"`, a cue in `front` (e.g. “What does DNS
@@ -58,4 +126,31 @@ the bytes may remain in memory until expiry, eviction, or restart.
 - `POST /errors`, `GET /errors` (optional `status`, `offset`, `limit`), `GET/PUT/DELETE /errors/{id}`, `POST /errors/{id}/discard`, `POST /errors/{id}/approve`.
 - `POST /errors/{id}/approve` (`201`, `409` if not `draft`) atomically marks the error `approved`, creates a card (`kind` defaults to `behavioral` when omitted on `[STAR remediation]` entries and `interview_phrase` otherwise; explicit `kind`, `front`, `back`, `explanation` overrides are honored), and links them (`error_logs.card_id` FK `ON DELETE SET NULL`, exposed as `error.card_id` and `card.error_id`).
 - `GET /errors/export` (optional `status`, `offset`, `limit` `1..1000`) returns a UTC-timestamped JSON snapshot (`exported_at`, `count`, `items`) preserving each original `attempted` answer alongside its linked `card` schedule snapshot (or `null`).
-- **Consent, privacy, and retention:** Submitted interview text is stored only after explicit `consent: true`, exclusively in local loopback PostgreSQL (`127.0.0.1`) with zero third-party uploads. Do **not** submit employer-confidential, client, PII, or NDA material. Entries are retained locally until the learner deletes them (`GET /errors/export` is a read-only snapshot and does not delete stored rows): `DELETE /errors/{id}` (`204`) removes only the error log (keeping the card with `error_id: null`), while `DELETE /errors/{id}?delete_card=true` (`204`) atomically hard-deletes both the error log and its linked card (cascading that card's reviews).
+- **Consent, privacy, and retention:** Submitted interview text is stored only after explicit `consent: true`, exclusively in PostgreSQL through a local Unix socket (the default in Compose) or a loopback connection (`127.0.0.1` or `::1`), with zero third-party uploads. SQLite and non-loopback PostgreSQL connections return `403` before saving the interview. Do **not** submit employer-confidential, client, PII, or NDA material. Entries are retained locally until the learner deletes them (`GET /errors/export` is a read-only snapshot and does not delete stored rows): `DELETE /errors/{id}` (`204`) removes only the error log (keeping the card with `error_id: null`), while `DELETE /errors/{id}?delete_card=true` (`204`) atomically hard-deletes both the error log and its linked card (cascading that card's reviews).
+
+## Pronunciation practice
+
+For pronunciation, vocabulary, sentence, interview phrase, and listening cards
+with references up to 1,000 characters, use `/study/{card_id}/pronunciation`:
+
+- **Listen and shadow.** Send `POST /audio` with `Polly-Opt-In: true` to hear
+  the reference when Polly is configured. Repeat along with the clip, or read
+  the reference aloud if audio is unavailable.
+- **Record and replay.** With the learner's consent, send the audio bytes to
+  `POST /recording` with `Recording-Consent: true` and an audio content type
+  (WebM, Ogg, WAV, MPEG, or MP4). The limit is 512 KiB. Use `GET /recording`
+  to replay and `DELETE /recording` to discard the active attempt.
+- **Compare.** Send `POST /compare` with your `spoken_transcript` and optional
+  `learner_notes`. If the microphone is unavailable, send
+  `{"microphone_available": false}` to practice without a recording. Term
+  feedback compares the supplied text. Listen to the recording to assess your
+  speech, then use the study grade endpoint to self-grade.
+
+These endpoints require a direct loopback connection to the API process.
+Forwarded requests and requests arriving through the Docker bridge are
+rejected. For local clients on the host, run the API directly on loopback.
+Recording bytes stay in the serving worker's memory for up to one hour, with
+a limit of 32 clips per worker. Use one worker if you need to replay across
+requests. Changing the reference, deck, or kind, or deleting the card, makes
+its prior clips inaccessible. Superseded bytes expire from memory or are
+evicted. Restarting the worker clears its recordings.

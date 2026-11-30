@@ -65,7 +65,7 @@ def test_generation_is_deterministic_and_bounded(client):
     payload = {"deck_id": did, "text": "AWS Python PostgreSQL troubleshooting", "max_cards": 6}
     first = client.post("/cards/generate", json=payload)
     second = client.post("/cards/generate", json=payload)
-    assert first.status_code == 201
+    assert first.status_code == 200
 
     def fields(cards):
         return [(c["front"], c["back"], c["kind"]) for c in cards]
@@ -219,13 +219,13 @@ def test_card_source_label_crud_and_schedule_preservation(client, set_clock):
     assert cleared_omit.json()["source_label"] is None
     assert schedule_of(cleared_omit.json()) == expected_schedule
 
-    # Generated cards expose nullable source_label as null without requiring it in input.
+    # Draft generation leaves existing cards intact.
     generated = client.post(
         "/cards/generate",
         json={"deck_id": did, "text": "AWS Python troubleshooting role", "max_cards": 2},
     )
-    assert generated.status_code == 201
-    assert [c["source_label"] for c in generated.json()] == [None, None]
+    assert generated.status_code == 200
+    assert all(c["status"] == "needs_human_review" for c in generated.json())
 
     # Boundary and type validation for source_label.
     max_ok = client.post(
@@ -273,7 +273,7 @@ def test_card_source_label_migration_round_trip(tmp_path, monkeypatch):
                 )
             )
 
-        command.upgrade(cfg, "head")
+        command.upgrade(cfg, "0002")
         cols = {c["name"]: c for c in inspect(engine).get_columns("cards")}
         assert "source_label" in cols and cols["source_label"]["nullable"] is True
         with engine.begin() as conn:
@@ -297,7 +297,7 @@ def test_card_source_label_migration_round_trip(tmp_path, monkeypatch):
             ).one()
             assert tuple(row) == ("Q", "A", 2, 6, 2.6, "2026-05-10")
 
-        command.upgrade(cfg, "head")
+        command.upgrade(cfg, "0002")
         cols = {c["name"]: c for c in inspect(engine).get_columns("cards")}
         assert "source_label" in cols and cols["source_label"]["nullable"] is True
         with engine.connect() as conn:

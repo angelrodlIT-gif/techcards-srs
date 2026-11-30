@@ -255,9 +255,9 @@ def test_source_approve_and_generate_behavior(client, set_clock):
         "/cards/generate",
         json={"deck_id": did, "text": "AWS Python PostgreSQL troubleshooting", "max_cards": 6},
     )
-    assert generated.status_code == 201
+    assert generated.status_code == 200
     assert {c["kind"] for c in generated.json()} == {"vocabulary", "interview_phrase", "behavioral"}
-    assert all(c["accepted_answers"] == [] and c["explanation"] is None for c in generated.json())
+    assert all(c["status"] == "needs_human_review" for c in generated.json())
 
 
 def test_scheduling_unchanged_across_practice_formats(client, set_clock):
@@ -355,11 +355,22 @@ def test_card_practice_formats_migration_round_trip(tmp_path, monkeypatch):
                 )
             )
 
-        command.upgrade(cfg, "head")
+        command.upgrade(cfg, "0004")
+        from sqlalchemy import Table
+        from sqlalchemy.orm import registry
+
+        historical = registry()
+
+        class HistoricalCard:
+            pass
+
+        historical.map_imperatively(
+            HistoricalCard, Table("cards", historical.metadata, autoload_with=engine)
+        )
         cols = {c["name"]: c for c in inspect(engine).get_columns("cards")}
         assert cols["accepted_answers"]["nullable"] and cols["explanation"]["nullable"]
         with Session(engine) as session:
-            card = session.get(Card, 1)
+            card = session.get(HistoricalCard, 1)
             assert card is not None and (card.accepted_answers, card.explanation) == (None, None)
             serialized = CardOut.model_validate(card)
             assert (serialized.accepted_answers, serialized.explanation) == ([], None)
@@ -367,7 +378,7 @@ def test_card_practice_formats_migration_round_trip(tmp_path, monkeypatch):
             card.accepted_answers, card.explanation = ["Alt A"], "Why A works."
             session.add_all(
                 [
-                    Card(
+                    HistoricalCard(
                         id=2,
                         deck_id=1,
                         front="The check timed out.",
@@ -381,7 +392,7 @@ def test_card_practice_formats_migration_round_trip(tmp_path, monkeypatch):
                         ease_factor=2.5,
                         due_date=datetime(2026, 5, 11, tzinfo=UTC).date(),
                     ),
-                    Card(
+                    HistoricalCard(
                         id=3,
                         deck_id=1,
                         front="We ____ the pool.",
@@ -395,7 +406,7 @@ def test_card_practice_formats_migration_round_trip(tmp_path, monkeypatch):
                         ease_factor=2.36,
                         due_date=datetime(2026, 5, 16, tzinfo=UTC).date(),
                     ),
-                    Card(
+                    HistoricalCard(
                         id=4,
                         deck_id=1,
                         front="Revertir el despliegue",
@@ -441,10 +452,10 @@ def test_card_practice_formats_migration_round_trip(tmp_path, monkeypatch):
             ).all()
             assert [tuple(r) for r in rows] == expected_rows
 
-        command.upgrade(cfg, "head")
+        command.upgrade(cfg, "0004")
         with Session(engine) as session:
             for exp in expected_rows:
-                card = session.get(Card, exp[0])
+                card = session.get(HistoricalCard, exp[0])
                 assert card is not None
                 assert (card.accepted_answers, card.explanation) == (None, None)
                 out = CardOut.model_validate(card)

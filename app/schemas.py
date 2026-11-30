@@ -22,6 +22,24 @@ def reject_nul(value: str) -> str:
     return value
 
 
+def validate_generated_input_strings(value: object) -> object:
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            reject_nul(item)
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError("Text must be valid UTF-8") from None
+        elif isinstance(item, dict):
+            pending.extend(item)
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+    return value
+
+
 NoNul = AfterValidator(reject_nul)
 Text = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=5000), NoNul
@@ -40,9 +58,17 @@ MAX_ACCEPTED_ANSWERS = 20
 MAX_ACCEPTED_ANSWER_CHARS = 5000
 CLOZE_BLANK_RE = re.compile(r"_{4,}")
 Kind = Literal[
-    "vocabulary", "interview_phrase", "behavioral", "sentence", "cloze", "es_en", "listening"
+    "vocabulary",
+    "interview_phrase",
+    "behavioral",
+    "sentence",
+    "cloze",
+    "es_en",
+    "listening",
+    "pronunciation",
 ]
 MAX_LISTENING_CHARS = 1000
+RecordingStatus = Literal["recorded", "transcript_only", "microphone_denied_fallback"]
 SourceStatus = Literal["draft", "approved", "discarded"]
 ErrorStatus = SourceStatus
 ErrorCategory = Literal["technical", "star"]
@@ -135,9 +161,9 @@ class CardPayloadBase(CardExtrasMixin):
     def validate_format(self) -> Self:
         if self.kind == "cloze" and CLOZE_BLANK_RE.findall(self.front) != ["____"]:
             raise ValueError("cloze card front must contain exactly one '____' blank")
-        if self.kind == "listening" and len(self.back) > MAX_LISTENING_CHARS:
+        if self.kind in {"listening", "pronunciation"} and len(self.back) > MAX_LISTENING_CHARS:
             raise ValueError(
-                f"listening transcript must be at most {MAX_LISTENING_CHARS} characters"
+                f"{self.kind} transcript must be at most {MAX_LISTENING_CHARS} characters"
             )
         return self
 
@@ -156,7 +182,7 @@ class CardInput(CardPayloadBase):
 
 class CardOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
-    deck_id: int
+    deck_id: int | None
     front: str
     back: str
     kind: Kind
@@ -176,8 +202,13 @@ class CardOut(BaseModel):
         return [] if value is None else value
 
 
+GeneratedDeckId = Annotated[int, Field(gt=0, le=2**63 - 1)]
+
+
 class GenerateInput(BaseModel):
-    deck_id: int = Field(gt=0)
+    _validate_strings = model_validator(mode="before")(validate_generated_input_strings)
+
+    deck_id: GeneratedDeckId
     text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=10, max_length=20000)]
     max_cards: int = Field(default=6, ge=1, le=20)
 
@@ -261,7 +292,7 @@ class StudyCardPrompt(BaseModel):
 
 class StudyCardReveal(BaseModel):
     card_id: int
-    deck_id: int
+    deck_id: int | None
     back: str
     accepted_answers: list[str] = Field(default_factory=list)
     explanation: str | None = None
@@ -274,6 +305,43 @@ class StudyCardReveal(BaseModel):
 
 class StudyGradeInput(BaseModel):
     quality: int = Field(strict=True, ge=0, le=5)
+
+
+class PronunciationRecordingOut(BaseModel):
+    card_id: int
+    media_type: str
+    size_bytes: int
+    expires_in_seconds: int
+
+
+class PronunciationCompareInput(BaseModel):
+    microphone_available: StrictBool = True
+    spoken_transcript: Text | None = None
+    learner_notes: Text | None = None
+
+    @field_validator("spoken_transcript", "learner_notes", mode="before")
+    @classmethod
+    def normalize_optional_text(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip() or None
+        return value
+
+
+class PronunciationCompareOut(BaseModel):
+    card_id: int
+    deck_id: int | None
+    kind: Kind
+    reference_text: str
+    card_explanation: str | None = None
+    has_recording: bool
+    recording_status: RecordingStatus
+    matched_terms: list[str]
+    missing_terms: list[str]
+    extra_terms: list[str]
+    intelligibility_focus: str
+    pronunciation_notes: list[str]
+    workflow_steps: list[str]
+    evaluation_disclaimer: str
 
 
 class StudyTemplateOut(BaseModel):
@@ -351,7 +419,7 @@ class ErrorSuggestionOut(BaseModel):
 class ErrorExportCardOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int
-    deck_id: int
+    deck_id: int | None
     front: str
     back: str
     kind: Kind

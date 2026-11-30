@@ -69,87 +69,49 @@ PowerShell with Docker Compose v2; no local Python required):
 
 ## Local study session walkthrough
 
-All examples target `http://127.0.0.1:8000` (you can run the same payloads via
-**Try it out** at `http://localhost:8000/docs`). Always pass the actual `id`
-values returned by the API rather than assuming `1` on an existing database.
+Use the offline mock and run the following blocks in the same Bash session
+with `curl` and `jq` installed. Set `API_URL` if the API uses a different port.
+Swagger **Try it out** accepts the same payloads.
 
 ### 1. Create a deck (`POST /decks`)
 
-```console
-curl -i -X POST http://127.0.0.1:8000/decks \
-  -H "Content-Type: application/json" \
-  -d '{"name":"Cloud interviews","description":"Technical English practice"}'
+```bash
+API_URL=${API_URL:-http://127.0.0.1:8000}
+DECK_ID=$(curl -fsS --json '{"name":"Cloud interviews","description":"Technical English practice"}' \
+  "$API_URL/decks" | jq -er '.id')
 ```
 
-Response: `201 Created`
+The API returns `201 Created`. The name is trimmed to 1–120 characters.
+The optional description defaults to an empty string and allows up to 5,000 characters.
 
-```json
-{"name":"Cloud interviews","description":"Technical English practice","id":1}
+### 2. Generate and approve a draft
+
+```bash
+SOURCE='This support role requires Python scripting and Linux troubleshooting.'
+GENERATION=$(jq -nc --argjson deck "$DECK_ID" --arg text "$SOURCE" '{deck_id:$deck,text:$text,max_cards:6}')
+DRAFTS=$(curl -fsS --json "$GENERATION" "$API_URL/cards/generate")
+curl -fsS "$API_URL/decks/$DECK_ID/due" | jq -e '. == []'
+DRAFT=$(jq -ec --arg source "$SOURCE" '.[0] + {
+  front:"What scripting skill does the vacancy require?",
+  back:"Python scripting", source_text:$source, quote:$source
+}' <<< "$DRAFTS")
+EVALUATION_ID=$(curl -fsS --json "$DRAFT" "$API_URL/cards/generate/evaluate" | jq -er '.evaluation_id')
 ```
 
-Validation: `name` is whitespace-trimmed, 1–120 characters; `description`
-defaults to `""` (max 5,000 characters). Whitespace-only names return `422`.
+Both routes return `200 OK`. Review usefulness, accuracy, ambiguity and
+grounding against the vacancy sentence before confirming the draft.
 
-### 2. Generate flashcards from pasted text (`POST /cards/generate`)
-
-Use the `id` from step 1 as `deck_id`:
-
-```console
-curl -i -X POST http://127.0.0.1:8000/cards/generate \
-  -H "Content-Type: application/json" \
-  -d '{"deck_id":1,"text":"AWS support role using Python, Linux and troubleshooting","max_cards":6}'
+```bash
+APPROVAL=$(jq -c --arg id "$EVALUATION_ID" '. + {
+  evaluation_id:$id,
+  confirmation:{english_usefulness:true,technical_accuracy:true,unambiguous:true,source_grounding:true}
+}' <<< "$DRAFT")
+CARD_ID=$(curl -fsS --json "$APPROVAL" "$API_URL/cards/generate/approve" | jq -er '.id')
+REPLAY_STATUS=$(curl -sS -o /dev/null -w '%{http_code}' --json "$APPROVAL" "$API_URL/cards/generate/approve")
+test "$REPLAY_STATUS" = 409
 ```
 
-Response: `201 Created` (returns 6 cards — IDs `1`–`4` `vocabulary` for `aws`,
-`python`, `linux`, and `troubleshooting`, ID `5` `interview_phrase`, and ID `6`
-`behavioral`; trimmed below to show all three card kinds):
-
-```json
-[
-  {
-    "deck_id": 1,
-    "front": "Explain 'aws' in technical English.",
-    "back": "Amazon Web Services: a cloud platform offering compute, storage and networking.",
-    "kind": "vocabulary",
-    "source_label": null,
-    "accepted_answers": [],
-    "explanation": null,
-    "id": 1,
-    "repetitions": 0,
-    "interval_days": 0,
-    "ease_factor": 2.5,
-    "due_date": "2026-11-23"
-  },
-  {
-    "deck_id": 1,
-    "front": "How would you discuss your experience with aws?",
-    "back": "Practice: I have worked with aws to [task]. Use a truthful example and explain your contribution.",
-    "kind": "interview_phrase",
-    "source_label": null,
-    "accepted_answers": [],
-    "explanation": null,
-    "id": 5,
-    "repetitions": 0,
-    "interval_days": 0,
-    "ease_factor": 2.5,
-    "due_date": "2026-11-23"
-  },
-  {
-    "deck_id": 1,
-    "front": "Tell me about a time you solved a problem involving aws.",
-    "back": "Use STAR: describe the Situation, Task, Action and Result. Choose a real experience; do not invent an outcome.",
-    "kind": "behavioral",
-    "source_label": null,
-    "accepted_answers": [],
-    "explanation": null,
-    "id": 6,
-    "repetitions": 0,
-    "interval_days": 0,
-    "ease_factor": 2.5,
-    "due_date": "2026-11-23"
-  }
-]
-```
+Approval returns `201 Created` with the new card ID. A replay returns `409`.
 
 Key generator behaviors (`app/generator.py` and `app/schemas.py`):
 
@@ -168,52 +130,80 @@ Key generator behaviors (`app/generator.py` and `app/schemas.py`):
 - Pasted source `text` is not stored in the database, though matched terms appear
   in generated cards. You can also create single cards manually via `POST /cards`.
 
+#### Opt-in AI generator (`GENERATOR_PROVIDER=openai_compatible`)
+
+`GENERATOR_PROVIDER=mock` remains the default (strictly offline, deterministic,
+no API key). To opt in to an OpenAI-compatible chat completions endpoint, set
+the following environment variables (never hardcode secrets or commit `.env`):
+
+| Variable | Default | Rules / purpose |
+| --- | --- | --- |
+| `GENERATOR_PROVIDER` | `mock` | `mock` (offline) or `openai_compatible` (explicit opt-in; no silent fallback to `mock` on error) |
+| `GENERATOR_API_KEY` | unset | Required printable ASCII secret (no whitespace or control characters) for `openai_compatible` (for keyless local servers, pass a placeholder such as `local-dev`) |
+| `GENERATOR_MODEL` | unset | Required model identifier (for example, `gpt-4o-mini`) |
+| `GENERATOR_BASE_URL` | `https://api.openai.com/v1` | Must use `https://`; `http://` is permitted only for `localhost` or `127.0.0.1`. Redirects are rejected. |
+| `GENERATOR_TIMEOUT_SECONDS` | `30` | End-to-end request deadline in seconds (`> 0` and `<= 120`), covering DNS lookup, TCP connect, TLS handshake, and response reads |
+| `GENERATOR_MAX_INPUT_CHARS` | `8000` | Max pasted `text` length (`10`–`20000`) enforced before any outbound call |
+
+Cost and privacy controls:
+
+- **No hidden uploads:** Pasted text leaves the machine only when
+  `GENERATOR_PROVIDER=openai_compatible` is explicitly set. Do not paste
+  credentials, private keys, or confidential employer/customer data when using a
+  remote provider.
+- **Bounded cost and output:** `GENERATOR_MAX_INPUT_CHARS`, `max_cards` (1–20),
+  `GENERATOR_TIMEOUT_SECONDS`, a 1 MiB response cap, and a cap of 4 concurrent
+  in-flight generation requests (`MAX_CONCURRENT_GENERATIONS = 4`) bound
+  outbound payload size, duration, and worker usage. Excess concurrent requests
+  fail fast with `503` so slow upstream calls cannot exhaust FastAPI worker
+  threads; nonexistent `deck_id` (`404`) and oversized input (`422`) fail
+  before any outbound request.
+- **Strict output validation:** Responses must contain structured JSON
+  `{"cards": [...]}` with 1–20 valid cards (`front` and `back` trimmed to
+  1–5,000 characters, `kind` in `vocabulary`, `interview_phrase`, or
+  `behavioral`, truncated to `max_cards`). No partial rows are persisted on error.
+
+Error semantics for `POST /cards/generate` (all return `{"detail": "..."}` and
+never echo `GENERATOR_API_KEY` or `Authorization` headers):
+
+- `422 Unprocessable Entity`: invalid request schema or `text` exceeding
+  `GENERATOR_MAX_INPUT_CHARS`.
+- `503 Service Unavailable`: missing or invalid provider configuration (such as
+  unset or non-ASCII `GENERATOR_API_KEY`, unset `GENERATOR_MODEL`, disallowed
+  `http://` remote `GENERATOR_BASE_URL`, or unsupported `GENERATOR_PROVIDER`),
+  or too many concurrent in-flight generation requests
+  (`MAX_CONCURRENT_GENERATIONS = 4`, fail-fast so slow upstream calls cannot
+  exhaust FastAPI worker threads).
+- `504 Gateway Timeout`: upstream provider exceeded `GENERATOR_TIMEOUT_SECONDS`
+  (including DNS resolution, TCP connect, TLS handshake, or response reading).
+- `502 Bad Gateway`: upstream HTTP error, network failure, disallowed redirect,
+  incomplete/truncated response, or malformed/empty/out-of-bounds structured
+  output.
+
 ### 3. List cards due today (`GET /decks/{deck_id}/due`)
 
-```console
-curl -i "http://127.0.0.1:8000/decks/1/due?offset=0&limit=100"
+```bash
+curl -fsS "$API_URL/decks/$DECK_ID/due" | jq -e --argjson id "$CARD_ID" 'map(.id) == [$id]'
 ```
 
-Response: `200 OK` with a JSON array of `CardOut` objects where
-`due_date <= today(UTC)`, ordered by `(due_date, id)`. All 6 newly generated
-cards appear immediately because new cards start with `due_date = today(UTC)`.
-Pagination accepts `offset >= 0` (default `0`) and `limit` 1–100 (default `100`).
+The approved card is due immediately. The endpoint returns `200 OK` with
+cards ordered by `(due_date, id)`. Pagination accepts `offset >= 0` (default
+`0`) and `limit` 1–100 (default `100`).
 
 ### 4. Submit a review (`POST /reviews`) and verify updated state
 
-Answer the card aloud, then submit `card_id` and integer `quality` (`0`–`5`):
+Answer the card aloud and grade it using the ID returned by approval.
 
-```console
-curl -i -X POST http://127.0.0.1:8000/reviews \
-  -H "Content-Type: application/json" \
-  -d '{"card_id":1,"quality":4}'
+```bash
+REVIEW=$(jq -nc --argjson card "$CARD_ID" '{card_id:$card,quality:4}')
+curl -fsS --json "$REVIEW" "$API_URL/reviews" |
+  jq -e --argjson id "$CARD_ID" '.card_id == $id and .repetitions == 1 and .interval_days == 1'
+curl -fsS "$API_URL/cards/$CARD_ID" | jq -e '.repetitions == 1 and .interval_days == 1'
+curl -fsS "$API_URL/decks/$DECK_ID/due" | jq -e '. == []'
 ```
 
-Response: `201 Created`
+The review returns `201 Created`. The card is now due tomorrow UTC.
 
-```json
-{
-  "id": 1,
-  "card_id": 1,
-  "quality": 4,
-  "reviewed_at": "2026-11-23T02:36:49.294228Z",
-  "interval_days": 1,
-  "ease_factor": 2.5,
-  "repetitions": 1,
-  "due_date": "2026-11-24"
-}
-```
-
-Inspect the updated card and confirm it left today's due queue:
-
-```console
-curl -i http://127.0.0.1:8000/cards/1
-curl -i http://127.0.0.1:8000/decks/1/due
-```
-
-- `GET /cards/1` returns `200 OK` with `repetitions: 1`, `interval_days: 1`,
-  `ease_factor: 2.5`, and `due_date: "2026-11-24"`.
-- `GET /decks/1/due` now returns only the remaining 5 cards (IDs `2`–`6`).
 - Editing a card with `PUT /cards/{card_id}` replaces `deck_id`, `front`, `back`,
   `kind`, `source_label`, `accepted_answers`, and `explanation` (optional fields
   reset to `null` / `[]` when omitted or blank) while preserving `repetitions`,
@@ -283,7 +273,7 @@ rounded to 8 decimal places:
 All scheduling dates come from the server's UTC clock (`datetime.now(UTC)`,
 normalized in `app/main.py` via `normalize_utc`, which rejects naive datetimes):
 
-- **Card creation:** `POST /cards` and `POST /cards/generate` set
+- **Card creation:** `POST /cards` and `POST /cards/generate/approve` set
   `due_date = today(UTC)` so new cards are due immediately.
 - **Due queue:** `GET /decks/{deck_id}/due` returns cards where
   `due_date <= today(UTC)`.

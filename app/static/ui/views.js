@@ -873,7 +873,7 @@ function renderGenerateTab(ctx) {
       h("h2", { className: "panel-title", textContent: "Generador desde texto" }),
       h("p", {
         className: "panel-subtitle",
-        textContent: "Usa POST /cards/generate para crear tarjetas listas para estudiar hoy.",
+        textContent: "Genera propuestas sin guardar. Para crear tarjetas, usa Tarjeta manual.",
       })
     ),
     state.decks.length === 0

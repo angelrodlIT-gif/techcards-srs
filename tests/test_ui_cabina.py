@@ -129,17 +129,15 @@ def test_ui_real_api_study_workflow(client):
     assert updated_deck.status_code == 200
     assert updated_deck.json()["name"] == "Cloud interviews (updated)"
 
-    generated = client.post(
-        "/cards/generate",
-        json={
-            "deck_id": deck_id,
-            "text": "AWS networking, Docker containers, and PostgreSQL transactions in production.",
-            "max_cards": 3,
-        },
-    )
-    assert generated.status_code == 201
-    cards = generated.json()
-    assert len(cards) == 3
+    cards = []
+    for front, back in [
+        ("What routes subnet traffic?", "Route tables."),
+        ("What packages an application?", "A Docker container."),
+        ("What groups database operations?", "A transaction."),
+    ]:
+        created = client.post("/cards", json={"deck_id": deck_id, "front": front, "back": back})
+        assert created.status_code == 201
+        cards.append(created.json())
 
     # Edit card while preserving SRS schedule
     edited_card = client.put(
@@ -228,17 +226,17 @@ def test_ui_real_api_study_workflow(client):
     assert approved_source.status_code == 201
     assert approved_source.json()["source"]["status"] == "approved"
 
-    # Errors: suggest, edit draft, approve, export
-    suggestion = client.post(
-        "/errors/suggest",
+    # Errors: create manually, edit draft, approve, export
+    error = client.post(
+        "/errors",
         json={
-            "category": "technical",
-            "answer": "The service did not responded in Monday.",
-            "consent": True,
+            "attempted": "The service did not responded in Monday.",
+            "corrected": "The service did not respond on Monday.",
+            "rationale": "Use base verb after did not.",
         },
     )
-    assert suggestion.status_code == 201
-    err_id = suggestion.json()["error"]["id"]
+    assert error.status_code == 201
+    err_id = error.json()["id"]
 
     edited_err = client.put(
         f"/errors/{err_id}",
