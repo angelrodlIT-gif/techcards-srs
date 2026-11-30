@@ -732,11 +732,11 @@ export function renderStudyView(ctx) {
 
 export function renderCreateView(ctx) {
   const { state, actions } = ctx;
-  const tab = state.createTab || "generate";
+  const tab = state.createTab || "manual";
 
   const tabs = [
-    { id: "generate", label: "Generar desde texto" },
     { id: "manual", label: "Tarjeta manual" },
+    { id: "generate", label: "Generar desde texto" },
     { id: "templates", label: `Plantillas (${formatInt(state.templates.length)})` },
     { id: "sources", label: `Fuentes (${formatInt(state.sources.length)})` },
   ];

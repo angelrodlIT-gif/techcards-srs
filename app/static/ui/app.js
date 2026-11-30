@@ -55,7 +55,7 @@ const state = {
   isMac,
   todayKey,
   view: "dashboard",
-  createTab: "generate",
+  createTab: "manual",
   templateCategory: "all",
   sourceFilter: "all",
   errorsMobileCol: "draft",
