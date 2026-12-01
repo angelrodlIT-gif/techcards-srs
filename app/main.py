@@ -86,6 +86,7 @@ from app.schemas import (
 )
 from app.sm2 import Schedule, schedule_review
 from app.templates import STUDY_TEMPLATES, TEMPLATES_BY_ID
+from app.ui import router as ui_router
 
 
 def utc_now() -> datetime:
@@ -113,6 +114,7 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="TechCards SRS", version="0.1.0", lifespan=lifespan)
 app.include_router(personal_data_router)
 app.include_router(interviews_router)
+app.include_router(ui_router)
 DB = Annotated[Session, Depends(get_db)]
 Generator = Annotated[CardGenerator, Depends(get_generator)]
 Clock = Annotated[Callable[[], datetime], Depends(get_clock)]
