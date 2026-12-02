@@ -51,39 +51,99 @@ curl -fsS -X POST "$BASE_URL/sources/$SRC_ID/approve" -H "Content-Type: applicat
 
 ### Stage 2: Curated cards (`/cards/generate/*`, `/templates`, `/cards`)
 
-Curate cards through three supported paths:
+Curate cards through all three supported paths. The generated-card review gate requires: (a) a question/answer pair recognized by the offline evaluator ([app/generated_review.py](../app/generated_review.py)), and (b) resending the complete evaluated payload (signed `draft_id`/`draft_token`, card fields, `source_text`, `quote`, `evaluation_id`, and all four `confirmation` booleans) on `POST /cards/generate/approve`:
 
-1. **Generated draft review gate (API / Swagger `/docs`):**
-   - `POST /cards/generate` with `deck_id` and `"This support role requires Python scripting and Linux troubleshooting."` returns editable drafts with `status: "needs_human_review"`, `draft_id`, and `draft_token` (nothing is written to `cards` yet).
-   - `POST /cards/generate/evaluate` with an edited prompt/answer, `source_text`, and exact `quote` returns `quote_verified: true`, `answer_in_quote: true`, and an `evaluation_id`.
-   - `POST /cards/generate/approve` with `evaluation_id` and all four boolean `confirmation` checks (`english_usefulness`, `technical_accuracy`, `unambiguous`, `source_grounding`) atomically writes the card (`201`) and a receipt row in `generated_approvals`. Replaying the same draft returns `409`.
-2. **Built-in templates (`/templates` and `/ui/` `Crear → Plantillas`):**
-   - `GET /templates` lists six generic scaffolds (`star-troubleshooting`, `star-collaboration`, `net-vpc`, `net-subnetting`, `net-dns`, `net-tcp-handshake`).
-   - `POST /templates/net-vpc/cards` and `POST /templates/star-troubleshooting/cards` create scheduled cards (`201`) tagged `template:<id>`.
-3. **Manual multi-format cards (`/cards` and `/ui/` `Crear → Tarjeta manual`):**
-   - `POST /cards` creates cards across all seven formats (`vocabulary`, `interview_phrase`, `behavioral`, `sentence`, `cloze`, `es_en`, `listening`). Cloze validates a single `____` blank; listening caps transcripts at 1,000 characters.
+```bash
+VACANCY_TEXT="This support role requires Python scripting and Linux troubleshooting."
+
+# 1. Generate editable drafts (writes nothing to cards yet)
+GEN_JSON=$(curl -fsS -X POST "$BASE_URL/cards/generate" -H "Content-Type: application/json" \
+  -d "{\"deck_id\":$DECK_ID,\"text\":\"$VACANCY_TEXT\",\"max_cards\":4}")
+
+# Build the complete evaluator-recognized payload from the first draft
+EVAL_PAYLOAD=$(printf '%s' "$GEN_JSON" | python3 -c '
+import json, sys
+d0 = json.load(sys.stdin)[0]
+print(json.dumps({
+    "draft_id": d0["draft_id"],
+    "draft_token": d0["draft_token"],
+    "deck_id": d0["deck_id"],
+    "front": "What scripting skill does the vacancy require?",
+    "back": "Python scripting",
+    "kind": d0["kind"],
+    "source_text": "This support role requires Python scripting and Linux troubleshooting.",
+    "quote": "This support role requires Python scripting and Linux troubleshooting.",
+    "accepted_answers": [],
+    "explanation": None,
+}))')
+
+# 2. Evaluate draft -> quote_verified=true, answer_in_quote=true, non-null evaluation_id
+EVAL_JSON=$(curl -fsS -X POST "$BASE_URL/cards/generate/evaluate" -H "Content-Type: application/json" \
+  -d "$EVAL_PAYLOAD")
+
+# 3. Approve with the complete evaluated payload + evaluation_id + 4 confirmation checks -> HTTP 201
+APPROVE_PAYLOAD=$(python3 -c '
+import json, sys
+p, e = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+p["evaluation_id"] = e["evaluation_id"]
+p["confirmation"] = {
+    "english_usefulness": True,
+    "technical_accuracy": True,
+    "unambiguous": True,
+    "source_grounding": True,
+}
+print(json.dumps(p))' "$EVAL_PAYLOAD" "$EVAL_JSON")
+
+curl -fsS -w "\napprove_http=%{http_code}\n" \
+  -X POST "$BASE_URL/cards/generate/approve" -H "Content-Type: application/json" -d "$APPROVE_PAYLOAD"
+
+# 4. Repeat the exact same approval -> HTTP 409 (replay rejected)
+curl -sS -o /dev/null -w "replay_http=%{http_code}\n" \
+  -X POST "$BASE_URL/cards/generate/approve" -H "Content-Type: application/json" -d "$APPROVE_PAYLOAD"
+
+# 5. Built-in templates (/templates) -> cards 3 and 4
+curl -fsS -X POST "$BASE_URL/templates/net-vpc/cards" -H "Content-Type: application/json" -d "{\"deck_id\":$DECK_ID}"
+curl -fsS -X POST "$BASE_URL/templates/star-troubleshooting/cards" -H "Content-Type: application/json" -d "{\"deck_id\":$DECK_ID}"
+
+# 6. Manual multi-format cards (/cards: cloze + listening) -> cards 5 and 6
+curl -fsS -X POST "$BASE_URL/cards" -H "Content-Type: application/json" \
+  -d "{\"deck_id\":$DECK_ID,\"front\":\"In a private subnet, outbound IPv4 traffic for OS patches routes through a ____.\",\"back\":\"NAT Gateway\",\"kind\":\"cloze\",\"accepted_answers\":[\"NAT gateway\"],\"explanation\":\"Private subnets route 0.0.0.0/0 to a NAT Gateway in a public subnet.\",\"source_label\":\"DEMO AWS Networking\"}"
+
+LISTENING_ID=$(curl -fsS -X POST "$BASE_URL/cards" -H "Content-Type: application/json" \
+  -d "{\"deck_id\":$DECK_ID,\"front\":\"Listen and summarize how DNS TTL affects a service cutover.\",\"back\":\"Lower the DNS TTL before the cutover window so recursive resolvers expire stale records faster.\",\"kind\":\"listening\",\"source_label\":\"DEMO DNS Ops\"}" \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+```
+
+**Observed result:** `POST /cards/generate` returned 4 drafts with `status: "needs_human_review"`. `POST /cards/generate/evaluate` returned `quote_verified: true`, `answer_in_quote: true`, and a non-null `evaluation_id`. `POST /cards/generate/approve` returned `201` (`card_id=2`) and persisted 1 receipt row in `generated_approvals`; repeating the same approval returned `409`. The two template cards (`card_id=3`, `card_id=4`) and two manual cards (`card_id=5` `cloze`, `card_id=6` `listening`) each returned `201`, bringing the deck to 6 due cards.
 
 **Observed UI gap:** Submitting the vacancy text in `/ui/` at **Crear → Generar desde texto** calls `POST /cards/generate`, receives `needs_human_review` drafts without a persisted `id`, shows a toast (`"Se generaron propuestas sin guardar. Usa Tarjeta manual para crear una tarjeta."`), and drops the drafts (`0` preview items) because `/ui/` does not yet wire `/cards/generate/evaluate` or `/cards/generate/approve`.
 
 ### Stage 3: Recall-first review (`/study/*` and `/ui/` `Modo foco`)
 
-Run a recall-safe review cycle where answers remain hidden until explicitly revealed:
+Run two recall-safe review cycles—one passing (`quality: 4` on `card_id=1`, `interview_phrase`) and one failing (`quality: 2` on `card_id=2`, `vocabulary`)—then check the Docker Compose loopback boundary on listening audio and pronunciation:
 
 ```bash
-# 1. Fetch next due prompt (omits back, accepted_answers, explanation)
-CARD_ID=$(curl -fsS "$BASE_URL/study/next?deck_id=$DECK_ID" \
+# Review 1 (pass: quality 4 on card 1, interview_phrase)
+CARD1=$(curl -fsS "$BASE_URL/study/next?deck_id=$DECK_ID" \
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["card_id"])')
+curl -fsS -X POST "$BASE_URL/study/$CARD1/reveal"
+curl -fsS -X POST "$BASE_URL/study/$CARD1/grade" -H "Content-Type: application/json" -d '{"quality":4}'
 
-# 2. Answer aloud, then reveal reference answer
-curl -fsS -X POST "$BASE_URL/study/$CARD_ID/reveal"
+# Review 2 (fail: quality 2 on card 2, vocabulary)
+CARD2=$(curl -fsS "$BASE_URL/study/next?deck_id=$DECK_ID" \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["card_id"])')
+curl -fsS -X POST "$BASE_URL/study/$CARD2/reveal"
+curl -fsS -X POST "$BASE_URL/study/$CARD2/grade" -H "Content-Type: application/json" -d '{"quality":2}'
 
-# 3. Grade recall 0–5 (atomic SM-2 update + reviews row)
-curl -fsS -X POST "$BASE_URL/study/$CARD_ID/grade" -H "Content-Type: application/json" -d '{"quality":4}'
+# Verify Docker Compose bridge loopback boundary on listening audio & pronunciation -> HTTP 403
+curl -sS -w "\naudio_http=%{http_code}\n" -X POST -H "Polly-Opt-In: true" "$BASE_URL/study/$LISTENING_ID/audio"
+curl -sS -w "\npronunciation_http=%{http_code}\n" -X POST -H "Content-Type: application/json" \
+  "$BASE_URL/study/$CARD1/pronunciation/compare" -d '{"microphone_available":false}'
 ```
 
 **Observed result:** Grading `card_id=1` with `quality: 4` advanced `repetitions: 1`, `interval_days: 1`, `ease_factor: 2.5` (next due tomorrow UTC). Grading `card_id=2` with `quality: 2` reset `repetitions: 0`, lowered `ease_factor: 2.18`, and scheduled `interval_days: 1`. In `/ui/` (**Modo foco**), keyboard shortcuts (`Space` reveal, `0–5` grade, `Esc` exit) and the dashboard progress ring + 12-week heatmap reflected the live reviews immediately.
 
-**Observed audio/pronunciation runtime limit (Docker Compose):** Calling `POST /study/{card_id}/audio` with `Polly-Opt-In: true` (via `curl` or the **Escuchar audio (opt-in)** button in `/ui/` **Modo foco**) and `POST /study/{card_id}/pronunciation/compare` against the Compose-published port both returned **HTTP `403`** (`"...requires a direct loopback connection"`). Unlike `/interviews`, listening audio and pronunciation reject requests arriving across the Docker bridge gateway; they require running Uvicorn directly on host loopback (`127.0.0.1`), and Polly synthesis also requires explicit `POLLY_ENABLED=true` plus AWS credentials.
+**Observed audio/pronunciation runtime limit (Docker Compose):** Both `POST /study/{card_id}/audio` with `Polly-Opt-In: true` (via `curl` or the **Escuchar audio (opt-in)** button in `/ui/` **Modo foco**) and `POST /study/{card_id}/pronunciation/compare` against the Compose-published port returned **HTTP `403`** (`"...requires a direct loopback connection"`). Unlike `/interviews`, listening audio and pronunciation reject requests arriving across the Docker bridge gateway; they require running Uvicorn directly on host loopback (`127.0.0.1`), and Polly synthesis also requires explicit `POLLY_ENABLED=true` plus AWS credentials.
 
 ### Stage 4: Vacancy-linked mock interview (`/interviews/*` — API / `/docs` only)
 
@@ -124,23 +184,32 @@ curl -fsS -X POST "$BASE_URL/interviews/$SESS_ID/complete"
 
 ### Stage 5: Corrected-error practice and verification (`/errors/*` → `/study/next?remediation_only=true`)
 
-Submit the interview phrasing mistake for deterministic remediation, approve it into a linked card, practice only remediation cards, and confirm metrics and persistence:
+Submit both interview mistakes (technical and STAR) for deterministic remediation, approve the technical error into a linked card (leaving the STAR suggestion in `draft` for later review), practice only remediation cards, and confirm metrics and persistence:
 
 ```bash
+# 1. Suggest technical remediation (error 1 -> approve into linked card 7)
 ERR_ID=$(curl -fsS -X POST "$BASE_URL/errors/suggest" -H "Content-Type: application/json" \
   -d '{"category":"technical","prompt":"An AWS Application Load Balancer returns intermittent 504s. How would you triage it?","answer":"The target did not responded in Monday and it depends of the ALB idle timeout.","consent":true}' \
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["error"]["id"])')
+
+# 2. Suggest STAR remediation (error 2 -> keep in draft to exercise draft tracking)
+curl -fsS -X POST "$BASE_URL/errors/suggest" -H "Content-Type: application/json" \
+  -d '{"category":"star","prompt":"Describe a real support incident you handled under time pressure.","answer":"During a synthetic drill the API did not responded in Monday because a query depends of an unindexed column.","consent":true}'
 
 REM_CARD_ID=$(curl -fsS -X POST "$BASE_URL/errors/$ERR_ID/approve" -H "Content-Type: application/json" \
   -d "{\"deck_id\":$DECK_ID}" \
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["card"]["id"])')
 
-# Drill only corrected-error cards (also supported in /ui/ Modo foco via "Solo errores")
+# 3. Drill only corrected-error cards (also supported in /ui/ Modo foco via "Solo errores")
 curl -fsS "$BASE_URL/study/next?deck_id=$DECK_ID&remediation_only=true"
 curl -fsS -X POST "$BASE_URL/study/$REM_CARD_ID/reveal"
 curl -fsS -X POST "$BASE_URL/study/$REM_CARD_ID/grade" -H "Content-Type: application/json" -d '{"quality":5}'
 
-# Verify analytics, progress breakdown, and exports
+# Confirm remediation queue is now empty -> HTTP 204
+curl -sS -o /dev/null -w "remediation_empty_http=%{http_code}\n" \
+  "$BASE_URL/study/next?deck_id=$DECK_ID&remediation_only=true"
+
+# 4. Verify analytics, progress breakdown, and exports
 curl -fsS "$BASE_URL/analytics/learning"
 curl -fsS "$BASE_URL/analytics/progress"
 curl -fsS "$BASE_URL/errors/export"
@@ -148,11 +217,12 @@ curl -fsS "$BASE_URL/personal-data/export"
 ```
 
 **Observed result:**
-- `POST /errors/suggest` (`201`) caught all three mechanical phrasing issues (`'did not responded' -> 'did not respond'`, `'depends of' -> 'depends on'`, `'in monday' -> 'on Monday'`) and returned a `draft` error plus `suggested_card` preview without writing to `cards`.
-- `POST /errors/{id}/approve` (`201`) atomically created `card_id=7` linked via `error_id=1` and `source_label="error:1"`.
+- `POST /errors/suggest` (`201`) caught all three mechanical phrasing issues (`'did not responded' -> 'did not respond'`, `'depends of' -> 'depends on'`, `'in monday' -> 'on Monday'`) on both submissions (plus missing STAR elements on `error_id=2`) and returned `draft` entries with `suggested_card` previews without writing to `cards`.
+- `POST /errors/{id}/approve` (`201`) atomically created `card_id=7` linked via `error_id=1` and `source_label="error:1"` while `error_id=2` remained `draft`.
 - `GET /study/next?deck_id=1&remediation_only=true` returned only `card_id=7`; grading it (`quality: 5`) updated `interval_days: 1`, `ease_factor: 2.6`, and drained the remediation queue (`204 No Content` on the next call).
-- `GET /analytics/learning` and `/ui/` **Analítica** reported `reviews.recall: 2/3 (67%)`, `sessions: 1`, and `error_correction.first_review_recall: 1/1 (100%)`.
+- `GET /analytics/learning` and `/ui/` **Analítica** reported `reviews.recall: 2/3 (67%)`, `sessions: 1`, `error_correction.current_drafts: 1`, `current_approved: 1`, and `error_correction.first_review_recall: 1/1 (100%)`.
 - `GET /analytics/progress` returned `due: 4/7`, `by_format` (`interview_phrase: 2/2`, `vocabulary: 0/1`), `by_topic` (`deck_id: 1 → 2/3`), and `recurring_errors: []` (API-only; not yet rendered in `/ui/`).
+- `GET /errors/export` returned `count: 2` (`error_id=1` approved with `card.id=7`, `error_id=2` draft with `card: null`).
 - `GET /personal-data/export` (`format_version: 1`) exported all six persisted collections (`decks: 1`, `cards: 7`, `reviews: 3`, `error_logs: 2`, `sources: 1`, `interview_sessions: 1`), matching read-only PostgreSQL table counts alongside `generated_approvals: 1` and `alembic_version: 0009`.
 
 When finished with an isolated stack, always tear it down:
@@ -230,6 +300,6 @@ Per [PROJECT_PLAN.md](PROJECT_PLAN.md), **M6 polish is not a prerequisite to app
 5. **Portfolio walk-through rehearsal:** Able to narrate one architectural decision (e.g., SM-2 transaction boundary or loopback privacy boundary), one real limitation, and one concrete follow-up PR in 3–5 minutes of English.
 
 ### Explicitly NOT blockers to May applications
-- Completing the `/ui/` accessibility or feature-parity follow-up PRs listed in Section 4.
+- Completing the `/ui/` accessibility or feature-parity follow-up PRs listed in [Accessibility and Usability Follow-Up PR Candidates](#accessibility-and-usability-follow-up-pr-candidates).
 - Deploying the live AWS pilot (`#26`–`#28`) before owner account/budget sign-off.
 - Finishing every deferred M4/M6 enhancement (`#22`–`#24`, `#30`, `#31`) or self-hosted runner setup (`#12`).
