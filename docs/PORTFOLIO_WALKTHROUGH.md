@@ -153,28 +153,34 @@ Linking `source_id` appends a vacancy reminder to turn 1. All answers require `c
 
 ### Step 5 — Practice corrected errors (remediation loop)
 
-Capture a real phrasing mistake from the interview as a draft error log, optionally refine it, approve it into a linked card, and practice remediation cards exclusively (works in both `/docs` and `/ui/` `Errores` + `Modo foco -> Solo errores`):
+Because there is no automated interview-to-error bridge yet, manually transfer the mistaken Turn 1 prompt and answer from Step 4 into `POST /errors/suggest`, refine the draft via `PUT /errors/{id}` with the reviewed correction, approve it into a linked card, and practice remediation cards exclusively (works in both `/docs` and `/ui/` `Errores` + `Modo foco -> Solo errores`):
 
 ```bash
-ERR_ID=$(curl -fsS --json '{
-  "category": "technical",
-  "prompt": "An AWS Application Load Balancer returns intermittent 504s. How would you triage it?",
-  "answer": "The ALB 504 did not depended of target latency in Monday.",
-  "consent": true
-}' "$API_URL/errors/suggest" | jq -er '.error.id')
+# Transfer Turn 1's exact prompt and answer from the completed Step 4 session
+T1_TURN=$(curl -fsS "$API_URL/interviews/$SESS_ID" | jq -ec '.turns[0]')
+T1_PROMPT=$(jq -er '.prompt' <<< "$T1_TURN")
+T1_ANSWER=$(jq -er '.answer' <<< "$T1_TURN")
 
-# Recommended: edit the draft via PUT /errors/{id} if the offline heuristic missed phrasing errors,
-# then approve into a linked remediation card:
-curl -fsS --json "{
-  \"deck_id\": $DECK_ID,
-  \"back\": \"An ALB 504 means the target failed to respond within the idle timeout, so I check target latency and ALB access logs.\"
-}" "$API_URL/errors/$ERR_ID/approve"
+ERR_DRAFT=$(curl -fsS --json "$(jq -nc --arg prompt "$T1_PROMPT" --arg answer "$T1_ANSWER" \
+  '{category:"technical",prompt:$prompt,answer:$answer,consent:true}')" "$API_URL/errors/suggest")
+ERR_ID=$(jq -er '.error.id' <<< "$ERR_DRAFT")
+ERR_ATTEMPTED=$(jq -er '.error.attempted' <<< "$ERR_DRAFT")
+
+# Replace the offline heuristic placeholder with the reviewed Turn 1 correction while still in draft
+curl -fsS -X PUT --json "$(jq -nc --arg attempted "$ERR_ATTEMPTED" '{
+  attempted: $attempted,
+  corrected: "An ALB 504 can mean the target failed to respond within the idle timeout; a passing health check does not prove that an individual request succeeded.",
+  rationale: "[Technical remediation] Reviewed correction from Step 4 Turn 1 (ALB 504 vs passing health checks)."
+}')" "$API_URL/errors/$ERR_ID"
+
+# Approve the reviewed draft into a linked remediation card
+curl -fsS --json "{\"deck_id\": $DECK_ID}" "$API_URL/errors/$ERR_ID/approve"
 
 # Practice only remediation cards linked to error_logs
 REM_CARD_ID=$(curl -fsS "$API_URL/study/next?deck_id=$DECK_ID&remediation_only=true" | jq -er '.card_id')
 curl -fsS -X POST "$API_URL/study/$REM_CARD_ID/reveal"
 curl -fsS --json '{"quality": 4}' "$API_URL/study/$REM_CARD_ID/grade"
-curl -fsS "$API_URL/errors/export" | jq '{count, first_card_reps: .items[0].card.repetitions}'
+curl -fsS "$API_URL/errors/export" | jq '{count, attempted: .items[0].attempted, corrected: .items[0].corrected, card_reps: .items[0].card.repetitions}'
 ```
 
 ### Step 6 — Inspect progress and personal-data controls
@@ -229,10 +235,10 @@ Walkthrough executed against an isolated stack launched from `d9147ba` via `.cur
 
 - **Vacancy & source curation:** Creating deck `1` and synthetic vacancy source `1` succeeded (`201`). Re-submitting the normalized equivalent URL returned `409`. Approving source `1` atomically created card `1` (`interview_phrase`) with `source_label` and `due_date` set to UTC today.
 - **Generated cards & replay protection:** `POST /cards/generate` returned 3 `needs_human_review` drafts without mutating `GET /decks/1/due`. Editing draft 1 to the supported vacancy fixture returned a non-null `evaluation_id` (`quote_verified: true`, `answer_in_quote: true`), `POST /cards/generate/approve` created card `2` (`201`), and replaying the approval returned `409`.
-- **Templates & manual formats:** `GET /templates` returned all 6 templates; `POST /templates/net-vpc/cards` created card `3`; `POST /cards` created `cloze` card `4` and `listening` card `5`.
-- **Recall-first study & SM-2:** `GET /study/next` hid answer fields; grading card `1` with `quality: 4` scheduled `repetitions=1, interval_days=1, ease_factor=2.5`; grading card `2` with `quality: 2` reset `repetitions=0, interval_days=1, ease_factor=2.18`.
-- **Mock interview:** `POST /interviews` (`role: "cloud_support"`, `source_id: 1`) succeeded over the Compose port (`INTERVIEW_TRUST_COMPOSE_GATEWAY=true`) and appended the vacancy tie-in to turn 1. Turn 1 caught `"An ALB 504 means the target is healthy."` with the idle-timeout correction; turn 2 caught a 48-word single-sentence run-on; turn 3 flagged `Unlabeled STAR elements: result`; all three human `/review` calls and `/complete` persisted cleanly.
-- **Corrected-error remediation & analytics:** `POST /errors/suggest` created draft error `1`; `POST /errors/1/approve` created linked card `6` (`error_id: 1`, `source_label: "error:1"`); `GET /study/next?deck_id=1&remediation_only=true` returned card `6` exclusively; grading `quality: 4` updated `GET /analytics/learning` (`recall: 2/3`, `sessions: 1`, `error_correction.first_review_recall: 1/1`) and `GET /analytics/progress` (`due: 3/6`, `by_format` and `by_topic` breakdowns). `GET /personal-data/export` exported `format_version: 1` across all 6 collections (`decks: 1, cards: 6, reviews: 3, error_logs: 1, sources: 1, interview_sessions: 1`), confirmed via read-only PostgreSQL `SELECT` queries (`techcards_ro`).
+- **Templates & manual formats:** `GET /templates` returned all 6 templates; `POST /templates/net-vpc/cards` created card `3`; `POST /cards` created `cloze` card `4` (plus an extra `listening` card in the audio boundary check below).
+- **Recall-first study & SM-2:** `GET /study/next` hid answer fields; grading card `1` with `quality: 4` scheduled `repetitions=1, interval_days=1, ease_factor=2.5` (an additional failing-grade probe with `quality: 2` on card `2` reset `repetitions=0, interval_days=1, ease_factor=2.18`).
+- **Mock interview:** `POST /interviews` (`role: "cloud_support"`, `source_id: 1`) succeeded over the Compose port (`INTERVIEW_TRUST_COMPOSE_GATEWAY=true`) and appended the vacancy tie-in to turn 1. Turn 1 caught `"An ALB 504 means the target is healthy."` with the idle-timeout correction; a >40-word single-sentence probe on turn 2 triggered the run-on clarity warning; turn 3 flagged `Unlabeled STAR elements: result`; all three human `/review` calls and `/complete` persisted cleanly.
+- **Corrected-error remediation & analytics:** Running the Section 1 blocks verbatim on a clean isolated stack transferred Step 4 Turn 1's exact prompt and answer (`"An ALB 504 means the target is healthy."`) into `POST /errors/suggest` (creating draft error `1`), replaced the heuristic placeholder via `PUT /errors/1` with the reviewed Turn 1 correction, approved it via `POST /errors/1/approve` into linked card `5` (`error_id: 1`, `source_label: "error:1"`), retrieved card `5` exclusively with `GET /study/next?deck_id=1&remediation_only=true`, and graded it `quality: 4`. `GET /analytics/learning` reported `recall: 2/2`, `sessions: 1`, and `error_correction.first_review_recall: 1/1`; `GET /analytics/progress` reported `due: 3/5` plus `by_format` and `by_topic` breakdowns; `GET /personal-data/export` exported `format_version: 1` across all 6 collections (`decks: 1, cards: 5, reviews: 2, error_logs: 1, sources: 1, interview_sessions: 1`). Read-only PostgreSQL `SELECT` queries (`techcards_ro`) confirmed `error_logs.attempted` exactly matched `interview_sessions.turns->0`, `cards.back` matched `error_logs.corrected`, and the graded review persisted.
 
 ### What failed, blocked, or is missing today
 
@@ -240,8 +246,8 @@ Walkthrough executed against an isolated stack launched from `d9147ba` via `.cur
 2. **Audio & pronunciation return `403` over Docker Compose:** Clicking **Escuchar audio (opt-in)** in `/ui/` or calling `POST /study/5/audio` and `POST /study/1/pronunciation/compare` through the Compose published port returned `HTTP 403 Forbidden` (`"Listening audio requires a direct loopback connection"` / `"Pronunciation practice requires a direct loopback connection"`). Running those same calls directly on in-container `127.0.0.1:8000` returned `503` (Polly disabled) and `200` (pronunciation comparison in `microphone_denied_fallback` mode), respectively.
 3. **`/ui/` Generate tab cannot complete the review flow:** Submitting text in `/ui/` (`Crear -> Generar desde texto`) hit `POST /cards/generate`, displayed the toast `"Se generaron propuestas sin guardar. Usa Tarjeta manual para crear una tarjeta."`, and left the right-hand preview panel empty (`Sin generación reciente`).
 4. **No Interviews, Pronunciation, Personal Data, or `/analytics/progress` views in `/ui/`:** The sidebar/tabbar exposes only 5 views (`Cabina`, `Modo foco`, `Crear`, `Errores`, `Analítica`). `Analítica` queried only `/analytics/learning`. There is no UI or API shortcut to send an interview turn directly into `/errors/suggest`.
-5. **Offline error heuristic gaps & approve-override split:** `POST /errors/suggest` on `"The ALB 504 did not depended of target latency in Monday."` fixed `'in monday' -> 'on Monday'` but missed `'did not depended'` and `'depended of'`. Overriding `back` during `POST /errors/1/approve` fixed the created card's `back`, but left `error_logs.corrected` holding the unedited heuristic text (meaning `PUT /errors/{id}` should be run before approval if you want `GET /errors/export` and `recurring_errors` to store the polished correction).
-6. **Focus Mode exit race in `scripts/ui_smoke.py`:** Running `scripts/ui_smoke.py --base http://127.0.0.1:<port>` failed on desktop line 189 (`TimeoutError` waiting for `.focus-shell` to hide after pressing `Escape` right after exiting Demo mode via Command Palette) because an in-flight `refreshAll()` checks `state.view === "study"` and calls `actions.startStudy()`, which sets `state.view = "study"` back over the `Escape` navigation (`app/static/ui/app.js:572-575`).
+5. **Offline error heuristic scope & review order:** `POST /errors/suggest` checks only six fixed phrasing rules (`app/remediation.py`). On the transferred Step 4 Turn 1 answer (`"An ALB 504 means the target is healthy."`), it returned `"No mechanical phrasing issue detected; refine technical clarity."` with a placeholder `corrected` string (`"Refined technical explanation: ..."`), confirming that human editing (`PUT /errors/{id}` before approval, or passing `corrected`/`rationale` explicitly) is required so both `error_logs` (`GET /errors/export`, `recurring_errors`) and the approved card carry the reviewed correction.
+6. **Intermittent Focus Mode exit timeout in `scripts/ui_smoke.py`:** One local run of `scripts/ui_smoke.py` against the isolated stack timed out on desktop line 189 waiting for `.focus-shell` to hide after pressing `Escape` immediately after exiting Demo mode via Command Palette; clean desktop and mobile runs passed in subsequent checks. Treat this as a non-deterministic Focus Mode exit observation that needs targeted reproduction before claiming a root cause.
 
 ---
 
@@ -261,7 +267,7 @@ The following verified issues are **out of scope for this docs-only PR** and are
 | Medium (a11y / UX) | `/ui/` global shell (`index.html:2`, `views.js`) | Shell declares `<html lang="es">` with Spanish-only labels while study cards/templates are in English without `lang="en"` attributes for screen readers. | Add `lang="en"` on English card/prompt blocks and consider an English/Spanish UI copy toggle for portfolio demos. |
 | High (UX) | `/ui/` `Crear -> Generar desde texto` (`views.js:797-969`, `app.js:1370-1387`) | Live API drafts are discarded with a toast instead of rendered for edit/evaluate/approve, and `pronunciation` is missing from `KIND_META` (`format.js:167-175`). | Render generated drafts with an explicit review/edit flow or link clearly to `/docs`, and add `pronunciation` to `KIND_META`. |
 | Medium (UX) | `/ui/` Deck Inspector & Sources (`app.js:1278,1588`) | Deleting a card or source fires `DELETE` immediately with no confirmation dialog (unlike Deck and Error deletion). | Add a lightweight confirmation dialog consistent with Deck/Error deletion. |
-| Medium (UX) | `/ui/` Focus Mode exit (`app.js:572-575`) | Async `refreshAll()` after exiting Demo mode can race with `Escape` and bounce the user back into Focus Mode (reproduced by `scripts/ui_smoke.py`). | Guard `startStudy()` in `refreshAll()` with a view/navigation epoch check. |
+| Low (UX / test stability) | `/ui/` Focus Mode exit (`scripts/ui_smoke.py:188-189`) | Intermittent desktop timeout waiting for `.focus-shell` to hide on `Escape` immediately after exiting Demo mode (passed on clean runs; failed once locally). | Investigate and add a deterministic regression check for exiting Demo mode while in Focus Mode. |
 | Medium (UX) | `/ui/` missing journey views | No `/interviews` UI, no interview-to-error shortcut, no `/personal-data` export/retention UI, and no `/analytics/progress` panels. | Sequence as focused PRs; align `/analytics/progress` UI with `#30` and Interviews UI as a dedicated follow-up. |
 
 ### Open issue dependencies
@@ -273,7 +279,7 @@ This walkthrough documents the state of `main` without altering other issues' sc
 - `#26`, `#27`, `#28` (M5): AWS Terraform provisioning, GitHub Actions OIDC deployment/rollback, and observability/recovery verification.
 - `#30` (M6): UI progress views consuming `GET /analytics/progress` (API shipped in PR `#85`).
 - `#31` (M6): unverified historical derivative provenance reconstruction.
-- `#6`–`#11` (`good-first-for-angel`, M1): reserved exclusively for Angel Gabriel Rodríguez López.
+- `#6`–`#11` (`good-first-for-angel`, M1): reserved exclusively for the repository owner.
 
 ---
 
@@ -284,19 +290,19 @@ Per [Personal English learning plan](PROJECT_PLAN.md#saturday-milestones), **M6 
 ### Ready to show recruiters and interviewers today
 
 - **Reproducible engineering foundation:** One-command Docker Compose startup (`db` -> `migrate` -> `api`), 9 versioned Alembic migrations with downgrade safety, PostgreSQL row/advisory locking, 41 documented FastAPI routes, and green GitHub Actions CI across SQLite, disposable PostgreSQL, migration round-trips, and Docker image builds.
-- **Complete domain loop over HTTP:** You can demo the entire vacancy -> source approval / card curation -> recall-first SM-2 review -> vacancy-linked mock interview -> error-log remediation -> honest progress & personal-data export loop live in under 5 minutes using `/docs` (plus `/ui/` for recall-first Focus Mode and the 3-column Error board).
+- **Complete domain loop over HTTP:** You can demo the entire vacancy -> source approval / card curation -> recall-first SM-2 review -> vacancy-linked mock interview -> error-log remediation -> honest progress & personal-data export loop live using the scripted commands in Section 1 (a quick walkthrough when scripted or paired with `/ui/` for Focus Mode and the Error board; allow extra time when pasting JSON payloads manually in `/docs`).
 - **Strong security, privacy, and operational honesty:** Explicit loopback boundaries, `consent: true` gates, private PostgreSQL logging checks before interview writes, `scripts/verify_backup_restore.sh` recovery verification, `scripts/save_private_export.py` atomic `0600` exports, and clear documentation of what is proposed vs implemented (`docs/AWS_ARCHITECTURE.md`, `infra/aws/`, `docs/LEARNING_EVENTS.md`).
 
 ### Practical pre-application demo checklist (no code required)
 
-1. Run the 5-minute walkthrough from Section 1 against a fresh disposable stack with synthetic data only (never expose personal interview notes or employer material).
+1. Run the scripted walkthrough from Section 1 against a fresh disposable stack with synthetic data only (never expose personal interview notes or employer material), or budget extra time if stepping through payloads manually in `/docs`.
 2. Lead with `/docs` for the full API story (especially `/cards/generate/*`, `/interviews`, `/analytics/progress`, and `/personal-data/export`), and show `/ui/` as the recall-first study cockpit and error-remediation board.
 3. State boundaries proactively: local loopback-only single-user design, offline deterministic mock/rubrics by default, and AWS deployment intentionally scoped as an unprovisioned ADR + RDS/VPC Terraform foundation (`#26`–`#28`).
 4. Keep weekly spoken rehearsal going (technical drills + truthful STAR stories + error log) using the existing loop rather than pausing study to build extra polish.
 
 ### Deferred work that should not block applications
 
-- The `/ui/` accessibility fixes and async Focus Mode race listed in Section 5 (tackle in small, focused follow-up PRs).
+- The `/ui/` accessibility and usability follow-ups listed in Section 5 (tackle in small, focused follow-up PRs).
 - Wiring `/analytics/progress` (`#30`), `/interviews`, and generated-draft review into `/ui/`, plus an English UI copy option.
 - Live AWS pilot provisioning, OIDC pipeline, and measured RPO/RTO drill (`#26`–`#28`) once the account, region, and budget ceiling are approved.
 - Historical provenance reconstruction (`#31`) and host-side audio/pronunciation UX polish (`#22`–`#24`).
