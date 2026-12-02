@@ -130,6 +130,7 @@ injectable provider protocol.
 - `app/main.py`: routes and transaction boundary; `app/generator.py`: provider seam.
 - `migrations/`: versioned schema; `tests/`: scheduling and API checks.
 - [Personal English learning plan](docs/PROJECT_PLAN.md): vision, Saturday milestones and workflow.
+- [Portfolio walkthrough and learning journey](docs/PORTFOLIO_WALKTHROUGH.md): reproducible end-to-end demo, validated feature-to-role map, real limits, a11y/usability follow-ups and May readiness review.
 - [MVP design](docs/MVP.md): scope, endpoints, architecture and role/skills mapping.
 - [Core API study and troubleshooting runbook](docs/API_RUNBOOK.md): end-to-end study walkthrough, SM-2 grades, UTC dates, deletion cascades, loopback limits and clean-install checklist.
 - [Backup, restore and migration recovery](docs/BACKUP_RESTORE.md): disposable `pg_dump`/`pg_restore` drill, migration recovery and volume safety.
