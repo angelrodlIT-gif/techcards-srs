@@ -98,6 +98,7 @@ def test_ui_has_no_external_cdns_and_preserves_mobile_and_id_safeguards(client):
     assert "parseJsonPreservingIds" in api_js
     for client_fn in (
         "getCard",
+        "getError",
         "updateDeck",
         "updateCard",
         "updateSource",
@@ -114,6 +115,8 @@ def test_ui_has_no_external_cdns_and_preserves_mobile_and_id_safeguards(client):
         "openEditErrorModal",
         "focusError",
         "inspectLinkedCard",
+        "api.getError",
+        "api.getCard",
         "data-error-id",
         "dataModeEpoch",
         "studyRequestSeq",
@@ -324,11 +327,16 @@ def test_ui_issue_16_study_loop_templates_and_error_link_back_contract(client):
     assert approved_body["error"]["card_id"] == linked_card_id
     assert approved_body["card"]["error_id"] == err_id
 
-    # Lookup via GET /cards/{id} used by UI inspectLinkedCard fallback
+    # Lookup via GET /cards/{id} and GET /errors/{id} used by UI link-back fallbacks
     card_res = client.get(f"/cards/{linked_card_id}")
     assert card_res.status_code == 200
     assert card_res.json()["deck_id"] == deck_id
     assert card_res.json()["error_id"] == err_id
+
+    err_res = client.get(f"/errors/{err_id}")
+    assert err_res.status_code == 200
+    assert err_res.json()["id"] == err_id
+    assert err_res.json()["card_id"] == linked_card_id
 
     # 3. Recall-safe /study/next -> /reveal -> /grade exposes error_id without leaking back
     next_res = client.get("/study/next", params={"deck_id": deck_id, "remediation_only": "true"})

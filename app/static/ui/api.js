@@ -308,6 +308,8 @@ export const api = {
     const path = status ? `/errors?status=${encodeURIComponent(status)}` : "/errors";
     return fetchAllPages(path, { limit: 100, maxPages: 10, signal });
   },
+  getError: (errorId, signal) =>
+    apiRequest(`/errors/${encodeURIComponent(errorId)}`, { signal }),
   createError: (payload) => apiRequest("/errors", { method: "POST", body: payload }),
   suggestError: (payload) => apiRequest("/errors/suggest", { method: "POST", body: payload }),
   updateError: (errorId, payload) =>

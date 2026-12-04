@@ -409,6 +409,8 @@ let dataModeEpoch = 0;
 let studyRequestSeq = 0;
 
 async function refreshDeckStats(decks) {
+  if (state.demoMode) return;
+  const epoch = dataModeEpoch;
   const stats = {};
   await Promise.all(
     decks.map(async (deck) => {
@@ -427,6 +429,7 @@ async function refreshDeckStats(decks) {
       };
     })
   );
+  if (epoch !== dataModeEpoch || state.demoMode) return;
   state.deckStats = stats;
 }
 
@@ -487,11 +490,12 @@ async function loadSources() {
 
 async function loadErrors() {
   if (state.demoMode) return;
+  const epoch = dataModeEpoch;
   state.errorsLoading = true;
   state.errorsError = "";
   renderIfView("errors");
   const res = await api.listErrors();
-  if (state.demoMode) return;
+  if (epoch !== dataModeEpoch || state.demoMode) return;
   state.errorsLoading = false;
   if (res.ok) {
     state.errors = res.data;
@@ -897,12 +901,25 @@ const actions = {
     let match = state.errors.find((e) => String(e.id) === targetId);
     if (!match && !state.demoMode) {
       await loadErrors();
-      if (openedEpoch !== dataModeEpoch || state.view !== "errors") return;
+      if (openedEpoch !== dataModeEpoch || state.demoMode || state.view !== "errors") return;
       match = state.errors.find((e) => String(e.id) === targetId);
+      if (!match) {
+        const res = await api.getError(targetId);
+        if (openedEpoch !== dataModeEpoch || state.demoMode || state.view !== "errors") return;
+        if (res.ok && res.data && res.data.id !== undefined && res.data.id !== null) {
+          match = res.data;
+          const existingIdx = state.errors.findIndex((e) => String(e.id) === String(match.id));
+          if (existingIdx >= 0) {
+            state.errors[existingIdx] = match;
+          } else {
+            state.errors = [match, ...state.errors];
+          }
+        }
+      }
     }
 
     if (match) {
-      state.errorsMobileCol = match.status || "draft";
+      state.errorsMobileCol = match.status || state.errorsMobileCol || "draft";
       render();
       scrollToHighlightedError(targetId);
     } else {
@@ -920,6 +937,7 @@ const actions = {
     const openedEpoch = dataModeEpoch;
 
     let targetDeckId = "";
+    let fetchedCard = null;
     for (const [deckId, stats] of Object.entries(state.deckStats)) {
       if (Array.isArray(stats?.cards) && stats.cards.some((c) => String(c.id) === targetCardId)) {
         targetDeckId = String(deckId);
@@ -929,22 +947,40 @@ const actions = {
 
     if (!targetDeckId && !state.demoMode) {
       const res = await api.getCard(targetCardId);
-      if (openedEpoch !== dataModeEpoch) return;
+      if (openedEpoch !== dataModeEpoch || state.demoMode) return;
       if (res.ok && res.data?.deck_id) {
+        fetchedCard = res.data;
         targetDeckId = String(res.data.deck_id);
         if (!state.decks.some((d) => String(d.id) === targetDeckId)) {
           await refreshAll();
-          if (openedEpoch !== dataModeEpoch) return;
+          if (openedEpoch !== dataModeEpoch || state.demoMode) return;
         } else if (
           !state.deckStats[targetDeckId]?.cards?.some((c) => String(c.id) === targetCardId)
         ) {
           await refreshDeckStats(state.decks);
-          if (openedEpoch !== dataModeEpoch) return;
+          if (openedEpoch !== dataModeEpoch || state.demoMode) return;
         }
       }
     }
 
     if (targetDeckId && state.decks.some((d) => String(d.id) === targetDeckId)) {
+      if (fetchedCard) {
+        const existingStats = state.deckStats[targetDeckId] || {
+          total: 0,
+          due: 0,
+          mastered: 0,
+          cards: [],
+        };
+        const existingCards = Array.isArray(existingStats.cards) ? existingStats.cards : [];
+        if (!existingCards.some((c) => String(c.id) === targetCardId)) {
+          const mergedCards = [fetchedCard, ...existingCards];
+          state.deckStats[targetDeckId] = {
+            ...existingStats,
+            total: Math.max(existingStats.total ?? 0, mergedCards.length),
+            cards: mergedCards,
+          };
+        }
+      }
       actions.openDeckInspector(targetDeckId);
     } else {
       toast.show(`No se encontró la tarjeta #${targetCardId} (puede haber sido eliminada).`, {
