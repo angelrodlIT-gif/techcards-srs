@@ -642,6 +642,7 @@ export function createModalManager({ backdrop, panel, titleEl, bodyEl, closeBtn 
   let lastFocused = null;
   let onCloseCallback = null;
   let closeTimer = null;
+  let epoch = 0;
 
   function close({ immediate = false } = {}) {
     if (closeTimer !== null) {
@@ -649,6 +650,7 @@ export function createModalManager({ backdrop, panel, titleEl, bodyEl, closeBtn 
       closeTimer = null;
     }
     if (backdrop.hidden) return;
+    epoch += 1;
     const finish = () => {
       closeTimer = null;
       backdrop.hidden = true;
@@ -677,6 +679,7 @@ export function createModalManager({ backdrop, panel, titleEl, bodyEl, closeBtn 
       window.clearTimeout(closeTimer);
       closeTimer = null;
     }
+    epoch += 1;
     lastFocused = document.activeElement;
     onCloseCallback = onClose;
     titleEl.textContent = title;
@@ -719,7 +722,7 @@ export function createModalManager({ backdrop, panel, titleEl, bodyEl, closeBtn 
     }
   });
 
-  return { open, close, isOpen: () => !backdrop.hidden };
+  return { open, close, isOpen: () => !backdrop.hidden, getEpoch: () => epoch };
 }
 
 export function createEmptyState({ icon = "layers", title, description, actions = [] }) {

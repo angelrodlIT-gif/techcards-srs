@@ -572,7 +572,17 @@ export function renderStudyView(ctx) {
               })
             : null,
           card.error_id
-            ? h("span", { className: "kind-chip kind-chip-warn", textContent: "Remediación" })
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  className: "kind-chip kind-chip-warn kind-chip-link mono",
+                  "aria-label": `Ver error ERR-${card.error_id} en el tablero de errores`,
+                  title: `Abrir ERR-${card.error_id} en el tablero de errores`,
+                  onClick: () => actions.focusError(card.error_id),
+                },
+                `Remediación · ERR-${card.error_id}`
+              )
             : null
         ),
         h("span", {
@@ -1606,10 +1616,15 @@ export function renderErrorsView(ctx) {
           : h(
               "div",
               { className: "kanban-cards" },
-              ...col.items.map((err) =>
-                h(
+              ...col.items.map((err) => {
+                const isHighlighted = Boolean(state.highlightedErrorId && state.highlightedErrorId === err.id);
+                return h(
                   "article",
-                  { className: "error-card" },
+                  {
+                    className: `error-card${isHighlighted ? " is-highlighted" : ""}`,
+                    dataset: { errorId: err.id },
+                    tabindex: isHighlighted ? "-1" : null,
+                  },
                   h(
                     "div",
                     { className: "error-diff" },
@@ -1622,7 +1637,17 @@ export function renderErrorsView(ctx) {
                     { className: "error-card-meta" },
                     h("span", { className: "mono", textContent: `ERR-${err.id}` }),
                     err.card_id
-                      ? h("span", { className: "kind-chip kind-chip-success mono", textContent: `Tarjeta #${err.card_id}` })
+                      ? h(
+                          "button",
+                          {
+                            type: "button",
+                            className: "kind-chip kind-chip-success kind-chip-link mono",
+                            "aria-label": `Inspeccionar tarjeta enlazada #${err.card_id}`,
+                            title: `Abrir mazo con Tarjeta #${err.card_id}`,
+                            onClick: () => actions.inspectLinkedCard(err.card_id),
+                          },
+                          `Tarjeta #${err.card_id}`
+                        )
                       : null
                   ),
                   h(
@@ -1675,8 +1700,8 @@ export function renderErrorsView(ctx) {
                       "Eliminar"
                     )
                   )
-                )
-              )
+                );
+              })
             )
       )
     )
@@ -2003,15 +2028,23 @@ export function buildDeckInspectorContent({
   deck,
   cards,
   stats,
+  focusCardId = "",
   onStudy,
   onEditDeck,
   onDeleteDeck,
   onEditCard,
   onDeleteCard,
+  onFocusError,
   onClose,
 }) {
   const PAGE_SIZE = 40;
   let visibleCount = PAGE_SIZE;
+  const orderedCards = (() => {
+    if (!focusCardId) return cards;
+    const focusIdx = cards.findIndex((c) => c.id === focusCardId);
+    if (focusIdx < PAGE_SIZE) return cards;
+    return [cards[focusIdx], ...cards.slice(0, focusIdx), ...cards.slice(focusIdx + 1)];
+  })();
 
   const listWrap = h("div", { className: "card-preview-list" });
   const loadMoreWrap = h("div", { className: "form-actions", style: "justify-content:center;margin-top:12px;" });
@@ -2019,7 +2052,7 @@ export function buildDeckInspectorContent({
   function renderSlice() {
     listWrap.replaceChildren();
     loadMoreWrap.replaceChildren();
-    if (cards.length === 0) {
+    if (orderedCards.length === 0) {
       listWrap.append(
         createEmptyState({
           icon: "layers",
@@ -2030,12 +2063,17 @@ export function buildDeckInspectorContent({
       return;
     }
 
-    const slice = cards.slice(0, visibleCount);
+    const slice = orderedCards.slice(0, visibleCount);
     slice.forEach((card) => {
+      const isHighlighted = Boolean(focusCardId && card.id === focusCardId);
       listWrap.append(
         h(
           "article",
-          { className: "card-preview-item" },
+          {
+            className: `card-preview-item${isHighlighted ? " is-highlighted" : ""}`,
+            dataset: { cardId: card.id },
+            tabindex: isHighlighted ? "-1" : null,
+          },
           h(
             "div",
             { className: "card-preview-head" },
@@ -2043,6 +2081,22 @@ export function buildDeckInspectorContent({
               "div",
               { style: "display:flex;flex-wrap:wrap;gap:6px;align-items:center;" },
               h("span", { className: "kind-chip kind-chip-accent", textContent: kindLabel(card.kind) }),
+              card.error_id && onFocusError
+                ? h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "kind-chip kind-chip-warn kind-chip-link mono",
+                      "aria-label": `Ver error ERR-${card.error_id} en el tablero de errores`,
+                      title: `Abrir ERR-${card.error_id} en el tablero de errores`,
+                      onClick: () => {
+                        onClose();
+                        onFocusError(card.error_id);
+                      },
+                    },
+                    `ERR-${card.error_id}`
+                  )
+                : null,
               h("span", {
                 className: "muted tabular",
                 style: "font-size:12px",
@@ -2082,8 +2136,8 @@ export function buildDeckInspectorContent({
       );
     });
 
-    if (cards.length > visibleCount) {
-      const remaining = cards.length - visibleCount;
+    if (orderedCards.length > visibleCount) {
+      const remaining = orderedCards.length - visibleCount;
       loadMoreWrap.append(
         h(
           "button",
