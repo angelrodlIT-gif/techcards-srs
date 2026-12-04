@@ -1,6 +1,8 @@
 """Tests for the main Cabina UI routes, static assets, security, and API study flow."""
 
 import json
+import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -648,11 +650,12 @@ const APP_URL = pathToFileURL(process.env.APP_JS_PATH).href;
 
 def _run_ui_node_scenario(scenario_js: str) -> dict:
     script = _NODE_DOM_HARNESS + "\n" + scenario_js
+    node_bin = shutil.which("node") or "node"
     proc = subprocess.run(
-        ["node", "--input-type=module", "-e", script],
+        [node_bin, "--input-type=module", "-e", script],
         capture_output=True,
         text=True,
-        env={"APP_JS_PATH": str(UI_DIR / "app.js")},
+        env={**os.environ, "APP_JS_PATH": str(UI_DIR / "app.js")},
         timeout=20,
         check=False,
     )
