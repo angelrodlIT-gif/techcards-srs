@@ -572,7 +572,17 @@ export function renderStudyView(ctx) {
               })
             : null,
           card.error_id
-            ? h("span", { className: "kind-chip kind-chip-warn", textContent: "Remediación" })
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  className: "kind-chip kind-chip-warn kind-chip-link",
+                  title: `Ver error ERR-${card.error_id} en el tablero de errores`,
+                  "aria-label": `Ver error ERR-${card.error_id} en el tablero de errores`,
+                  onClick: () => actions.focusError(card.error_id),
+                },
+                `Remediación · ERR-${card.error_id}`
+              )
             : null
         ),
         h("span", {
@@ -1606,10 +1616,17 @@ export function renderErrorsView(ctx) {
           : h(
               "div",
               { className: "kanban-cards" },
-              ...col.items.map((err) =>
-                h(
+              ...col.items.map((err) => {
+                const isHighlighted =
+                  state.highlightedErrorId !== "" &&
+                  String(err.id) === String(state.highlightedErrorId);
+                return h(
                   "article",
-                  { className: "error-card" },
+                  {
+                    className: `error-card${isHighlighted ? " is-highlighted" : ""}`,
+                    "data-error-id": String(err.id),
+                    tabindex: isHighlighted ? "-1" : null,
+                  },
                   h(
                     "div",
                     { className: "error-diff" },
@@ -1622,7 +1639,17 @@ export function renderErrorsView(ctx) {
                     { className: "error-card-meta" },
                     h("span", { className: "mono", textContent: `ERR-${err.id}` }),
                     err.card_id
-                      ? h("span", { className: "kind-chip kind-chip-success mono", textContent: `Tarjeta #${err.card_id}` })
+                      ? h(
+                          "button",
+                          {
+                            type: "button",
+                            className: "kind-chip kind-chip-success kind-chip-link mono",
+                            title: `Inspeccionar tarjeta #${err.card_id} en su mazo`,
+                            "aria-label": `Inspeccionar tarjeta #${err.card_id} en su mazo`,
+                            onClick: () => actions.inspectLinkedCard(err.card_id),
+                          },
+                          `Tarjeta #${err.card_id}`
+                        )
                       : null
                   ),
                   h(
@@ -1675,8 +1702,8 @@ export function renderErrorsView(ctx) {
                       "Eliminar"
                     )
                   )
-                )
-              )
+                );
+              })
             )
       )
     )
@@ -2008,6 +2035,7 @@ export function buildDeckInspectorContent({
   onDeleteDeck,
   onEditCard,
   onDeleteCard,
+  onInspectError,
   onClose,
 }) {
   const PAGE_SIZE = 40;
@@ -2043,6 +2071,22 @@ export function buildDeckInspectorContent({
               "div",
               { style: "display:flex;flex-wrap:wrap;gap:6px;align-items:center;" },
               h("span", { className: "kind-chip kind-chip-accent", textContent: kindLabel(card.kind) }),
+              card.error_id
+                ? h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "kind-chip kind-chip-warn kind-chip-link mono",
+                      title: `Ver error ERR-${card.error_id} en el tablero de errores`,
+                      "aria-label": `Ver error ERR-${card.error_id} en el tablero de errores`,
+                      onClick: () => {
+                        onClose();
+                        if (onInspectError) onInspectError(card.error_id);
+                      },
+                    },
+                    `ERR-${card.error_id}`
+                  )
+                : null,
               h("span", {
                 className: "muted tabular",
                 style: "font-size:12px",

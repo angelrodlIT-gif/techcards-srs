@@ -231,6 +231,8 @@ export const api = {
     const path = deckId ? `/cards?deck_id=${encodeURIComponent(deckId)}` : "/cards";
     return fetchAllPages(path, { limit: 100, maxPages: 10, signal });
   },
+  getCard: (cardId, signal) =>
+    apiRequest(`/cards/${encodeURIComponent(cardId)}`, { signal }),
   createCard: (payload) => apiRequest("/cards", { method: "POST", body: payload }),
   updateCard: (cardId, payload) =>
     apiRequest(`/cards/${encodeURIComponent(cardId)}`, { method: "PUT", body: payload }),

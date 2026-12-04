@@ -86,6 +86,7 @@ const state = {
   errors: [],
   errorsLoading: false,
   errorsError: "",
+  highlightedErrorId: "",
 
   heatmap: {
     dateKeys: initialDateKeys,
@@ -366,6 +367,7 @@ function loadDemoDataset(variant = "demo") {
   state.errors = state.demoData.errors;
   state.errorsLoading = false;
   state.errorsError = "";
+  state.highlightedErrorId = "";
   state.heatmap = {
     dateKeys: initialDateKeys,
     counts: { ...state.demoData.heatmapCounts },
@@ -836,6 +838,9 @@ const actions = {
     if (state.view === "study" && view !== "study") {
       clearStudyAudio();
     }
+    if (view !== "errors") {
+      state.highlightedErrorId = "";
+    }
     state.view = view;
     if (opts.tab) state.createTab = opts.tab;
     render();
@@ -874,7 +879,78 @@ const actions = {
 
   setErrorsMobileCol(col) {
     state.errorsMobileCol = col;
+    state.highlightedErrorId = "";
     render();
+  },
+
+  async focusError(errorId) {
+    if (errorId === null || errorId === undefined || String(errorId).trim() === "") return;
+    const targetId = String(errorId);
+    const openedEpoch = dataModeEpoch;
+    if (state.view === "study") {
+      clearStudyAudio();
+    }
+    modal.close({ immediate: true });
+    state.view = "errors";
+    state.highlightedErrorId = targetId;
+
+    let match = state.errors.find((e) => String(e.id) === targetId);
+    if (!match && !state.demoMode) {
+      await loadErrors();
+      if (openedEpoch !== dataModeEpoch || state.view !== "errors") return;
+      match = state.errors.find((e) => String(e.id) === targetId);
+    }
+
+    if (match) {
+      state.errorsMobileCol = match.status || "draft";
+      render();
+      scrollToHighlightedError(targetId);
+    } else {
+      state.highlightedErrorId = "";
+      render();
+      toast.show(`No se encontró ERR-${targetId} (puede haber sido eliminado).`, {
+        tone: "neutral",
+      });
+    }
+  },
+
+  async inspectLinkedCard(cardId) {
+    if (cardId === null || cardId === undefined || String(cardId).trim() === "") return;
+    const targetCardId = String(cardId);
+    const openedEpoch = dataModeEpoch;
+
+    let targetDeckId = "";
+    for (const [deckId, stats] of Object.entries(state.deckStats)) {
+      if (Array.isArray(stats?.cards) && stats.cards.some((c) => String(c.id) === targetCardId)) {
+        targetDeckId = String(deckId);
+        break;
+      }
+    }
+
+    if (!targetDeckId && !state.demoMode) {
+      const res = await api.getCard(targetCardId);
+      if (openedEpoch !== dataModeEpoch) return;
+      if (res.ok && res.data?.deck_id) {
+        targetDeckId = String(res.data.deck_id);
+        if (!state.decks.some((d) => String(d.id) === targetDeckId)) {
+          await refreshAll();
+          if (openedEpoch !== dataModeEpoch) return;
+        } else if (
+          !state.deckStats[targetDeckId]?.cards?.some((c) => String(c.id) === targetCardId)
+        ) {
+          await refreshDeckStats(state.decks);
+          if (openedEpoch !== dataModeEpoch) return;
+        }
+      }
+    }
+
+    if (targetDeckId && state.decks.some((d) => String(d.id) === targetDeckId)) {
+      actions.openDeckInspector(targetDeckId);
+    } else {
+      toast.show(`No se encontró la tarjeta #${targetCardId} (puede haber sido eliminada).`, {
+        tone: "neutral",
+      });
+    }
   },
 
   setDemoMode(enabled, variant = state.demoVariant) {
@@ -907,6 +983,7 @@ const actions = {
       state.errors = [];
       state.errorsLoading = true;
       state.errorsError = "";
+      state.highlightedErrorId = "";
       state.heatmap = {
         dateKeys: initialDateKeys,
         counts: Object.fromEntries(initialDateKeys.map((k) => [k, 0])),
@@ -950,6 +1027,7 @@ const actions = {
 
   async startStudy(deckId, { keepFilters = false } = {}) {
     const resolvedDeckId = deckId || state.decks[0]?.id || "";
+    state.highlightedErrorId = "";
     state.view = "study";
     state.selectedDeckId = resolvedDeckId;
     state.study = {
@@ -1274,6 +1352,10 @@ const actions = {
         onEditCard: (card) => {
           if (openedEpoch !== dataModeEpoch) return;
           actions.openEditCardModal(deckId, card);
+        },
+        onInspectError: (errorId) => {
+          if (openedEpoch !== dataModeEpoch) return;
+          actions.focusError(errorId);
         },
         onDeleteCard: async (cardId) => {
           if (openedEpoch !== dataModeEpoch) return;
@@ -1718,6 +1800,9 @@ const actions = {
   },
 
   openEditErrorModal(errorItem) {
+    if (String(state.highlightedErrorId) === String(errorItem.id)) {
+      state.highlightedErrorId = "";
+    }
     const openedEpoch = dataModeEpoch;
     modal.open({
       title: `Editar ERR-${errorItem.id}`,
@@ -1751,6 +1836,9 @@ const actions = {
   },
 
   async discardError(errorId) {
+    if (String(state.highlightedErrorId) === String(errorId)) {
+      state.highlightedErrorId = "";
+    }
     if (state.demoMode) {
       const err = state.demoData.errors.find((e) => e.id === errorId);
       if (err) err.status = "discarded";
@@ -1769,6 +1857,9 @@ const actions = {
   },
 
   openDeleteErrorModal(err) {
+    if (String(state.highlightedErrorId) === String(err.id)) {
+      state.highlightedErrorId = "";
+    }
     const openedEpoch = dataModeEpoch;
     const deleteCardCheckbox = h("input", { type: "checkbox" });
     modal.open({
@@ -1880,6 +1971,23 @@ const actions = {
     loadAnalytics();
   },
 };
+
+function scrollToHighlightedError(errorId) {
+  const targetId = String(errorId);
+  const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+  window.requestAnimationFrame(() => {
+    const cards = mainEl.querySelectorAll("[data-error-id]");
+    for (const el of cards) {
+      if (el.getAttribute("data-error-id") === targetId) {
+        el.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "center" });
+        if (typeof el.focus === "function") {
+          el.focus({ preventScroll: true });
+        }
+        break;
+      }
+    }
+  });
+}
 
 function downloadJson(data, filename) {
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });

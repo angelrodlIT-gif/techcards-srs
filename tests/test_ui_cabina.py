@@ -96,7 +96,14 @@ def test_ui_has_no_external_cdns_and_preserves_mobile_and_id_safeguards(client):
     api_js = client.get("/ui/api.js").text
     assert "quoteLargeIdFields" in api_js
     assert "parseJsonPreservingIds" in api_js
-    for client_fn in ("updateDeck", "updateCard", "updateSource", "updateError", "studyAudio"):
+    for client_fn in (
+        "getCard",
+        "updateDeck",
+        "updateCard",
+        "updateSource",
+        "updateError",
+        "studyAudio",
+    ):
         assert client_fn in api_js
 
     app_js = client.get("/ui/app.js").text
@@ -105,11 +112,18 @@ def test_ui_has_no_external_cdns_and_preserves_mobile_and_id_safeguards(client):
         "openEditCardModal",
         "openEditSourceModal",
         "openEditErrorModal",
+        "focusError",
+        "inspectLinkedCard",
+        "data-error-id",
         "dataModeEpoch",
         "studyRequestSeq",
         "study.reveal.card_id !== study.card.card_id",
     ):
         assert handler in app_js
+
+    views_js = client.get("/ui/views.js").text
+    for marker in ("focusError", "inspectLinkedCard", "ERR-", "data-error-id"):
+        assert marker in views_js
 
     fixtures_js = client.get("/ui/fixtures.js").text
     assert "9007199254740993123" in fixtures_js
@@ -264,4 +278,72 @@ def test_ui_real_api_study_workflow(client):
     assert summary["error_correction"]["current_approved"] == 1
 
     # Delete deck cleans up cleanly
+    assert client.delete(f"/decks/{deck_id}").status_code == 204
+
+
+def test_ui_issue_16_study_loop_templates_and_error_link_back_contract(client):
+    """End-to-end Issue #16 contract: templates, recall-safe study loop, and error<->card links."""
+    # 1. Read-only template catalog covers STAR + VPC/subnetting/DNS/TCP with follow-ups
+    templates_res = client.get("/templates")
+    assert templates_res.status_code == 200
+    templates = {tpl["id"]: tpl for tpl in templates_res.json()}
+    for star_id in ("star-troubleshooting", "star-collaboration"):
+        assert star_id in templates
+        assert templates[star_id]["category"] == "star"
+        assert templates[star_id]["kind"] == "behavioral"
+    for net_id in ("net-vpc", "net-subnetting", "net-dns", "net-tcp-handshake"):
+        assert net_id in templates
+        assert templates[net_id]["category"] == "networking"
+        assert isinstance(templates[net_id]["follow_up_questions"], list)
+        assert len(templates[net_id]["follow_up_questions"]) > 0
+
+    deck = client.post(
+        "/decks", json={"name": "Issue 16 Study Loop", "description": "STAR & Networking"}
+    ).json()
+    deck_id = deck["id"]
+
+    # 2. Error -> approve creates a linked remediation card (error.card_id <-> card.error_id)
+    err = client.post(
+        "/errors",
+        json={
+            "attempted": "TCP handshake starts with ACK then SYN.",
+            "corrected": "TCP three-way handshake goes SYN, SYN-ACK, then ACK.",
+            "rationale": (
+                "Client initiates with SYN, server replies SYN-ACK, client completes with ACK."
+            ),
+        },
+    )
+    assert err.status_code == 201
+    err_id = err.json()["id"]
+
+    approved = client.post(f"/errors/{err_id}/approve", json={"deck_id": deck_id})
+    assert approved.status_code == 201
+    approved_body = approved.json()
+    linked_card_id = approved_body["card"]["id"]
+    assert approved_body["error"]["status"] == "approved"
+    assert approved_body["error"]["card_id"] == linked_card_id
+    assert approved_body["card"]["error_id"] == err_id
+
+    # Lookup via GET /cards/{id} used by UI inspectLinkedCard fallback
+    card_res = client.get(f"/cards/{linked_card_id}")
+    assert card_res.status_code == 200
+    assert card_res.json()["deck_id"] == deck_id
+    assert card_res.json()["error_id"] == err_id
+
+    # 3. Recall-safe /study/next -> /reveal -> /grade exposes error_id without leaking back
+    next_res = client.get("/study/next", params={"deck_id": deck_id, "remediation_only": "true"})
+    assert next_res.status_code == 200
+    next_body = next_res.json()
+    assert next_body["card_id"] == linked_card_id
+    assert next_body["error_id"] == err_id
+    assert "back" not in next_body
+
+    reveal_res = client.post(f"/study/{linked_card_id}/reveal")
+    assert reveal_res.status_code == 200
+    assert reveal_res.json()["back"] == "TCP three-way handshake goes SYN, SYN-ACK, then ACK."
+
+    grade_res = client.post(f"/study/{linked_card_id}/grade", json={"quality": 5})
+    assert grade_res.status_code == 201
+    assert grade_res.json()["card_id"] == linked_card_id
+
     assert client.delete(f"/decks/{deck_id}").status_code == 204
