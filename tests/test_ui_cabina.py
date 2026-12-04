@@ -1187,3 +1187,201 @@ console.log(JSON.stringify({
     assert result["err20InDiscarded"] is True
     assert result["err20HasDraftActions"] is False
     assert result["err10StillHighlighted"] is True
+
+
+def test_ui_capped_errors_reload_never_reinserts_deleted_highlighted_error():
+    """Capped loadErrors reload (hasMore=true) must not resurrect a deleted highlighted error."""
+    result = _run_ui_node_scenario(
+        r"""
+const deck = { id: "1", name: "Cloud", description: "" };
+const card10 = {
+  id: "100",
+  deck_id: "1",
+  front: "Explain VPC",
+  back: "Isolated virtual network.",
+  kind: "interview_phrase",
+  error_id: "10",
+  repetitions: 0,
+  interval_days: 0,
+  ease_factor: 2.5,
+  due_date: "2026-01-01",
+};
+const makeErr = (id, status = "draft", cardId = null) => ({
+  id: String(id),
+  attempted: `a-${id}`,
+  corrected: `c-${id}`,
+  rationale: `r-${id}`,
+  status,
+  card_id: cardId,
+});
+
+// 1,001 errors initially: deleting ERR-10 leaves 1,000 rows (10 full pages -> hasMore=true).
+let err10Deleted = false;
+const err10 = makeErr(10, "approved", "100");
+const err20 = makeErr(20, "draft", null);
+const filler = Array.from({ length: 999 }, (_, i) => makeErr(1000 + i, "draft", null));
+const emptyAnalytics = { reviews: { recall: { denominator: 0 } }, practice: {} };
+
+function currentErrorsPage(offset, limit) {
+  const all = err10Deleted
+    ? [{ ...err20, status: "discarded" }, ...filler]
+    : [err10, err20, ...filler];
+  return all.slice(offset, offset + limit);
+}
+
+globalThis.fetch = async (url, opts = {}) => {
+  if (url === "/health") return jsonResponse(200, { status: "ok" });
+  if (url.startsWith("/decks?")) return jsonResponse(200, [deck]);
+  if (url.startsWith("/decks/1/due")) return jsonResponse(200, [card10]);
+  if (url.startsWith("/cards?deck_id=1")) return jsonResponse(200, [card10]);
+  if (url === "/cards/100") return jsonResponse(200, card10);
+  if (url === "/errors/20/discard" && opts.method === "POST") {
+    err10Deleted = true;
+    return jsonResponse(200, { ...err20, status: "discarded" });
+  }
+  if (url.startsWith("/errors?")) {
+    const qs = new URLSearchParams(url.split("?")[1] || "");
+    const offset = Number(qs.get("offset") || "0");
+    const limit = Number(qs.get("limit") || "100");
+    return jsonResponse(200, currentErrorsPage(offset, limit));
+  }
+  if (url === "/templates") return jsonResponse(200, []);
+  if (url.startsWith("/sources?")) return jsonResponse(200, []);
+  if (url.startsWith("/analytics/learning")) return jsonResponse(200, emptyAnalytics);
+  if (url.startsWith("/study/next")) {
+    return jsonResponse(200, {
+      card_id: "100",
+      deck_id: "1",
+      front: card10.front,
+      kind: card10.kind,
+      source_label: "error:10",
+      error_id: "10",
+      due_date: card10.due_date,
+      repetitions: 0,
+      interval_days: 0,
+      ease_factor: 2.5,
+    });
+  }
+  return jsonResponse(404, { detail: `Unhandled ${url}` });
+};
+
+await import(APP_URL);
+await flush();
+
+// Highlight ERR-10 via Focus Mode remediation button
+navButtons.study.click();
+await flush();
+const focusErrBtn = findButton(main, (b) => b.textContent.includes("Remediación · ERR-10"));
+focusErrBtn.click();
+await flush();
+const highlightedBefore = Boolean(
+  main.querySelector('.error-card.is-highlighted[data-error-id="10"]')
+);
+
+// Trigger capped reload (10 full pages = 1,000 rows, hasMore=true) while ERR-10 is absent
+const err20Card = main.querySelector('.error-card[data-error-id="20"]');
+const discardBtn = findButton(err20Card, (b) => b.textContent.trim() === "Descartar");
+discardBtn.click();
+await flush(25);
+
+console.log(JSON.stringify({
+  highlightedBefore,
+  err10PresentAfterCappedReload: Boolean(main.querySelector('.error-card[data-error-id="10"]')),
+  anyHighlightedAfter: Boolean(main.querySelector(".error-card.is-highlighted")),
+}));
+"""
+    )
+    assert result["highlightedBefore"] is True
+    assert result["err10PresentAfterCappedReload"] is False
+    assert result["anyHighlightedAfter"] is False
+
+
+def test_ui_inspect_linked_card_survives_concurrent_refresh_all_eviction():
+    """Concurrent refreshAll returning capped decks must not prevent opening beyond-cap deck."""
+    result = _run_ui_node_scenario(
+        r"""
+const initialDeck = { id: "1", name: "Deck 1", description: "" };
+const extraDeck = {
+  id: "1001",
+  name: "Deck Beyond 1000 Cap",
+  description: "Loaded via GET /decks/1001",
+};
+const card = {
+  id: "50001",
+  deck_id: "1001",
+  front: "Explain TCP handshake",
+  back: "SYN, SYN-ACK, ACK",
+  kind: "interview_phrase",
+  error_id: "10",
+  repetitions: 0,
+  interval_days: 0,
+  ease_factor: 2.5,
+  due_date: "2026-01-01",
+};
+const errors = [
+  {
+    id: "10",
+    attempted: "a",
+    corrected: "b",
+    rationale: "r",
+    status: "approved",
+    card_id: "50001",
+  },
+];
+const pendingInitDecks = deferred();
+const pendingExtraCards = deferred();
+let deckListCalls = 0;
+const emptyAnalytics = { reviews: { recall: { denominator: 0 } }, practice: {} };
+
+globalThis.fetch = async (url) => {
+  if (url === "/health") return jsonResponse(200, { status: "ok" });
+  if (url.startsWith("/decks?")) {
+    deckListCalls += 1;
+    // Initial refreshAll stays pending until inspectLinkedCard is mid-flight
+    return pendingInitDecks.promise;
+  }
+  if (url === "/decks/1001") return jsonResponse(200, extraDeck);
+  if (url.startsWith("/decks/1/due")) return jsonResponse(200, []);
+  if (url.startsWith("/cards?deck_id=1")) return jsonResponse(200, []);
+  if (url.startsWith("/decks/1001/due")) return jsonResponse(200, [card]);
+  if (url.startsWith("/cards?deck_id=1001")) return pendingExtraCards.promise;
+  if (url === "/cards/50001") return jsonResponse(200, card);
+  if (url.startsWith("/errors?")) return jsonResponse(200, errors);
+  if (url === "/templates") return jsonResponse(200, []);
+  if (url.startsWith("/sources?")) return jsonResponse(200, []);
+  if (url.startsWith("/analytics/learning")) return jsonResponse(200, emptyAnalytics);
+  return jsonResponse(404, { detail: `Unhandled ${url}` });
+};
+
+await import(APP_URL);
+await flush(4);
+
+// Navigate to Errors while initial refreshAll is still pending
+navButtons.errors.click();
+await flush(6);
+
+// Click Tarjeta #50001 -> fetches GET /cards/50001 + GET /decks/1001, pauses on deck cards
+const cardLinkBtn = findButton(main, (b) => b.textContent.includes("Tarjeta #50001"));
+cardLinkBtn.click();
+await flush(6);
+
+// Concurrent refreshAll now completes with capped [initialDeck] (evicting deck 1001 if added early)
+pendingInitDecks.resolve(jsonResponse(200, [initialDeck]));
+await flush(8);
+
+// Now deck 1001 cards finish loading -> Deck Inspector must still open for deck 1001
+pendingExtraCards.resolve(jsonResponse(200, [card]));
+await flush(8);
+
+console.log(JSON.stringify({
+  deckListCalls,
+  modalOpen: !modalBackdrop.hidden,
+  modalTitle: modalTitle.textContent,
+  hasLinkedCard: Boolean(modalBody.querySelector('.card-preview-item[data-card-id="50001"]')),
+}));
+"""
+    )
+    assert result["deckListCalls"] == 1
+    assert result["modalOpen"] is True
+    assert result["modalTitle"] == "Deck Beyond 1000 Cap"
+    assert result["hasLinkedCard"] is True

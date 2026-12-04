@@ -533,15 +533,7 @@ async function loadErrors() {
   if (seq !== errorsRequestSeq || openedEpoch !== dataModeEpoch || state.demoMode) return;
   state.errorsLoading = false;
   if (res.ok) {
-    const prevHighlighted =
-      res.hasMore && state.highlightedErrorId
-        ? state.errors.find((e) => e.id === state.highlightedErrorId)
-        : null;
-    const nextErrors = Array.isArray(res.data) ? [...res.data] : [];
-    if (prevHighlighted && !nextErrors.some((e) => e.id === prevHighlighted.id)) {
-      nextErrors.unshift(prevHighlighted);
-    }
-    state.errors = nextErrors;
+    state.errors = Array.isArray(res.data) ? [...res.data] : [];
     state.errorsError = "";
     if (state.highlightedErrorId) {
       const highlighted = state.errors.find((e) => e.id === state.highlightedErrorId);
@@ -1094,11 +1086,9 @@ const actions = {
         return;
       }
       deck = deckRes.data;
-      if (!state.decks.some((d) => d.id === deck.id)) {
-        state.decks = [...state.decks, deck];
-      }
     }
 
+    let nextDeckStats = null;
     const existingStats = state.deckStats[deckId];
     if (!existingStats || !existingStats.cards?.some((c) => c.id === card.id)) {
       const [dueRes, cardsRes] = await Promise.all([
@@ -1112,7 +1102,7 @@ const actions = {
       }
       const due = dueRes.ok && Array.isArray(dueRes.data) ? dueRes.data.length : 0;
       const mastery = computeDeckMastery(cards);
-      state.deckStats[deckId] = {
+      nextDeckStats = {
         total: cards.length,
         due,
         mastered: mastery.mastered,
@@ -1121,6 +1111,12 @@ const actions = {
     }
 
     if (isStale()) return;
+    if (!state.decks.some((d) => d.id === deck.id)) {
+      state.decks = [...state.decks, deck];
+    }
+    if (nextDeckStats) {
+      state.deckStats[deckId] = nextDeckStats;
+    }
     actions.openDeckInspector(deckId, { highlightCardId: targetCardId });
   },
 
