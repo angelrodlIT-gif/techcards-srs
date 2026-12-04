@@ -572,7 +572,17 @@ export function renderStudyView(ctx) {
               })
             : null,
           card.error_id
-            ? h("span", { className: "kind-chip kind-chip-warn", textContent: "Remediación" })
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  className: "kind-chip kind-chip-warn kind-chip-link mono",
+                  "aria-label": `Ver error ERR-${card.error_id} en el tablero de errores`,
+                  title: `Ir a ERR-${card.error_id} en Errores`,
+                  onClick: () => actions.focusError(card.error_id),
+                },
+                `Remediación · ERR-${card.error_id}`
+              )
             : null
         ),
         h("span", {
@@ -1518,7 +1528,7 @@ export function renderErrorsView(ctx) {
     )
   );
 
-  if (state.errorsLoading) {
+  if (state.errorsLoading && state.errors.length === 0) {
     return h(
       "div",
       { className: "studio-stack", "aria-busy": "true" },
@@ -1606,10 +1616,17 @@ export function renderErrorsView(ctx) {
           : h(
               "div",
               { className: "kanban-cards" },
-              ...col.items.map((err) =>
-                h(
+              ...col.items.map((err) => {
+                const isHighlighted = Boolean(
+                  state.highlightedErrorId && state.highlightedErrorId === err.id
+                );
+                return h(
                   "article",
-                  { className: "error-card" },
+                  {
+                    className: `error-card${isHighlighted ? " is-highlighted" : ""}`,
+                    dataset: { errorId: err.id },
+                    tabindex: "-1",
+                  },
                   h(
                     "div",
                     { className: "error-diff" },
@@ -1622,7 +1639,17 @@ export function renderErrorsView(ctx) {
                     { className: "error-card-meta" },
                     h("span", { className: "mono", textContent: `ERR-${err.id}` }),
                     err.card_id
-                      ? h("span", { className: "kind-chip kind-chip-success mono", textContent: `Tarjeta #${err.card_id}` })
+                      ? h(
+                          "button",
+                          {
+                            type: "button",
+                            className: "kind-chip kind-chip-success kind-chip-link mono",
+                            "aria-label": `Inspeccionar tarjeta #${err.card_id}`,
+                            title: `Abrir tarjeta #${err.card_id} en su mazo`,
+                            onClick: () => actions.inspectLinkedCard(err.card_id),
+                          },
+                          `Tarjeta #${err.card_id}`
+                        )
                       : null
                   ),
                   h(
@@ -1675,8 +1702,8 @@ export function renderErrorsView(ctx) {
                       "Eliminar"
                     )
                   )
-                )
-              )
+                );
+              })
             )
       )
     )
@@ -2003,15 +2030,18 @@ export function buildDeckInspectorContent({
   deck,
   cards,
   stats,
+  highlightCardId = "",
   onStudy,
   onEditDeck,
   onDeleteDeck,
   onEditCard,
   onDeleteCard,
+  onFocusError,
   onClose,
 }) {
   const PAGE_SIZE = 40;
-  let visibleCount = PAGE_SIZE;
+  const highlightIdx = highlightCardId ? cards.findIndex((c) => c.id === highlightCardId) : -1;
+  let visibleCount = highlightIdx >= PAGE_SIZE ? highlightIdx + 1 : PAGE_SIZE;
 
   const listWrap = h("div", { className: "card-preview-list" });
   const loadMoreWrap = h("div", { className: "form-actions", style: "justify-content:center;margin-top:12px;" });
@@ -2032,10 +2062,14 @@ export function buildDeckInspectorContent({
 
     const slice = cards.slice(0, visibleCount);
     slice.forEach((card) => {
+      const isHighlighted = Boolean(highlightCardId && card.id === highlightCardId);
       listWrap.append(
         h(
           "article",
-          { className: "card-preview-item" },
+          {
+            className: `card-preview-item${isHighlighted ? " is-highlighted" : ""}`,
+            dataset: { cardId: card.id },
+          },
           h(
             "div",
             { className: "card-preview-head" },
@@ -2043,6 +2077,19 @@ export function buildDeckInspectorContent({
               "div",
               { style: "display:flex;flex-wrap:wrap;gap:6px;align-items:center;" },
               h("span", { className: "kind-chip kind-chip-accent", textContent: kindLabel(card.kind) }),
+              card.error_id && onFocusError
+                ? h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "kind-chip kind-chip-warn kind-chip-link mono",
+                      "aria-label": `Ver error ERR-${card.error_id} en el tablero de errores`,
+                      title: `Ir a ERR-${card.error_id} en Errores`,
+                      onClick: () => onFocusError(card.error_id),
+                    },
+                    `ERR-${card.error_id}`
+                  )
+                : null,
               h("span", {
                 className: "muted tabular",
                 style: "font-size:12px",

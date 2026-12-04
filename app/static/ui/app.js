@@ -86,6 +86,7 @@ const state = {
   errors: [],
   errorsLoading: false,
   errorsError: "",
+  highlightedErrorId: "",
 
   heatmap: {
     dateKeys: initialDateKeys,
@@ -344,6 +345,10 @@ function computeDemoDeckStats(data) {
 function loadDemoDataset(variant = "demo") {
   dataModeEpoch += 1;
   studyRequestSeq += 1;
+  errorsRequestSeq += 1;
+  focusErrorSeq += 1;
+  inspectCardSeq += 1;
+  navSeq += 1;
   modal.close({ immediate: true });
   clearStudyAudio();
 
@@ -366,6 +371,7 @@ function loadDemoDataset(variant = "demo") {
   state.errors = state.demoData.errors;
   state.errorsLoading = false;
   state.errorsError = "";
+  state.highlightedErrorId = "";
   state.heatmap = {
     dateKeys: initialDateKeys,
     counts: { ...state.demoData.heatmapCounts },
@@ -405,6 +411,39 @@ function syncUrlDemoParam(mode) {
 let heatmapSeq = 0;
 let dataModeEpoch = 0;
 let studyRequestSeq = 0;
+let errorsRequestSeq = 0;
+let focusErrorSeq = 0;
+let inspectCardSeq = 0;
+let navSeq = 0;
+
+function upsertErrorItem(item) {
+  if (!item || !item.id) return;
+  const idx = state.errors.findIndex((e) => e.id === item.id);
+  if (idx >= 0) {
+    state.errors = [...state.errors.slice(0, idx), item, ...state.errors.slice(idx + 1)];
+  } else {
+    state.errors = [item, ...state.errors];
+  }
+}
+
+function scrollAndFocusErrorCard(errorId) {
+  const target = Array.from(mainEl.querySelectorAll(".error-card[data-error-id]")).find(
+    (el) => el.dataset.errorId === errorId
+  );
+  if (!target) return;
+  const reduced =
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (typeof target.scrollIntoView === "function") {
+    target.scrollIntoView({
+      behavior: reduced ? "auto" : "smooth",
+      block: "center",
+    });
+  }
+  if (typeof target.focus === "function") {
+    target.focus({ preventScroll: true });
+  }
+}
 
 async function refreshDeckStats(decks) {
   const stats = {};
@@ -485,14 +524,33 @@ async function loadSources() {
 
 async function loadErrors() {
   if (state.demoMode) return;
+  const seq = ++errorsRequestSeq;
+  const openedEpoch = dataModeEpoch;
   state.errorsLoading = true;
   state.errorsError = "";
   renderIfView("errors");
   const res = await api.listErrors();
-  if (state.demoMode) return;
+  if (seq !== errorsRequestSeq || openedEpoch !== dataModeEpoch || state.demoMode) return;
   state.errorsLoading = false;
   if (res.ok) {
-    state.errors = res.data;
+    const prevHighlighted =
+      res.hasMore && state.highlightedErrorId
+        ? state.errors.find((e) => e.id === state.highlightedErrorId)
+        : null;
+    const nextErrors = Array.isArray(res.data) ? [...res.data] : [];
+    if (prevHighlighted && !nextErrors.some((e) => e.id === prevHighlighted.id)) {
+      nextErrors.unshift(prevHighlighted);
+    }
+    state.errors = nextErrors;
+    state.errorsError = "";
+    if (state.highlightedErrorId) {
+      const highlighted = state.errors.find((e) => e.id === state.highlightedErrorId);
+      if (highlighted) {
+        state.errorsMobileCol = highlighted.status || state.errorsMobileCol;
+      } else {
+        state.highlightedErrorId = "";
+      }
+    }
   } else {
     state.errorsError = res.error;
   }
@@ -528,6 +586,7 @@ async function refreshAll() {
   }
 
   const refreshEpoch = dataModeEpoch;
+  const errSeq = ++errorsRequestSeq;
   state.loadError = "";
   const [healthRes, decksRes, errorsRes, templatesRes, sourcesRes] = await Promise.all([
     api.health(),
@@ -565,7 +624,10 @@ async function refreshAll() {
     state.loadError = decksRes.error;
   }
 
-  if (errorsRes.ok) state.errors = errorsRes.data;
+  if (errorsRes.ok && errSeq === errorsRequestSeq) {
+    state.errors = errorsRes.data;
+    state.errorsError = "";
+  }
   if (templatesRes.ok) state.templates = Array.isArray(templatesRes.data) ? templatesRes.data : [];
   if (sourcesRes.ok) state.sources = sourcesRes.data;
 
@@ -836,6 +898,8 @@ const actions = {
     if (state.view === "study" && view !== "study") {
       clearStudyAudio();
     }
+    navSeq += 1;
+    state.highlightedErrorId = "";
     state.view = view;
     if (opts.tab) state.createTab = opts.tab;
     render();
@@ -873,8 +937,191 @@ const actions = {
   },
 
   setErrorsMobileCol(col) {
+    state.highlightedErrorId = "";
     state.errorsMobileCol = col;
     render();
+  },
+
+  async focusError(errorId) {
+    const targetId = String(errorId ?? "").trim();
+    if (!targetId) return;
+
+    if (modal.isOpen()) {
+      modal.close({ immediate: true });
+    }
+    if (state.view === "study") {
+      clearStudyAudio();
+    }
+    navSeq += 1;
+    const currentNavSeq = navSeq;
+    const openedEpoch = dataModeEpoch;
+    const seq = ++focusErrorSeq;
+
+    state.view = "errors";
+
+    const existing = state.errors.find((e) => e.id === targetId);
+    if (existing) {
+      // Cached hit: do NOT bump errorsRequestSeq so any in-flight post-mutation
+      // board reload still applies when it resolves (#92).
+      state.errorsError = "";
+      state.errorsMobileCol = existing.status || "draft";
+      state.highlightedErrorId = targetId;
+      render();
+      scrollAndFocusErrorCard(targetId);
+      return;
+    }
+
+    if (state.demoMode) {
+      state.highlightedErrorId = "";
+      render();
+      toast.show(`El error ERR-${targetId} ya no existe o fue eliminado.`, { tone: "neutral" });
+      return;
+    }
+
+    if (state.errors.length === 0) {
+      await loadErrors();
+      if (
+        openedEpoch !== dataModeEpoch ||
+        seq !== focusErrorSeq ||
+        currentNavSeq !== navSeq ||
+        state.demoMode ||
+        state.view !== "errors"
+      ) {
+        return;
+      }
+      const loaded = state.errors.find((e) => e.id === targetId);
+      if (loaded) {
+        state.errorsError = "";
+        state.errorsMobileCol = loaded.status || "draft";
+        state.highlightedErrorId = targetId;
+        render();
+        scrollAndFocusErrorCard(targetId);
+        return;
+      }
+    }
+
+    const res = await api.getError(targetId);
+    if (
+      openedEpoch !== dataModeEpoch ||
+      seq !== focusErrorSeq ||
+      currentNavSeq !== navSeq ||
+      state.demoMode ||
+      state.view !== "errors"
+    ) {
+      return;
+    }
+
+    if (res.ok && res.data) {
+      state.errorsError = "";
+      state.errorsLoading = false;
+      upsertErrorItem(res.data);
+      state.errorsMobileCol = res.data.status || "draft";
+      state.highlightedErrorId = targetId;
+      render();
+      scrollAndFocusErrorCard(targetId);
+      return;
+    }
+
+    state.highlightedErrorId = "";
+    render();
+    if (res.status === 404) {
+      toast.show(`El error ERR-${targetId} ya no existe o fue eliminado.`, { tone: "neutral" });
+    } else {
+      toast.show(res.error || `No se pudo cargar ERR-${targetId}.`, { tone: "error" });
+    }
+  },
+
+  async inspectLinkedCard(cardId) {
+    const targetCardId = String(cardId ?? "").trim();
+    if (!targetCardId) return;
+
+    if (state.demoMode) {
+      const card = state.demoData?.cards?.find((c) => c.id === targetCardId);
+      if (!card || !state.decks.some((d) => d.id === card.deck_id)) {
+        toast.show(`La tarjeta #${targetCardId} ya no existe o fue eliminada.`, { tone: "neutral" });
+        return;
+      }
+      actions.openDeckInspector(card.deck_id, { highlightCardId: targetCardId });
+      return;
+    }
+
+    const openedEpoch = dataModeEpoch;
+    const openedView = state.view;
+    const openedNavSeq = navSeq;
+    const openedModalSeq = modal.getSeq();
+    const seq = ++inspectCardSeq;
+
+    const isStale = () =>
+      openedEpoch !== dataModeEpoch ||
+      openedNavSeq !== navSeq ||
+      state.view !== openedView ||
+      openedModalSeq !== modal.getSeq() ||
+      modal.isOpen() ||
+      seq !== inspectCardSeq ||
+      state.demoMode;
+
+    const cardRes = await api.getCard(targetCardId);
+    if (isStale()) return;
+
+    if (!cardRes.ok || !cardRes.data) {
+      if (cardRes.status === 404) {
+        toast.show(`La tarjeta #${targetCardId} ya no existe o fue eliminada.`, { tone: "neutral" });
+      } else {
+        toast.show(cardRes.error || `No se pudo abrir la tarjeta #${targetCardId}.`, { tone: "error" });
+      }
+      return;
+    }
+
+    const card = cardRes.data;
+    const deckId = String(card.deck_id ?? "").trim();
+    if (!deckId) {
+      toast.show(`La tarjeta #${targetCardId} no tiene un mazo asociado.`, { tone: "neutral" });
+      return;
+    }
+
+    let deck = state.decks.find((d) => d.id === deckId);
+    if (!deck) {
+      const deckRes = await api.getDeck(deckId);
+      if (isStale()) return;
+      if (!deckRes.ok || !deckRes.data) {
+        if (deckRes.status === 404) {
+          toast.show(`El mazo de la tarjeta #${targetCardId} ya no existe o fue eliminado.`, { tone: "neutral" });
+        } else {
+          toast.show(deckRes.error || `No se pudo cargar el mazo de la tarjeta #${targetCardId}.`, {
+            tone: "error",
+          });
+        }
+        return;
+      }
+      deck = deckRes.data;
+      if (!state.decks.some((d) => d.id === deck.id)) {
+        state.decks = [...state.decks, deck];
+      }
+    }
+
+    const existingStats = state.deckStats[deckId];
+    if (!existingStats || !existingStats.cards?.some((c) => c.id === card.id)) {
+      const [dueRes, cardsRes] = await Promise.all([
+        api.listDueCards(deckId),
+        api.listCards(deckId),
+      ]);
+      if (isStale()) return;
+      const cards = cardsRes.ok && Array.isArray(cardsRes.data) ? [...cardsRes.data] : [];
+      if (!cards.some((c) => c.id === card.id)) {
+        cards.unshift(card);
+      }
+      const due = dueRes.ok && Array.isArray(dueRes.data) ? dueRes.data.length : 0;
+      const mastery = computeDeckMastery(cards);
+      state.deckStats[deckId] = {
+        total: cards.length,
+        due,
+        mastered: mastery.mastered,
+        cards,
+      };
+    }
+
+    if (isStale()) return;
+    actions.openDeckInspector(deckId, { highlightCardId: targetCardId });
   },
 
   setDemoMode(enabled, variant = state.demoVariant) {
@@ -888,6 +1135,10 @@ const actions = {
     } else {
       dataModeEpoch += 1;
       studyRequestSeq += 1;
+      errorsRequestSeq += 1;
+      focusErrorSeq += 1;
+      inspectCardSeq += 1;
+      navSeq += 1;
       modal.close({ immediate: true });
       clearStudyAudio();
       state.demoMode = false;
@@ -907,6 +1158,7 @@ const actions = {
       state.errors = [];
       state.errorsLoading = true;
       state.errorsError = "";
+      state.highlightedErrorId = "";
       state.heatmap = {
         dateKeys: initialDateKeys,
         counts: Object.fromEntries(initialDateKeys.map((k) => [k, 0])),
@@ -950,6 +1202,8 @@ const actions = {
 
   async startStudy(deckId, { keepFilters = false } = {}) {
     const resolvedDeckId = deckId || state.decks[0]?.id || "";
+    navSeq += 1;
+    state.highlightedErrorId = "";
     state.view = "study";
     state.selectedDeckId = resolvedDeckId;
     state.study = {
@@ -1200,7 +1454,7 @@ const actions = {
     });
   },
 
-  openDeckInspector(deckId) {
+  openDeckInspector(deckId, { highlightCardId = "" } = {}) {
     const openedEpoch = dataModeEpoch;
     const deck = state.decks.find((d) => d.id === deckId);
     if (!deck) return;
@@ -1213,9 +1467,14 @@ const actions = {
         deck,
         cards: stats.cards || [],
         stats,
+        highlightCardId,
         onStudy: (id) => {
           if (openedEpoch !== dataModeEpoch) return;
           actions.startStudy(id);
+        },
+        onFocusError: (errorId) => {
+          if (openedEpoch !== dataModeEpoch) return;
+          actions.focusError(errorId);
         },
         onClose: modal.close,
         onEditDeck: (d) => {
@@ -1684,6 +1943,7 @@ const actions = {
             const newCardId = nextDemoId();
             errorItem.status = "approved";
             errorItem.card_id = newCardId;
+            if (state.highlightedErrorId === errorItem.id) state.highlightedErrorId = "";
             state.demoData.cards.unshift({
               id: newCardId,
               ...payload,
@@ -1708,6 +1968,7 @@ const actions = {
             if (res.status === 409) await loadErrors();
             return;
           }
+          if (state.highlightedErrorId === errorItem.id) state.highlightedErrorId = "";
           modal.close();
           toast.show(`Error aprobado → Tarjeta #${res.data.card.id} creada.`, { tone: "success" });
           await Promise.all([loadErrors(), refreshDeckStats(state.decks)]);
@@ -1730,6 +1991,7 @@ const actions = {
             errorItem.attempted = payload.attempted;
             errorItem.corrected = payload.corrected;
             errorItem.rationale = payload.rationale;
+            if (state.highlightedErrorId === errorItem.id) state.highlightedErrorId = "";
             modal.close();
             toast.show("Error actualizado en memoria (Datos demo).", { tone: "success" });
             render();
@@ -1742,6 +2004,7 @@ const actions = {
             if (res.status === 409) await loadErrors();
             return;
           }
+          if (state.highlightedErrorId === errorItem.id) state.highlightedErrorId = "";
           modal.close();
           toast.show("Error actualizado.", { tone: "success" });
           await loadErrors();
@@ -1754,6 +2017,7 @@ const actions = {
     if (state.demoMode) {
       const err = state.demoData.errors.find((e) => e.id === errorId);
       if (err) err.status = "discarded";
+      if (state.highlightedErrorId === errorId) state.highlightedErrorId = "";
       toast.show("Error movido a Descartado (Datos demo).");
       render();
       return;
@@ -1764,6 +2028,7 @@ const actions = {
       if (res.status === 409) await loadErrors();
       return;
     }
+    if (state.highlightedErrorId === errorId) state.highlightedErrorId = "";
     toast.show("Error descartado.");
     await loadErrors();
   },
@@ -1806,6 +2071,7 @@ const actions = {
                     state.demoData.cards = state.demoData.cards.filter((c) => c.id !== err.card_id);
                   }
                   state.errors = state.demoData.errors;
+                  if (state.highlightedErrorId === err.id) state.highlightedErrorId = "";
                   state.deckStats = computeDemoDeckStats(state.demoData);
                   modal.close();
                   toast.show("Error eliminado en memoria (Datos demo).");
@@ -1818,6 +2084,7 @@ const actions = {
                   toast.show(res.error, { tone: "error" });
                   return;
                 }
+                if (state.highlightedErrorId === err.id) state.highlightedErrorId = "";
                 modal.close();
                 toast.show("Error eliminado.", { tone: "success" });
                 await Promise.all([loadErrors(), refreshDeckStats(state.decks)]);

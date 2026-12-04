@@ -1,5 +1,7 @@
 """Tests for the main Cabina UI routes, static assets, security, and API study flow."""
 
+import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -96,7 +98,16 @@ def test_ui_has_no_external_cdns_and_preserves_mobile_and_id_safeguards(client):
     api_js = client.get("/ui/api.js").text
     assert "quoteLargeIdFields" in api_js
     assert "parseJsonPreservingIds" in api_js
-    for client_fn in ("updateDeck", "updateCard", "updateSource", "updateError", "studyAudio"):
+    for client_fn in (
+        "getDeck",
+        "getCard",
+        "getError",
+        "updateDeck",
+        "updateCard",
+        "updateSource",
+        "updateError",
+        "studyAudio",
+    ):
         assert client_fn in api_js
 
     app_js = client.get("/ui/app.js").text
@@ -105,11 +116,30 @@ def test_ui_has_no_external_cdns_and_preserves_mobile_and_id_safeguards(client):
         "openEditCardModal",
         "openEditSourceModal",
         "openEditErrorModal",
+        "focusError",
+        "inspectLinkedCard",
+        "highlightedErrorId",
         "dataModeEpoch",
         "studyRequestSeq",
+        "errorsRequestSeq",
         "study.reveal.card_id !== study.card.card_id",
     ):
         assert handler in app_js
+
+    views_js = client.get("/ui/views.js").text
+    for snippet in (
+        "Remediación · ERR-",
+        "Tarjeta #${err.card_id}",
+        "kind-chip-link",
+        "is-highlighted",
+        "errorId: err.id",
+        "actions.focusError(card.error_id)",
+        "actions.inspectLinkedCard(err.card_id)",
+    ):
+        assert snippet in views_js
+
+    assert ".kind-chip-link" in css
+    assert ".error-card.is-highlighted" in css
 
     fixtures_js = client.get("/ui/fixtures.js").text
     assert "9007199254740993123" in fixtures_js
@@ -265,3 +295,892 @@ def test_ui_real_api_study_workflow(client):
 
     # Delete deck cleans up cleanly
     assert client.delete(f"/decks/{deck_id}").status_code == 204
+
+
+_NODE_DOM_HARNESS = r"""
+import { pathToFileURL } from "node:url";
+
+class Node {
+  constructor() {
+    this.childNodes = [];
+    this.parentNode = null;
+  }
+  get children() {
+    return this.childNodes.filter((n) => n instanceof Element);
+  }
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+  remove() {
+    if (!this.parentNode) return;
+    const idx = this.parentNode.childNodes.indexOf(this);
+    if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
+    this.parentNode = null;
+  }
+}
+
+class TextNode extends Node {
+  constructor(text) {
+    super();
+    this._text = String(text);
+  }
+  get textContent() {
+    return this._text;
+  }
+  set textContent(v) {
+    this._text = String(v);
+  }
+}
+
+class Element extends Node {
+  constructor(tagName) {
+    super();
+    this.tagName = String(tagName).toUpperCase();
+    this.attributes = new Map();
+    this.listeners = new Map();
+    this.hidden = false;
+    this.disabled = false;
+    this.checked = false;
+    this.selected = false;
+    this.value = "";
+    this.offsetParent = {};
+    this.scrolled = 0;
+    this.focused = 0;
+    const self = this;
+    this.classList = {
+      add(...cls) {
+        const set = new Set(self.className.split(/\s+/).filter(Boolean));
+        cls.forEach((c) => set.add(c));
+        self.className = Array.from(set).join(" ");
+      },
+      remove(...cls) {
+        const set = new Set(self.className.split(/\s+/).filter(Boolean));
+        cls.forEach((c) => set.delete(c));
+        self.className = Array.from(set).join(" ");
+      },
+      toggle(c, force) {
+        const has = this.contains(c);
+        const next = force === undefined ? !has : Boolean(force);
+        if (next) this.add(c);
+        else this.remove(c);
+        return next;
+      },
+      contains(c) {
+        return self.className.split(/\s+/).filter(Boolean).includes(c);
+      },
+    };
+    this.dataset = new Proxy(
+      {},
+      {
+        get(_, prop) {
+          const attr = "data-" + String(prop).replace(/[A-Z]/g, (m) => "-" + m.toLowerCase());
+          return self.attributes.get(attr);
+        },
+        set(_, prop, val) {
+          const attr = "data-" + String(prop).replace(/[A-Z]/g, (m) => "-" + m.toLowerCase());
+          self.attributes.set(attr, String(val));
+          return true;
+        },
+      }
+    );
+  }
+  get className() {
+    return this.attributes.get("class") || "";
+  }
+  set className(v) {
+    this.attributes.set("class", String(v));
+  }
+  get id() {
+    return this.attributes.get("id") || "";
+  }
+  set id(v) {
+    this.attributes.set("id", String(v));
+  }
+  get textContent() {
+    return this.childNodes.map((c) => c.textContent).join("");
+  }
+  set textContent(v) {
+    this.childNodes.forEach((c) => {
+      c.parentNode = null;
+    });
+    this.childNodes = [];
+    if (v !== null && v !== undefined && String(v) !== "") {
+      const t = new TextNode(String(v));
+      t.parentNode = this;
+      this.childNodes.push(t);
+    }
+  }
+  setAttribute(k, v) {
+    this.attributes.set(k, String(v));
+  }
+  getAttribute(k) {
+    return this.attributes.has(k) ? this.attributes.get(k) : null;
+  }
+  removeAttribute(k) {
+    this.attributes.delete(k);
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (n === null || n === undefined) continue;
+      const node = n instanceof Node ? n : new TextNode(String(n));
+      if (node.parentNode) node.remove();
+      node.parentNode = this;
+      this.childNodes.push(node);
+    }
+  }
+  replaceChildren(...nodes) {
+    this.childNodes.forEach((c) => {
+      c.parentNode = null;
+    });
+    this.childNodes = [];
+    this.append(...nodes);
+  }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+  dispatchEvent(ev) {
+    const fns = this.listeners.get(ev.type) || [];
+    for (const fn of fns) fn(ev);
+  }
+  click() {
+    if (this.disabled) return;
+    this.dispatchEvent({
+      type: "click",
+      target: this,
+      preventDefault() {},
+      stopPropagation() {},
+    });
+  }
+  focus() {
+    this.focused += 1;
+    globalThis.document.activeElement = this;
+  }
+  scrollIntoView() {
+    this.scrolled += 1;
+  }
+  matches(selector) {
+    return selector
+      .split(",")
+      .map((s) => s.trim())
+      .some((sel) => matchSimpleSelector(this, sel));
+  }
+  querySelectorAll(selector) {
+    const out = [];
+    const visit = (node) => {
+      for (const child of node.children) {
+        if (child.matches(selector)) out.push(child);
+        visit(child);
+      }
+    };
+    visit(this);
+    return out;
+  }
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+}
+
+function matchSimpleSelector(el, sel) {
+  let rest = sel;
+  const tagMatch = /^[a-zA-Z0-9-]+/.exec(rest);
+  if (tagMatch) {
+    if (el.tagName !== tagMatch[0].toUpperCase()) return false;
+    rest = rest.slice(tagMatch[0].length);
+  }
+  while (rest.length > 0) {
+    if (rest.startsWith(".")) {
+      const m = /^\.([a-zA-Z0-9_-]+)/.exec(rest);
+      if (!m || !el.classList.contains(m[1])) return false;
+      rest = rest.slice(m[0].length);
+    } else if (rest.startsWith("[")) {
+      const m = /^\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]/.exec(rest);
+      if (!m) return false;
+      const val = el.getAttribute(m[1]);
+      if (m[2] !== undefined ? val !== m[2] : val === null) return false;
+      rest = rest.slice(m[0].length);
+    } else if (rest.startsWith(":not([disabled])")) {
+      if (el.disabled) return false;
+      rest = rest.slice(":not([disabled])".length);
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+const byId = new Map();
+function makeIdEl(tag, id, attrs = {}) {
+  const el = new Element(tag);
+  el.id = id;
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "hidden") el.hidden = v;
+    else el.setAttribute(k, v);
+  }
+  byId.set(id, el);
+  return el;
+}
+
+const docRoot = new Element("html");
+const docBody = new Element("body");
+docRoot.append(docBody);
+
+const shell = makeIdEl("div", "app-shell");
+const main = makeIdEl("main", "main-content");
+const modalBackdrop = makeIdEl("div", "modal-backdrop", { hidden: true });
+const modalPanel = makeIdEl("div", "modal-panel");
+const modalTitle = makeIdEl("h2", "modal-title");
+const modalBody = makeIdEl("div", "modal-body");
+const modalClose = makeIdEl("button", "modal-close-btn");
+modalPanel.append(modalTitle, modalBody, modalClose);
+modalBackdrop.append(modalPanel);
+
+const cmdBackdrop = makeIdEl("div", "command-palette-backdrop", { hidden: true });
+const cmdInput = makeIdEl("input", "cmd-input");
+const cmdResults = makeIdEl("div", "cmd-results");
+cmdBackdrop.append(cmdInput, cmdResults);
+
+const toastRegion = makeIdEl("div", "toast-region");
+const navIds = [
+  "mobile-view-title",
+  "api-status-label",
+  "api-status-dot",
+  "mobile-status-dot",
+  "nav-badge-due",
+  "nav-badge-errors",
+  "mobile-badge-due",
+  "demo-mode-toggle",
+  "demo-variant-bar",
+  "demo-banner",
+  "demo-banner-title",
+  "demo-banner-desc",
+  "theme-toggle-btn",
+  "theme-toggle-label",
+  "theme-toggle-icon",
+  "mobile-theme-icon",
+  "theme-color-meta",
+  "cmd-shortcut-hint",
+];
+navIds.forEach((id) => docBody.append(makeIdEl("div", id)));
+
+const navViews = ["dashboard", "study", "create", "errors", "analytics"];
+const navButtons = {};
+for (const v of navViews) {
+  const btn = new Element("button");
+  btn.setAttribute("data-view", v);
+  docBody.append(btn);
+  navButtons[v] = btn;
+}
+
+docBody.append(shell, main, modalBackdrop, cmdBackdrop, toastRegion);
+
+const docListeners = new Map();
+globalThis.Node = Node;
+globalThis.document = {
+  documentElement: docRoot,
+  body: docBody,
+  activeElement: null,
+  hidden: false,
+  getElementById: (id) => byId.get(id) || null,
+  querySelectorAll: (sel) => docBody.querySelectorAll(sel),
+  querySelector: (sel) => docBody.querySelector(sel),
+  createElement: (tag) => new Element(tag),
+  createElementNS: (_, tag) => new Element(tag),
+  createTextNode: (t) => new TextNode(t),
+  addEventListener: (type, fn) => {
+    if (!docListeners.has(type)) docListeners.set(type, []);
+    docListeners.get(type).push(fn);
+  },
+};
+globalThis.window = {
+  location: { href: "http://127.0.0.1:8000/ui/", search: "" },
+  history: { replaceState() {} },
+  matchMedia: () => ({ matches: true }),
+  setTimeout: (fn, ms) => {
+    const t = setTimeout(fn, ms);
+    if (t && typeof t.unref === "function") t.unref();
+    return t;
+  },
+  clearTimeout: (id) => clearTimeout(id),
+};
+if (!globalThis.navigator) {
+  globalThis.navigator = { platform: "Linux", userAgent: "Node" };
+}
+globalThis.localStorage = {
+  _map: new Map(),
+  getItem(k) { return this._map.get(k) || null; },
+  setItem(k, v) { this._map.set(k, String(v)); },
+};
+
+function jsonResponse(status, body) {
+  const raw = body === null ? "" : (typeof body === "string" ? body : JSON.stringify(body));
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    async text() { return raw; },
+  };
+}
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+async function flush(ticks = 12) {
+  for (let i = 0; i < ticks; i += 1) {
+    await new Promise((r) => setImmediate(r));
+  }
+}
+
+function findButton(root, predicate) {
+  return root.querySelectorAll("button").find(predicate) || null;
+}
+
+const APP_URL = pathToFileURL(process.env.APP_JS_PATH).href;
+"""
+
+
+def _run_ui_node_scenario(scenario_js: str) -> dict:
+    script = _NODE_DOM_HARNESS + "\n" + scenario_js
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        env={"APP_JS_PATH": str(UI_DIR / "app.js")},
+        timeout=20,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Node scenario failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    lines = [line for line in proc.stdout.strip().splitlines() if line.strip()]
+    return json.loads(lines[-1])
+
+
+def test_ui_bidirectional_error_linkback_flow():
+    """#16 AC4: bidirectional ERR-<id> <-> Tarjeta #<id> with big-int IDs and deleted toasts."""
+    result = _run_ui_node_scenario(
+        r"""
+const BIG_ERR = "9007199254740999101";
+const BIG_CARD = "9007199254740999202";
+const BIG_DECK = "9007199254740999303";
+
+const deck = { id: BIG_DECK, name: "Cloud Interviews", description: "AWS" };
+const card = {
+  id: BIG_CARD,
+  deck_id: BIG_DECK,
+  front: "Explain VPC routing.",
+  back: "Route tables direct subnet traffic.",
+  kind: "interview_phrase",
+  source_label: `error:${BIG_ERR}`,
+  accepted_answers: [],
+  explanation: "Use exact VPC terminology.",
+  error_id: BIG_ERR,
+  repetitions: 0,
+  interval_days: 0,
+  ease_factor: 2.5,
+  due_date: "2026-01-01",
+};
+const err = {
+  id: BIG_ERR,
+  attempted: "The packets goes through security group table.",
+  corrected: "Traffic is directed by subnet route tables.",
+  rationale: "Route tables control routing, not security groups.",
+  status: "approved",
+  card_id: BIG_CARD,
+};
+
+let cardDeleted = false;
+let errDeleted = false;
+const emptyAnalytics = { reviews: { recall: { denominator: 0 } }, practice: {} };
+
+globalThis.fetch = async (url) => {
+  if (url === "/health") return jsonResponse(200, { status: "ok" });
+  if (url.startsWith("/decks?")) {
+    const rawDeck = JSON.stringify(deck).replace(`"${BIG_DECK}"`, BIG_DECK);
+    return jsonResponse(200, `[${rawDeck}]`);
+  }
+  if (url.startsWith(`/decks/${BIG_DECK}/due`)) return jsonResponse(200, [card]);
+  if (url.startsWith(`/cards?deck_id=${BIG_DECK}`)) return jsonResponse(200, [card]);
+  if (url.startsWith("/errors?")) return jsonResponse(200, errDeleted ? [] : [err]);
+  if (url === "/templates") return jsonResponse(200, []);
+  if (url.startsWith("/sources?")) return jsonResponse(200, []);
+  if (url.startsWith("/analytics/learning")) return jsonResponse(200, emptyAnalytics);
+  if (url.startsWith("/study/next")) {
+    return jsonResponse(200, {
+      card_id: BIG_CARD,
+      deck_id: BIG_DECK,
+      front: card.front,
+      kind: card.kind,
+      source_label: card.source_label,
+      error_id: BIG_ERR,
+      due_date: card.due_date,
+      repetitions: 0,
+      interval_days: 0,
+      ease_factor: 2.5,
+    });
+  }
+  if (url === `/cards/${BIG_CARD}`) {
+    return cardDeleted
+      ? jsonResponse(404, { detail: "Card not found" })
+      : jsonResponse(200, card);
+  }
+  if (url === `/errors/${BIG_ERR}`) {
+    return errDeleted
+      ? jsonResponse(404, { detail: "Error not found" })
+      : jsonResponse(200, err);
+  }
+  return jsonResponse(404, { detail: `Unhandled ${url}` });
+};
+
+await import(APP_URL);
+await flush();
+
+// 1. Focus Mode -> click Remediación · ERR-<bigInt>
+navButtons.study.click();
+await flush();
+const focusErrBtn = findButton(
+  main,
+  (b) => b.textContent.includes(`Remediación · ERR-${BIG_ERR}`)
+);
+if (!focusErrBtn) throw new Error("Missing Focus Mode remediation button");
+focusErrBtn.click();
+await flush();
+
+const highlightedCard = main.querySelector(`.error-card[data-error-id="${BIG_ERR}"]`);
+const focusModeNavigated = Boolean(
+  highlightedCard && highlightedCard.classList.contains("is-highlighted")
+);
+const approvedTabSelected = Boolean(
+  findButton(
+    main,
+    (b) =>
+      b.getAttribute("role") === "tab" &&
+      b.textContent.startsWith("Aprobado") &&
+      b.getAttribute("aria-selected") === "true"
+  )
+);
+
+// 2. Errors Board -> click Tarjeta #<bigInt> -> opens Deck Inspector with ERR-<bigInt> button
+const cardLinkBtn = findButton(
+  highlightedCard,
+  (b) => b.textContent.includes(`Tarjeta #${BIG_CARD}`)
+);
+if (!cardLinkBtn) throw new Error("Missing Tarjeta #<id> button on error card");
+cardLinkBtn.click();
+await flush();
+
+const inspectorOpen = !modalBackdrop.hidden && modalTitle.textContent === "Cloud Interviews";
+const inspectorErrBtn = findButton(modalBody, (b) => b.textContent.trim() === `ERR-${BIG_ERR}`);
+if (!inspectorErrBtn) throw new Error("Missing ERR-<id> button in Deck Inspector");
+
+// 3. Deck Inspector -> click ERR-<bigInt> -> closes modal and focuses error in Errores
+inspectorErrBtn.click();
+await flush();
+const modalClosedAfterErrClick = modalBackdrop.hidden;
+const stillHighlighted = Boolean(
+  main.querySelector(`.error-card.is-highlighted[data-error-id="${BIG_ERR}"]`)
+);
+
+// 4. Mobile column switch clears highlight
+const draftTab = findButton(
+  main,
+  (b) => b.getAttribute("role") === "tab" && b.textContent.startsWith("Pendiente")
+);
+draftTab.click();
+await flush();
+const highlightClearedOnColSwitch = !main.querySelector(".error-card.is-highlighted");
+
+// 5. Deleted card shows polite neutral toast
+cardDeleted = true;
+const cardLinkBtn2 = findButton(main, (b) => b.textContent.includes(`Tarjeta #${BIG_CARD}`));
+cardLinkBtn2.click();
+await flush();
+const deletedCardToast = toastRegion
+  .querySelectorAll(".toast-neutral")
+  .map((t) => t.textContent)
+  .join(" | ");
+
+console.log(JSON.stringify({
+  focusModeNavigated,
+  approvedTabSelected,
+  inspectorOpen,
+  modalClosedAfterErrClick,
+  stillHighlighted,
+  highlightClearedOnColSwitch,
+  deletedCardToast,
+}));
+"""
+    )
+    assert result["focusModeNavigated"] is True
+    assert result["approvedTabSelected"] is True
+    assert result["inspectorOpen"] is True
+    assert result["modalClosedAfterErrClick"] is True
+    assert result["stillHighlighted"] is True
+    assert result["highlightClearedOnColSwitch"] is True
+    assert "9007199254740999202" in result["deletedCardToast"]
+
+
+def test_ui_inspect_linked_card_modal_replacement_race():
+    """#90.1: slow inspectLinkedCard must never replace a newer open modal."""
+    result = _run_ui_node_scenario(
+        r"""
+const deck = { id: "1", name: "Networking", description: "" };
+const card = {
+  id: "100",
+  deck_id: "1",
+  front: "DNS",
+  back: "Resolves names.",
+  kind: "interview_phrase",
+  error_id: "10",
+  repetitions: 0,
+  interval_days: 0,
+  ease_factor: 2.5,
+  due_date: "2026-01-01",
+};
+const errors = [
+  {
+    id: "10",
+    attempted: "a",
+    corrected: "b",
+    rationale: "r",
+    status: "approved",
+    card_id: "100",
+  },
+  {
+    id: "20",
+    attempted: "draft attempted",
+    corrected: "draft corrected",
+    rationale: "draft r",
+    status: "draft",
+    card_id: null,
+  },
+];
+const slowCardLookup = deferred();
+const emptyAnalytics = { reviews: { recall: { denominator: 0 } }, practice: {} };
+
+globalThis.fetch = async (url) => {
+  if (url === "/health") return jsonResponse(200, { status: "ok" });
+  if (url.startsWith("/decks?")) return jsonResponse(200, [deck]);
+  if (url.startsWith("/decks/1/due")) return jsonResponse(200, [card]);
+  if (url.startsWith("/cards?deck_id=1")) return jsonResponse(200, [card]);
+  if (url.startsWith("/errors?")) return jsonResponse(200, errors);
+  if (url === "/templates") return jsonResponse(200, []);
+  if (url.startsWith("/sources?")) return jsonResponse(200, []);
+  if (url.startsWith("/analytics/learning")) return jsonResponse(200, emptyAnalytics);
+  if (url === "/cards/100") return slowCardLookup.promise;
+  return jsonResponse(404, { detail: `Unhandled ${url}` });
+};
+
+await import(APP_URL);
+await flush();
+
+navButtons.errors.click();
+await flush();
+
+// Start slow inspectLinkedCard("100")
+const cardLinkBtn = findButton(main, (b) => b.textContent.includes("Tarjeta #100"));
+cardLinkBtn.click();
+await flush(3);
+
+// While GET /cards/100 is still pending, user opens Edit modal for ERR-20
+const err20Card = main.querySelector('.error-card[data-error-id="20"]');
+const editBtn = findButton(err20Card, (b) => b.textContent.includes("Editar"));
+editBtn.click();
+await flush(3);
+const titleBeforeResolve = modalTitle.textContent;
+
+// Slow GET /cards/100 now resolves
+slowCardLookup.resolve(jsonResponse(200, card));
+await flush();
+
+console.log(JSON.stringify({
+  titleBeforeResolve,
+  titleAfterResolve: modalTitle.textContent,
+  modalStillOpen: !modalBackdrop.hidden,
+}));
+"""
+    )
+    assert result["titleBeforeResolve"] == "Editar ERR-20"
+    assert result["titleAfterResolve"] == "Editar ERR-20"
+    assert result["modalStillOpen"] is True
+
+
+def test_ui_inspect_linked_card_beyond_deck_pagination_cap():
+    """#90.2: inspectLinkedCard fetches GET /decks/{deck_id} when deck is outside capped list."""
+    result = _run_ui_node_scenario(
+        r"""
+const initialDeck = { id: "1", name: "Deck 1", description: "" };
+const extraDeck = {
+  id: "1001",
+  name: "Deck Beyond 1000 Cap",
+  description: "Loaded via GET /decks/1001",
+};
+const card = {
+  id: "50001",
+  deck_id: "1001",
+  front: "Explain TCP handshake",
+  back: "SYN, SYN-ACK, ACK",
+  kind: "interview_phrase",
+  error_id: "10",
+  repetitions: 0,
+  interval_days: 0,
+  ease_factor: 2.5,
+  due_date: "2026-01-01",
+};
+const errors = [
+  {
+    id: "10",
+    attempted: "a",
+    corrected: "b",
+    rationale: "r",
+    status: "approved",
+    card_id: "50001",
+  },
+];
+let listDecksCalls = 0;
+let getDeck1001Calls = 0;
+const emptyAnalytics = { reviews: { recall: { denominator: 0 } }, practice: {} };
+
+globalThis.fetch = async (url) => {
+  if (url === "/health") return jsonResponse(200, { status: "ok" });
+  if (url.startsWith("/decks?")) {
+    listDecksCalls += 1;
+    return jsonResponse(200, [initialDeck]);
+  }
+  if (url === "/decks/1001") {
+    getDeck1001Calls += 1;
+    return jsonResponse(200, extraDeck);
+  }
+  if (url.startsWith("/decks/1/due")) return jsonResponse(200, []);
+  if (url.startsWith("/cards?deck_id=1")) return jsonResponse(200, []);
+  if (url.startsWith("/decks/1001/due")) return jsonResponse(200, [card]);
+  if (url.startsWith("/cards?deck_id=1001")) return jsonResponse(200, [card]);
+  if (url === "/cards/50001") return jsonResponse(200, card);
+  if (url.startsWith("/errors?")) return jsonResponse(200, errors);
+  if (url === "/templates") return jsonResponse(200, []);
+  if (url.startsWith("/sources?")) return jsonResponse(200, []);
+  if (url.startsWith("/analytics/learning")) return jsonResponse(200, emptyAnalytics);
+  return jsonResponse(404, { detail: `Unhandled ${url}` });
+};
+
+await import(APP_URL);
+await flush();
+const listDecksAfterInit = listDecksCalls;
+
+navButtons.errors.click();
+await flush();
+
+const cardLinkBtn = findButton(main, (b) => b.textContent.includes("Tarjeta #50001"));
+cardLinkBtn.click();
+await flush();
+
+console.log(JSON.stringify({
+  listDecksAfterInit,
+  listDecksAfterInspect: listDecksCalls,
+  getDeck1001Calls,
+  modalOpen: !modalBackdrop.hidden,
+  modalTitle: modalTitle.textContent,
+  hasLinkedCard: Boolean(modalBody.querySelector('.card-preview-item[data-card-id="50001"]')),
+  toastCount: toastRegion.querySelectorAll(".toast").length,
+}));
+"""
+    )
+    assert result["listDecksAfterInspect"] == result["listDecksAfterInit"]
+    assert result["getDeck1001Calls"] == 1
+    assert result["modalOpen"] is True
+    assert result["modalTitle"] == "Deck Beyond 1000 Cap"
+    assert result["hasLinkedCard"] is True
+    assert result["toastCount"] == 0
+
+
+def test_ui_focus_error_clears_stale_errors_error_after_get_error_fallback():
+    """#90.3: focusError clears state.errorsError when GET /errors/{id} succeeds."""
+    result = _run_ui_node_scenario(
+        r"""
+const deck = { id: "1", name: "Cloud", description: "" };
+const targetErr = {
+  id: "77",
+  attempted: "I did configured the subnet.",
+  corrected: "I configured the subnet.",
+  rationale: "Do not combine did with past tense.",
+  status: "approved",
+  card_id: "700",
+};
+const emptyAnalytics = { reviews: { recall: { denominator: 0 } }, practice: {} };
+
+globalThis.fetch = async (url) => {
+  if (url === "/health") return jsonResponse(200, { status: "ok" });
+  if (url.startsWith("/decks?")) return jsonResponse(200, [deck]);
+  if (url.startsWith("/decks/1/due")) return jsonResponse(200, []);
+  if (url.startsWith("/cards?deck_id=1")) return jsonResponse(200, []);
+  if (url.startsWith("/errors?")) {
+    return jsonResponse(500, { detail: "Temporary errors list failure" });
+  }
+  if (url === "/errors/77") return jsonResponse(200, targetErr);
+  if (url === "/templates") return jsonResponse(200, []);
+  if (url.startsWith("/sources?")) return jsonResponse(200, []);
+  if (url.startsWith("/analytics/learning")) return jsonResponse(200, emptyAnalytics);
+  if (url.startsWith("/study/next")) {
+    return jsonResponse(200, {
+      card_id: "700",
+      deck_id: "1",
+      front: "Correct the phrase",
+      kind: "interview_phrase",
+      source_label: "error:77",
+      error_id: "77",
+      due_date: "2026-01-01",
+      repetitions: 0,
+      interval_days: 0,
+      ease_factor: 2.5,
+    });
+  }
+  return jsonResponse(404, { detail: `Unhandled ${url}` });
+};
+
+await import(APP_URL);
+await flush();
+
+navButtons.study.click();
+await flush();
+
+const remBtn = findButton(main, (b) => b.textContent.includes("Remediación · ERR-77"));
+remBtn.click();
+await flush();
+
+console.log(JSON.stringify({
+  hasErrorBox: Boolean(main.querySelector(".inline-error-box")),
+  hasTargetCard: Boolean(main.querySelector('.error-card[data-error-id="77"]')),
+  isHighlighted: Boolean(main.querySelector('.error-card.is-highlighted[data-error-id="77"]')),
+}));
+"""
+    )
+    assert result["hasErrorBox"] is False
+    assert result["hasTargetCard"] is True
+    assert result["isHighlighted"] is True
+
+
+def test_ui_cached_focus_error_preserves_pending_board_reload():
+    """#92: discard ERR-20 -> pending reload -> cached focusError(ERR-10) preserves reload."""
+    result = _run_ui_node_scenario(
+        r"""
+const deck = { id: "1", name: "Cloud", description: "" };
+const card100 = {
+  id: "100",
+  deck_id: "1",
+  front: "Explain VPC",
+  back: "Isolated virtual network.",
+  kind: "interview_phrase",
+  error_id: "10",
+  repetitions: 0,
+  interval_days: 0,
+  ease_factor: 2.5,
+  due_date: "2026-01-01",
+};
+const err10 = {
+  id: "10",
+  attempted: "a10",
+  corrected: "c10",
+  rationale: "r10",
+  status: "approved",
+  card_id: "100",
+};
+const err20Draft = {
+  id: "20",
+  attempted: "a20",
+  corrected: "c20",
+  rationale: "r20",
+  status: "draft",
+  card_id: null,
+};
+const err20Discarded = { ...err20Draft, status: "discarded" };
+
+let listErrorsCalls = 0;
+const pendingReload = deferred();
+const emptyAnalytics = { reviews: { recall: { denominator: 0 } }, practice: {} };
+
+globalThis.fetch = async (url, opts = {}) => {
+  if (url === "/health") return jsonResponse(200, { status: "ok" });
+  if (url.startsWith("/decks?")) return jsonResponse(200, [deck]);
+  if (url.startsWith("/decks/1/due")) return jsonResponse(200, [card100]);
+  if (url.startsWith("/cards?deck_id=1")) return jsonResponse(200, [card100]);
+  if (url === "/cards/100") return jsonResponse(200, card100);
+  if (url === "/errors/20/discard" && opts.method === "POST") {
+    return jsonResponse(200, err20Discarded);
+  }
+  if (url.startsWith("/errors?")) {
+    listErrorsCalls += 1;
+    if (listErrorsCalls === 1) return jsonResponse(200, [err10, err20Draft]);
+    return pendingReload.promise;
+  }
+  if (url === "/templates") return jsonResponse(200, []);
+  if (url.startsWith("/sources?")) return jsonResponse(200, []);
+  if (url.startsWith("/analytics/learning")) return jsonResponse(200, emptyAnalytics);
+  return jsonResponse(404, { detail: `Unhandled ${url}` });
+};
+
+await import(APP_URL);
+await flush();
+
+navButtons.errors.click();
+await flush();
+
+// 1. Discard ERR-20 -> triggers pending GET /errors reload
+const err20CardBefore = main.querySelector('.error-card[data-error-id="20"]');
+const discardBtn = findButton(err20CardBefore, (b) => b.textContent.trim() === "Descartar");
+discardBtn.click();
+await flush(4);
+
+// 2. While reload is pending, open Deck Inspector via Tarjeta #100 and click cached ERR-10
+const cardLinkBtn = findButton(main, (b) => b.textContent.includes("Tarjeta #100"));
+cardLinkBtn.click();
+await flush(4);
+const inspectorErrBtn = findButton(modalBody, (b) => b.textContent.trim() === "ERR-10");
+inspectorErrBtn.click();
+await flush(4);
+
+const err10HighlightedBeforeReload = Boolean(
+  main.querySelector('.error-card.is-highlighted[data-error-id="10"]')
+);
+
+// 3. Pending post-discard reload now resolves with ERR-20 marked discarded
+pendingReload.resolve(jsonResponse(200, [err10, err20Discarded]));
+await flush();
+
+const cols = main.querySelectorAll(".kanban-col");
+const draftCol = cols.find((c) => c.getAttribute("aria-label") === "Columna Pendiente");
+const discardedCol = cols.find((c) => c.getAttribute("aria-label") === "Columna Descartado");
+const err20InDraft = Boolean(draftCol?.querySelector('.error-card[data-error-id="20"]'));
+const err20InDiscarded = Boolean(discardedCol?.querySelector('.error-card[data-error-id="20"]'));
+const err20After = main.querySelector('.error-card[data-error-id="20"]');
+const err20HasDraftActions = Boolean(
+  err20After &&
+    findButton(
+      err20After,
+      (b) => b.textContent.includes("Aprobar") || b.textContent.includes("Descartar")
+    )
+);
+const err10StillHighlighted = Boolean(
+  main.querySelector('.error-card.is-highlighted[data-error-id="10"]')
+);
+
+console.log(JSON.stringify({
+  err10HighlightedBeforeReload,
+  err20InDraft,
+  err20InDiscarded,
+  err20HasDraftActions,
+  err10StillHighlighted,
+}));
+"""
+    )
+    assert result["err10HighlightedBeforeReload"] is True
+    assert result["err20InDraft"] is False
+    assert result["err20InDiscarded"] is True
+    assert result["err20HasDraftActions"] is False
+    assert result["err10StillHighlighted"] is True
