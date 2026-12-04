@@ -346,6 +346,7 @@ function loadDemoDataset(variant = "demo") {
   dataModeEpoch += 1;
   studyRequestSeq += 1;
   linkNavSeq += 1;
+  errorsRequestSeq += 1;
   modal.close({ immediate: true });
   clearStudyAudio();
 
@@ -409,6 +410,7 @@ let heatmapSeq = 0;
 let dataModeEpoch = 0;
 let studyRequestSeq = 0;
 let linkNavSeq = 0;
+let errorsRequestSeq = 0;
 
 function prefersReducedMotion() {
   return Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
@@ -550,11 +552,13 @@ async function loadSources() {
 
 async function loadErrors() {
   if (state.demoMode) return;
+  const seq = ++errorsRequestSeq;
+  const openedEpoch = dataModeEpoch;
   state.errorsLoading = true;
   state.errorsError = "";
   renderIfView("errors");
   const res = await api.listErrors();
-  if (state.demoMode) return;
+  if (seq !== errorsRequestSeq || openedEpoch !== dataModeEpoch || state.demoMode) return;
   state.errorsLoading = false;
   if (res.ok) {
     state.errors = res.data;
@@ -593,6 +597,7 @@ async function refreshAll() {
   }
 
   const refreshEpoch = dataModeEpoch;
+  const errorsSeq = ++errorsRequestSeq;
   state.loadError = "";
   const [healthRes, decksRes, errorsRes, templatesRes, sourcesRes] = await Promise.all([
     api.health(),
@@ -606,7 +611,9 @@ async function refreshAll() {
   state.loadingInitial = false;
   state.templatesLoading = false;
   state.sourcesLoading = false;
-  state.errorsLoading = false;
+  if (errorsSeq === errorsRequestSeq) {
+    state.errorsLoading = false;
+  }
 
   if (!healthRes.ok && !decksRes.ok) {
     state.apiStatus = "error";
@@ -630,7 +637,9 @@ async function refreshAll() {
     state.loadError = decksRes.error;
   }
 
-  if (errorsRes.ok) state.errors = errorsRes.data;
+  if (errorsRes.ok && errorsSeq === errorsRequestSeq) {
+    state.errors = errorsRes.data;
+  }
   if (templatesRes.ok) state.templates = Array.isArray(templatesRes.data) ? templatesRes.data : [];
   if (sourcesRes.ok) state.sources = sourcesRes.data;
 
@@ -1010,6 +1019,8 @@ const actions = {
       }
     }
 
+    errorsRequestSeq += 1;
+    state.errorsLoading = false;
     state.errorsError = "";
     state.errorsMobileCol = target.status || "draft";
     state.highlightedErrorId = target.id;
@@ -1104,6 +1115,7 @@ const actions = {
       dataModeEpoch += 1;
       studyRequestSeq += 1;
       linkNavSeq += 1;
+      errorsRequestSeq += 1;
       modal.close({ immediate: true });
       clearStudyAudio();
       state.demoMode = false;

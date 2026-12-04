@@ -275,7 +275,13 @@ def test_ui_bidirectional_linkback_assets_and_api_contract(client):
         assert fn_name in api_js
 
     app_js = client.get("/ui/app.js").text
-    for symbol in ("focusError", "inspectLinkedCard", "highlightedErrorId", "linkNavSeq"):
+    for symbol in (
+        "focusError",
+        "inspectLinkedCard",
+        "highlightedErrorId",
+        "linkNavSeq",
+        "errorsRequestSeq",
+    ):
         assert symbol in app_js
 
     views_js = client.get("/ui/views.js").text
@@ -890,6 +896,116 @@ const modalBody = document.getElementById("modal-body");
   // Discarding highlighted error clears highlightedErrorId
   await actions.discardError(remCard.error_id);
   assert.equal(state.highlightedErrorId, "");
+}}
+
+// ---------------------------------------------------------------------------
+// 8. Overlapping GET /errors race: older list completion (500 or 200 without target)
+//    must never undo a successful card-to-error link-back via GET /errors/{{id}}
+// ---------------------------------------------------------------------------
+{{
+  // 8a. Older pending GET /errors (from Errores view) fails with 500 after focusError succeeds
+  state.demoMode = false;
+  state.view = "dashboard";
+  state.errors = [];
+  state.errorsError = "";
+  state.highlightedErrorId = "";
+
+  let resolveOlderList500;
+  let listCallCount = 0;
+  fetchHandler = async (url) => {{
+    if (url.startsWith("/errors?")) {{
+      listCallCount += 1;
+      if (listCallCount === 1) {{
+        return await new Promise((resolve) => {{ resolveOlderList500 = resolve; }});
+      }}
+      return jsonResponse(200, "[]");
+    }}
+    if (url === "/errors/10") {{
+      return jsonResponse(
+        200,
+        '{{"id":10,"attempted":"wrong tense","corrected":"right tense",' +
+          '"rationale":"past simple","status":"approved","card_id":101}}'
+      );
+    }}
+    return jsonResponse(404, '{{"detail":"not found"}}');
+  }};
+
+  // Open Errores (leaves older GET /errors #1 pending)
+  actions.navigate("errors");
+  assert.equal(typeof resolveOlderList500, "function");
+
+  // Click ERR-10 from Deck Inspector / Focus Mode -> focusError resolves via GET /errors/10
+  await actions.focusError("10");
+  assert.equal(state.view, "errors");
+  assert.equal(state.highlightedErrorId, "10");
+  assert.equal(state.errorsError, "");
+  assert.equal(mainEl.querySelectorAll(".inline-error-box").length, 0);
+
+  // Older GET /errors #1 now finishes with 500
+  resolveOlderList500(jsonResponse(500, '{{"detail":"stale list failure"}}'));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(state.errorsError, "", "stale 500 GET /errors must not restore errorsError");
+  assert.equal(state.errorsLoading, false);
+  assert.equal(state.highlightedErrorId, "10");
+  assert.equal(mainEl.querySelectorAll(".inline-error-box").length, 0);
+  const highlightedAfter500 = mainEl
+    .querySelectorAll("[data-error-id]")
+    .find((el) => el.dataset.errorId === "10");
+  assert.ok(highlightedAfter500, "ERR-10 must remain rendered after stale 500 GET /errors");
+  assert.equal(highlightedAfter500.classList.contains("is-highlighted"), true);
+
+  // 8b. Older pending GET /errors succeeds with 200 without target after focusError succeeds
+  state.errors = [
+    {{ id: "1", attempted: "a", corrected: "b", rationale: "c", status: "draft", card_id: null }},
+  ];
+  state.errorsError = "";
+  state.highlightedErrorId = "";
+
+  let resolveOlderList200;
+  fetchHandler = async (url) => {{
+    if (url.startsWith("/errors?")) {{
+      return await new Promise((resolve) => {{ resolveOlderList200 = resolve; }});
+    }}
+    if (url === "/errors/10") {{
+      return jsonResponse(
+        200,
+        '{{"id":10,"attempted":"wrong tense","corrected":"right tense",' +
+          '"rationale":"past simple","status":"approved","card_id":101}}'
+      );
+    }}
+    return jsonResponse(404, '{{"detail":"not found"}}');
+  }};
+
+  const pendingOlderLoad = actions.loadErrors();
+  assert.equal(typeof resolveOlderList200, "function");
+
+  await actions.focusError("10");
+  assert.equal(state.highlightedErrorId, "10");
+  assert.equal(state.errors.some((e) => e.id === "10"), true);
+
+  // Older GET /errors now resolves with 200 containing only ERR-99 (without ERR-10)
+  resolveOlderList200(
+    jsonResponse(
+      200,
+      '[{{"id":99,"attempted":"other","corrected":"other ok",' +
+        '"rationale":"r","status":"draft","card_id":null}}]'
+    )
+  );
+  await pendingOlderLoad;
+
+  assert.equal(
+    state.errors.some((e) => e.id === "10"),
+    true,
+    "stale 200 GET /errors without target must not overwrite state.errors"
+  );
+  assert.equal(state.errorsError, "");
+  assert.equal(state.highlightedErrorId, "10");
+  const highlightedAfter200 = mainEl
+    .querySelectorAll("[data-error-id]")
+    .find((el) => el.dataset.errorId === "10");
+  assert.ok(highlightedAfter200, "ERR-10 must remain rendered after stale 200 GET /errors");
+  assert.equal(highlightedAfter200.classList.contains("is-highlighted"), true);
 }}
 
 console.log("ALL_LINKBACK_JS_TESTS_PASSED");
