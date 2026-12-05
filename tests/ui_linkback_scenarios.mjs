@@ -1650,6 +1650,238 @@ scenario("#118.B beyond-cap card in dueIds returning 404 decrements uncapped and
 });
 
 /* ==========================================================================
+   Scenario 17 (#119.1): Moving cached card into beyond-cap deck removes it from source
+   ========================================================================== */
+scenario("#119.1 moving cached card into beyond-cap deck removes it from source cards, total, mastered, and due", async () => {
+  resetAllState();
+  state.view = "errors";
+
+  // Source deck id "50" > destination beyond-cap deck id "2" so Object.entries
+  // visits destination "2" before source "50".
+  const cachedSourceCard = {
+    id: "3001",
+    deck_id: "50",
+    front: "Moved mastered due card",
+    back: "Answer",
+    kind: "vocabulary",
+    due_date: state.todayKey,
+    repetitions: 3,
+    interval_days: 30,
+    ease_factor: 2.5,
+  };
+  state.decks = [{ id: "50", name: "Source Deck 50", description: "" }];
+  state.deckStats = {
+    "50": {
+      total: 1000,
+      due: 1,
+      mastered: 1,
+      cards: [cachedSourceCard],
+      dueIds: new Set(["3001"]),
+      cardsCapped: true,
+      dueCapped: false,
+    },
+  };
+
+  const movedCard = {
+    id: 3001,
+    deck_id: 2,
+    front: "Moved mastered due card",
+    back: "Answer",
+    kind: "vocabulary",
+    due_date: state.todayKey,
+    repetitions: 3,
+    interval_days: 30,
+    ease_factor: 2.5,
+  };
+
+  fetchHandler = async (url) => {
+    if (url === "/cards/3001") return jsonResponse(200, movedCard);
+    if (url === "/decks/2") return jsonResponse(200, { id: 2, name: "Beyond-cap Deck 2", description: "" });
+    if (url.startsWith("/decks/2/due")) return jsonResponse(200, makePageSlice([movedCard], url));
+    if (url.startsWith("/cards?deck_id=2")) return jsonResponse(200, makePageSlice([movedCard], url));
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  await actions.inspectLinkedCard("3001");
+
+  assert.equal(state.deckStats["50"].cards.some((c) => c.id === "3001"), false, "Source deck must no longer list moved card");
+  assert.equal(state.deckStats["50"].dueIds.has("3001"), false, "Source deck dueIds must no longer include moved card");
+  assert.equal(state.deckStats["50"].total, 999, "Source deck total must decrement");
+  assert.equal(state.deckStats["50"].mastered, 0, "Source deck mastered count must update");
+  assert.equal(state.deckStats["50"].due, 0, "Source deck due count must decrement");
+
+  assert.ok(state.decks.some((d) => d.id === "2"), "Beyond-cap destination deck must be added");
+  assert.equal(state.deckStats["2"].cards.some((c) => c.id === "3001"), true, "Destination deck must contain moved card");
+  assert.equal(state.deckStats["2"].total, 1);
+  assert.equal(state.deckStats["2"].mastered, 1);
+  assert.equal(state.deckStats["2"].due, 1);
+  assert.equal(modal.isOpen(), true);
+  assert.equal(byId.get("modal-title").textContent, "Beyond-cap Deck 2");
+
+  // Part B: Capped due queue on source deck refreshes /decks/{id}/due when moved to beyond-cap deck
+  resetAllState();
+  state.view = "errors";
+  const cappedSourceCard = {
+    id: "3002",
+    deck_id: "51",
+    front: "Moved from capped due source",
+    back: "Answer",
+    kind: "vocabulary",
+    due_date: state.todayKey,
+    repetitions: 3,
+    interval_days: 30,
+    ease_factor: 2.5,
+  };
+  state.decks = [{ id: "51", name: "Source Deck 51", description: "" }];
+  state.deckStats = {
+    "51": {
+      total: 1000,
+      due: 1000,
+      mastered: 1,
+      cards: [cappedSourceCard],
+      dueIds: new Set(["3002"]),
+      cardsCapped: true,
+      dueCapped: true,
+    },
+  };
+  const movedCard2 = {
+    id: 3002,
+    deck_id: 3,
+    front: "Moved from capped due source",
+    back: "Answer",
+    kind: "vocabulary",
+    due_date: state.todayKey,
+    repetitions: 3,
+    interval_days: 30,
+    ease_factor: 2.5,
+  };
+  const remainingDue51 = Array.from({ length: 999 }, (_, i) => ({
+    id: 5000 + i,
+    deck_id: 51,
+    front: `Q${i}`,
+    back: `A${i}`,
+    kind: "vocabulary",
+    due_date: state.todayKey,
+    repetitions: 0,
+    interval_days: 0,
+    ease_factor: 2.5,
+  }));
+  let due51Refreshes = 0;
+  fetchHandler = async (url) => {
+    if (url === "/cards/3002") return jsonResponse(200, movedCard2);
+    if (url === "/decks/3") return jsonResponse(200, { id: 3, name: "Beyond-cap Deck 3", description: "" });
+    if (url.startsWith("/decks/3/due")) return jsonResponse(200, makePageSlice([movedCard2], url));
+    if (url.startsWith("/cards?deck_id=3")) return jsonResponse(200, makePageSlice([movedCard2], url));
+    if (url.startsWith("/decks/51/due")) {
+      due51Refreshes += 1;
+      return jsonResponse(200, makePageSlice(remainingDue51, url));
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  await actions.inspectLinkedCard("3002");
+  await flushMicrotasks(15);
+  assert.equal(state.deckStats["51"].cards.some((c) => c.id === "3002"), false);
+  assert.equal(state.deckStats["51"].total, 999);
+  assert.equal(state.deckStats["51"].mastered, 0);
+  assert.ok(due51Refreshes > 0, "Capped due source deck must refresh /decks/51/due");
+  assert.equal(state.deckStats["51"].due, 999);
+  assert.equal(state.deckStats["51"].dueCapped, false);
+});
+
+/* ==========================================================================
+   Scenario 18 (#119.2): Delayed GET /errors/{id} never resurrects error omitted by uncapped reload
+   ========================================================================== */
+scenario("#119.2 delayed GET /errors/{id} after uncapped board reload omitting error does not pin or resurrect it", async () => {
+  resetAllState();
+  state.view = "errors";
+  state.errors = [];
+
+  const getErrDeferred = deferred();
+  fetchHandler = async (url) => {
+    if (url === "/errors/1776") return getErrDeferred.promise;
+    if (url.startsWith("/errors?")) {
+      return jsonResponse(200, [
+        { id: 1, attempted: "a", corrected: "b", rationale: "r", status: "draft", card_id: null },
+      ]);
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  // Start direct lookup before deletion in another session
+  const focusPromise = actions.focusError("1776");
+
+  // Complete (uncapped) board reload finishes while GET /errors/1776 is in flight and omits ERR-1776
+  await actions.loadErrors();
+
+  // Delayed GET /errors/1776 resolves with pre-deletion payload
+  getErrDeferred.resolve(
+    jsonResponse(200, {
+      id: 1776,
+      attempted: "deleted elsewhere",
+      corrected: "deleted elsewhere fixed",
+      rationale: "r",
+      status: "draft",
+      card_id: null,
+    })
+  );
+  await focusPromise;
+
+  assert.equal(state.errors.some((e) => e.id === "1776"), false, "Delayed GET /errors/1776 must NOT resurrect deleted error");
+  assert.equal(state.highlightedErrorId, "", "Highlight must be cleared when uncapped reload omitted error");
+  assert.ok(
+    getToastMessages().some((m) => m.includes("ERR-1776")),
+    "Expected missing-error toast for ERR-1776"
+  );
+
+  // Verify ERR-1776 was not pinned: a subsequent capped reload (ids 1..1000) must not re-add it
+  const thousandErrors = Array.from({ length: 1000 }, (_, i) => ({
+    id: i + 1,
+    attempted: `a${i + 1}`,
+    corrected: `c${i + 1}`,
+    rationale: "r",
+    status: "draft",
+    card_id: null,
+  }));
+  fetchHandler = async (url) => {
+    if (url.startsWith("/errors?")) return jsonResponse(200, makePageSlice(thousandErrors, url));
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+  await actions.loadErrors();
+  await flushMicrotasks();
+  assert.equal(state.errors.some((e) => e.id === "1776"), false, "Deleted error must NOT be pinned across later reloads");
+
+  // Part B: When the intervening reload was CAPPED (hasMore === true), beyond-cap lookup still pins & highlights
+  resetAllState();
+  state.view = "errors";
+  state.errors = [];
+  const getBeyondCapDeferred = deferred();
+  fetchHandler = async (url) => {
+    if (url === "/errors/1777") return getBeyondCapDeferred.promise;
+    if (url.startsWith("/errors?")) return jsonResponse(200, makePageSlice(thousandErrors, url));
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  const focusPromise2 = actions.focusError("1777");
+  await actions.loadErrors();
+  getBeyondCapDeferred.resolve(
+    jsonResponse(200, {
+      id: 1777,
+      attempted: "beyond cap",
+      corrected: "beyond cap fixed",
+      rationale: "r",
+      status: "approved",
+      card_id: 900,
+    })
+  );
+  await focusPromise2;
+
+  assert.equal(state.errors.some((e) => e.id === "1777"), true, "Capped reload must still allow pinning beyond-cap error");
+  assert.equal(state.highlightedErrorId, "1777");
+  assert.equal(getToastMessages().length, 0);
+});
+
+/* ==========================================================================
    Runner
    ========================================================================== */
 

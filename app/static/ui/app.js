@@ -420,6 +420,7 @@ let dataModeEpoch = 0;
 let studyRequestSeq = 0;
 let errorsListRequestSeq = 0;
 let errorsListApplySeq = 0;
+let errorsListHasMore = false;
 let focusErrorRequestSeq = 0;
 let pinnedFocusedError = null;
 let pinnedApplySeq = 0;
@@ -434,6 +435,7 @@ let deckDueRefreshSeq = new Map();
 function resetLinkbackTracking() {
   errorsListRequestSeq += 1;
   errorsListApplySeq += 1;
+  errorsListHasMore = false;
   focusErrorRequestSeq += 1;
   pinnedFocusedError = null;
   pinnedApplySeq += 1;
@@ -666,6 +668,7 @@ async function revalidatePinnedError(errorId, applySeqAtStart, revalSeq) {
 
 function applyErrorsList(items, { hasMore = false } = {}) {
   errorsListApplySeq += 1;
+  errorsListHasMore = Boolean(hasMore);
   pinnedRevalidateSeq += 1;
   const applySeq = errorsListApplySeq;
   const revalSeq = pinnedRevalidateSeq;
@@ -1235,6 +1238,19 @@ const actions = {
       // or pin stale text (#96).
       state.highlightedErrorId = existingInBoard.id;
       state.errorsMobileCol = existingInBoard.status || "draft";
+    } else if (listAppliedDuringFetch && !errorsListHasMore) {
+      // A complete (uncapped) board reload applied while getError was in flight
+      // and omitted targetId; treat it as deleted/not found so the stale lookup
+      // never pins or restores a row deleted in another session (#119).
+      if (state.highlightedErrorId === targetId) state.highlightedErrorId = "";
+      if (pinnedFocusedError && pinnedFocusedError.id === targetId) {
+        pinnedFocusedError = null;
+        pinnedApplySeq += 1;
+        pinnedRevalidateSeq += 1;
+      }
+      toast.show(`No se encontró ERR-${targetId} en los datos actuales.`, { tone: "error" });
+      renderIfView("errors");
+      return;
     } else if (
       pinnedApplySeq > pinnedSeqAtFetch &&
       pinnedFocusedError &&
@@ -1345,12 +1361,13 @@ const actions = {
         deck = deckRes.data;
         state.decks.push(deck);
       }
-      state.deckStats[deck.id] = freshStat;
-      const prevLoc = findCachedCardLocation(targetCardId);
-      if (prevLoc && prevLoc.deckId !== deck.id) {
-        removeCardFromDeckStats(prevLoc.deckId, targetCardId);
+      for (const otherDeckId of Object.keys(state.deckStats)) {
+        if (otherDeckId !== deck.id) {
+          removeCardFromDeckStats(otherDeckId, targetCardId);
+        }
       }
       reconcileRemovedCardDueIds(targetCardId, deck.id);
+      state.deckStats[deck.id] = freshStat;
       const inFresh = freshStat.cards.some((c) => c.id === card.id);
       upsertCardIntoDeckStats(deck.id, card, {
         isBeyondCap: Boolean(freshStat.cardsCapped || !inFresh),
