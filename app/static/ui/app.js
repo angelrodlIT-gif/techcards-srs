@@ -434,6 +434,7 @@ function resetLinkbackTrackers() {
 
 function upsertErrorInState(errorItem) {
   if (!errorItem) return;
+  pinnedRevalidateSeq += 1;
   const idx = state.errors.findIndex((e) => e.id === errorItem.id);
   if (idx >= 0) {
     state.errors[idx] = errorItem;
@@ -547,12 +548,16 @@ function upsertDeckInState(deck) {
   }
 }
 
-function recomputeDeckStatsEntry(cards, { capped = false } = {}) {
-  const due = cards.filter((c) => c.due_date && c.due_date <= state.todayKey).length;
+function isCardDue(card) {
+  return Boolean(card?.due_date && card.due_date <= state.todayKey);
+}
+
+function recomputeDeckStatsEntry(cards, { capped = false, due = null } = {}) {
+  const computedDue = cards.filter((c) => isCardDue(c)).length;
   const mastery = computeDeckMastery(cards);
   return {
     total: cards.length,
-    due,
+    due: typeof due === "number" ? Math.max(0, due) : computedDue,
     mastered: mastery.mastered,
     cards,
     capped: Boolean(capped),
@@ -563,20 +568,35 @@ function upsertCardInDeckStats(card, { markBeyondCap = false } = {}) {
   if (!card) return;
   for (const [dId, st] of Object.entries(state.deckStats)) {
     if (dId !== card.deck_id && Array.isArray(st.cards) && st.cards.some((c) => c.id === card.id)) {
+      const removed = st.cards.find((c) => c.id === card.id);
       const filtered = st.cards.filter((c) => c.id !== card.id);
-      state.deckStats[dId] = recomputeDeckStatsEntry(filtered, { capped: st.capped });
+      const due = st.capped
+        ? Math.max(0, (st.due || 0) - (isCardDue(removed) ? 1 : 0))
+        : null;
+      state.deckStats[dId] = recomputeDeckStatsEntry(filtered, { capped: st.capped, due });
     }
   }
   const current = state.deckStats[card.deck_id];
   const existingCards = Array.isArray(current?.cards) ? [...current.cards] : [];
   const idx = existingCards.findIndex((c) => c.id === card.id);
+  const prevCard = idx >= 0 ? existingCards[idx] : null;
   if (idx >= 0) {
     existingCards[idx] = card;
   } else {
     existingCards.push(card);
   }
   const capped = current ? Boolean(current.capped || markBeyondCap) : true;
-  state.deckStats[card.deck_id] = recomputeDeckStatsEntry(existingCards, { capped });
+  let due = null;
+  if (current?.capped) {
+    const baseDue = current.due || 0;
+    if (prevCard) {
+      const delta = (isCardDue(card) ? 1 : 0) - (isCardDue(prevCard) ? 1 : 0);
+      due = Math.max(0, baseDue + delta);
+    } else {
+      due = baseDue;
+    }
+  }
+  state.deckStats[card.deck_id] = recomputeDeckStatsEntry(existingCards, { capped, due });
   if (markBeyondCap) {
     beyondCapCardIds.add(card.id);
   }
@@ -586,8 +606,12 @@ function removeCardFromDeckStats(cardId) {
   beyondCapCardIds.delete(cardId);
   for (const [dId, st] of Object.entries(state.deckStats)) {
     if (Array.isArray(st.cards) && st.cards.some((c) => c.id === cardId)) {
+      const removed = st.cards.find((c) => c.id === cardId);
       const filtered = st.cards.filter((c) => c.id !== cardId);
-      state.deckStats[dId] = recomputeDeckStatsEntry(filtered, { capped: st.capped });
+      const due = st.capped
+        ? Math.max(0, (st.due || 0) - (isCardDue(removed) ? 1 : 0))
+        : null;
+      state.deckStats[dId] = recomputeDeckStatsEntry(filtered, { capped: st.capped, due });
     }
   }
 }
@@ -1571,6 +1595,7 @@ const actions = {
 
   async focusError(errorId) {
     if (!errorId) return;
+    const focusSeq = ++focusErrorRequestSeq;
     if (modal.isOpen()) {
       modal.close({ immediate: true });
     }
@@ -1606,7 +1631,6 @@ const actions = {
       return;
     }
 
-    const focusSeq = ++focusErrorRequestSeq;
     const openedEpoch = dataModeEpoch;
     const applySeqAtFetch = errorsListApplySeq;
     const startViewSeq = viewChangeSeq;
@@ -1636,8 +1660,11 @@ const actions = {
         state.errorsMobileCol = freshInList.status || "draft";
         render();
         scrollFocusedErrorIntoView(freshInList.id);
+        return;
       }
-      return;
+      if (!state.errorsHasMore) {
+        return;
+      }
     }
 
     if (deletedErrorIds.has(res.data.id)) {
@@ -2101,6 +2128,7 @@ const actions = {
             render();
             return;
           }
+          pinnedRevalidateSeq += 1;
           const res = await api.approveError(errorItem.id, payload);
           if (openedEpoch !== dataModeEpoch) return;
           if (!res.ok) {
@@ -2136,6 +2164,7 @@ const actions = {
             render();
             return;
           }
+          pinnedRevalidateSeq += 1;
           const res = await api.updateError(errorItem.id, payload);
           if (openedEpoch !== dataModeEpoch) return;
           if (!res.ok) {
@@ -2160,6 +2189,7 @@ const actions = {
       render();
       return;
     }
+    pinnedRevalidateSeq += 1;
     const res = await api.discardError(errorId);
     if (!res.ok) {
       toast.show(res.error, { tone: "error" });
@@ -2215,6 +2245,7 @@ const actions = {
                   render();
                   return;
                 }
+                pinnedRevalidateSeq += 1;
                 const res = await api.deleteError(err.id, delCard);
                 if (openedEpoch !== dataModeEpoch) return;
                 if (!res.ok) {
@@ -2222,10 +2253,10 @@ const actions = {
                   return;
                 }
                 deletedErrorIds.add(err.id);
+                pinnedRevalidateSeq += 1;
                 state.errors = state.errors.filter((e) => e.id !== err.id);
                 if (pinnedErrorId === err.id) {
                   pinnedErrorId = "";
-                  pinnedRevalidateSeq += 1;
                 }
                 if (state.focusedErrorId === err.id) {
                   state.focusedErrorId = "";

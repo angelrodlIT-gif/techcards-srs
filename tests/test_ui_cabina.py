@@ -1541,3 +1541,444 @@ assert.ok(
 );
 """
     )
+
+
+def test_ui_node_113_capped_reload_does_not_swallow_valid_linkback():
+    """#113.1: A capped post-mutation reload omitting ERR-1500 must not swallow GET /errors/1500."""
+    _run_ui_node_script(
+        r"""
+const deck1 = { id: 1, name: "Deck 1", description: "" };
+const studyCard = {
+  card_id: 1500,
+  deck_id: 1,
+  front: "Beyond cap card",
+  kind: "interview_phrase",
+  error_id: 1500,
+  due_date: "2026-01-01",
+  repetitions: 0,
+  interval_days: 0,
+  ease_factor: 2.5,
+};
+
+function makePage(offset) {
+  return Array.from({ length: 100 }, (_, i) => ({
+    id: offset + i + 1,
+    attempted: `Err ${offset + i + 1}`,
+    corrected: `Fix ${offset + i + 1}`,
+    rationale: "R",
+    status: "draft",
+    card_id: null,
+  }));
+}
+
+let listBatch = 0;
+const cappedReloadFirstPage = deferred();
+const slowGetError1500 = deferred();
+
+globalThis.fetch = async (path, opts = {}) => {
+  if (path === "/health") return jsonRes({ status: "ok" });
+  if (path.startsWith("/decks?offset=0")) return jsonRes([deck1]);
+  if (path.startsWith("/decks/1/due")) return jsonRes([]);
+  if (path.startsWith("/cards?deck_id=1")) return jsonRes([]);
+  if (path.startsWith("/errors?offset=")) {
+    const m = /offset=(\d+)/.exec(path);
+    const offset = Number(m[1]);
+    if (offset === 0) {
+      listBatch += 1;
+      if (listBatch === 2) return cappedReloadFirstPage.promise;
+    }
+    return jsonRes(makePage(offset));
+  }
+  if (path === "/errors/1/discard" && opts.method === "POST") {
+    return jsonRes({
+      id: 1,
+      attempted: "Err 1",
+      corrected: "Fix 1",
+      rationale: "R",
+      status: "discarded",
+      card_id: null,
+    });
+  }
+  if (path === "/errors/1500") return slowGetError1500.promise;
+  if (path.startsWith("/study/next")) return jsonRes(studyCard);
+  if (path === "/templates") return jsonRes([]);
+  if (path.startsWith("/sources?")) return jsonRes([]);
+  if (path.startsWith("/analytics/learning")) {
+    return jsonRes({ reviews: { recall: { numerator: 0, denominator: 0 } } });
+  }
+  return jsonRes({ detail: `Unexpected ${path}` }, 404);
+};
+
+await import(APP_URL);
+await flush(25);
+
+// Trigger a post-mutation reload (batch 2) that stays pending
+document.getElementById("nav-errors").click();
+await flush(5);
+const main = document.getElementById("main-content");
+findButtonByText(main.querySelector('[data-error-id="1"]'), "Descartar").click();
+await flush(5);
+
+// Navigate to study and click ERR-1500 while batch 2 reload is still pending
+document.getElementById("nav-study").click();
+await flush(5);
+findButtonByText(main, "ERR-1500").click();
+await flush(5);
+
+// Capped reload finishes BEFORE GET /errors/1500 returns (hasMore=true, omits 1500)
+cappedReloadFirstPage.resolve(jsonRes(makePage(0)));
+await flush(25);
+
+// Now GET /errors/1500 resolves
+slowGetError1500.resolve(
+  jsonRes({
+    id: 1500,
+    attempted: "Beyond cap attempted",
+    corrected: "Beyond cap corrected",
+    rationale: "R",
+    status: "approved",
+    card_id: 1500,
+  })
+);
+await flush();
+
+const card1500 = main.querySelector('[data-error-id="1500"]');
+assert.ok(card1500, "ERR-1500 must be rendered after capped reload omitted it");
+assert.equal(card1500.getAttribute("data-focused"), "true");
+assert.ok(card1500.textContent.includes("Beyond cap attempted"));
+"""
+    )
+
+
+def test_ui_node_113_cached_focus_supersedes_inflight_get_error():
+    """#113.2: Focusing a cached error must supersede an older in-flight GET /errors/{id}."""
+    _run_ui_node_script(
+        r"""
+const deck1 = { id: 1, name: "Deck 1", description: "" };
+const card10 = {
+  id: 10,
+  deck_id: 1,
+  front: "Cached card 10",
+  back: "Answer 10",
+  kind: "interview_phrase",
+  error_id: 1,
+  repetitions: 0,
+  interval_days: 0,
+  ease_factor: 2.5,
+  due_date: "2099-01-01",
+};
+const err1 = {
+  id: 1,
+  attempted: "Cached ERR-1",
+  corrected: "Fix 1",
+  rationale: "R",
+  status: "approved",
+  card_id: 10,
+};
+const studyCard = {
+  card_id: 1500,
+  deck_id: 1,
+  front: "Uncached card 1500",
+  kind: "interview_phrase",
+  error_id: 1500,
+  due_date: "2026-01-01",
+  repetitions: 0,
+  interval_days: 0,
+  ease_factor: 2.5,
+};
+
+const slowGetError1500 = deferred();
+
+globalThis.fetch = async (path, opts = {}) => {
+  if (path === "/health") return jsonRes({ status: "ok" });
+  if (path.startsWith("/decks?offset=0")) return jsonRes([deck1]);
+  if (path.startsWith("/decks/1/due")) return jsonRes([]);
+  if (path.startsWith("/cards?deck_id=1")) return jsonRes([card10]);
+  if (path.startsWith("/errors?offset=0")) return jsonRes([err1]);
+  if (path === "/errors/1500") return slowGetError1500.promise;
+  if (path.startsWith("/study/next")) return jsonRes(studyCard);
+  if (path === "/templates") return jsonRes([]);
+  if (path.startsWith("/sources?")) return jsonRes([]);
+  if (path.startsWith("/analytics/learning")) {
+    return jsonRes({ reviews: { recall: { numerator: 0, denominator: 0 } } });
+  }
+  return jsonRes({ detail: `Unexpected ${path}` }, 404);
+};
+
+await import(APP_URL);
+await flush();
+
+// Start async focusError(1500) from Study view
+document.getElementById("nav-study").click();
+await flush();
+const main = document.getElementById("main-content");
+findButtonByText(main, "ERR-1500").click();
+await flush(5);
+
+// While GET /errors/1500 is in-flight, open cached Tarjeta #10 from ERR-1 and focus cached ERR-1
+findButtonByText(main.querySelector('[data-error-id="1"]'), "Tarjeta #10").click();
+await flush(5);
+const modalBody = document.getElementById("modal-body");
+findButtonByText(modalBody, "ERR-1").click();
+await flush(5);
+
+assert.equal(
+  main.querySelector('[data-error-id="1"]').getAttribute("data-focused"),
+  "true",
+  "Cached ERR-1 should be focused"
+);
+
+// Now the older GET /errors/1500 resolves
+slowGetError1500.resolve(
+  jsonRes({
+    id: 1500,
+    attempted: "Late ERR-1500",
+    corrected: "Fix 1500",
+    rationale: "R",
+    status: "approved",
+    card_id: 1500,
+  })
+);
+await flush();
+
+assert.equal(
+  main.querySelector('[data-error-id="1"]').getAttribute("data-focused"),
+  "true",
+  "Older GET /errors/1500 must not steal focus from cached ERR-1"
+);
+assert.equal(
+  main.querySelector('[data-error-id="1500"]'),
+  null,
+  "Superseded GET /errors/1500 must not inject ERR-1500"
+);
+"""
+    )
+
+
+def test_ui_node_113_delayed_revalidate_cannot_undo_discard():
+    """#113.3: Delayed revalidatePinnedError must not revert a discarded pinned draft."""
+    _run_ui_node_script(
+        r"""
+const deck1 = { id: 1, name: "Deck 1", description: "" };
+const studyCard = {
+  card_id: 1500,
+  deck_id: 1,
+  front: "Beyond cap",
+  kind: "interview_phrase",
+  error_id: 1500,
+  due_date: "2026-01-01",
+  repetitions: 0,
+  interval_days: 0,
+  ease_factor: 2.5,
+};
+const err1500Draft = {
+  id: 1500,
+  attempted: "Draft beyond cap",
+  corrected: "Corrected",
+  rationale: "R",
+  status: "draft",
+  card_id: null,
+};
+
+function makePage(offset) {
+  return Array.from({ length: 100 }, (_, i) => ({
+    id: offset + i + 1,
+    attempted: `Err ${offset + i + 1}`,
+    corrected: `Fix ${offset + i + 1}`,
+    rationale: "R",
+    status: "draft",
+    card_id: null,
+  }));
+}
+
+let listBatch = 0;
+let getError1500Calls = 0;
+const delayedRevalidate = deferred();
+const postDiscardList = deferred();
+
+globalThis.fetch = async (path, opts = {}) => {
+  if (path === "/health") return jsonRes({ status: "ok" });
+  if (path.startsWith("/decks?offset=0")) return jsonRes([deck1]);
+  if (path.startsWith("/decks/1/due")) return jsonRes([]);
+  if (path.startsWith("/cards?deck_id=1")) return jsonRes([]);
+  if (path.startsWith("/errors?offset=")) {
+    const m = /offset=(\d+)/.exec(path);
+    const offset = Number(m[1]);
+    if (offset === 0) {
+      listBatch += 1;
+      if (listBatch === 3) return postDiscardList.promise;
+    }
+    return jsonRes(makePage(offset));
+  }
+  if (path === "/errors/1500") {
+    getError1500Calls += 1;
+    if (getError1500Calls === 1) return jsonRes(err1500Draft);
+    return delayedRevalidate.promise;
+  }
+  if (path === "/errors/1/discard" && opts.method === "POST") {
+    return jsonRes({
+      id: 1,
+      attempted: "Err 1",
+      corrected: "Fix 1",
+      rationale: "R",
+      status: "discarded",
+      card_id: null,
+    });
+  }
+  if (path === "/errors/1500/discard" && opts.method === "POST") {
+    return jsonRes({
+      ...err1500Draft,
+      status: "discarded",
+    });
+  }
+  if (path.startsWith("/study/next")) return jsonRes(studyCard);
+  if (path === "/templates") return jsonRes([]);
+  if (path.startsWith("/sources?")) return jsonRes([]);
+  if (path.startsWith("/analytics/learning")) {
+    return jsonRes({ reviews: { recall: { numerator: 0, denominator: 0 } } });
+  }
+  return jsonRes({ detail: `Unexpected ${path}` }, 404);
+};
+
+await import(APP_URL);
+await flush(25);
+
+// Pin ERR-1500 (draft) beyond cap
+document.getElementById("nav-study").click();
+await flush();
+const main = document.getElementById("main-content");
+findButtonByText(main, "ERR-1500").click();
+await flush();
+assert.equal(getError1500Calls, 1);
+
+// Discard ERR-1 -> triggers capped reload (batch 2) -> starts delayed revalidatePinnedError(1500)
+findButtonByText(main.querySelector('[data-error-id="1"]'), "Descartar").click();
+await flush(30);
+assert.equal(getError1500Calls, 2, "Capped reload should start revalidatePinnedError(1500)");
+
+// While revalidation is pending, discard ERR-1500; post-discard reload (batch 3) stays pending
+findButtonByText(main.querySelector('[data-error-id="1500"]'), "Descartar").click();
+await flush(5);
+
+// Now resolve the delayed revalidatePinnedError(1500) with stale draft status
+delayedRevalidate.resolve(jsonRes(err1500Draft));
+await flush();
+
+const card1500 = main.querySelector('[data-error-id="1500"]');
+assert.ok(card1500, "ERR-1500 should still be rendered");
+assert.equal(
+  findButtonByText(card1500, "Descartar"),
+  null,
+  "Delayed revalidatePinnedError must not restore draft Descartar button after discard"
+);
+assert.equal(
+  findButtonByText(card1500, "Aprobar"),
+  null,
+  "Delayed revalidatePinnedError must not restore draft Aprobar button after discard"
+);
+"""
+    )
+
+
+def test_ui_node_113_inspecting_card_preserves_capped_deck_due_count():
+    """#113.4: Inspecting a linked non-due card must not erase a capped deck's due count."""
+    _run_ui_node_script(
+        r"""
+const deck1 = { id: 1, name: "Deck 1", description: "" };
+const err88 = {
+  id: 88,
+  attempted: "Bad phrase",
+  corrected: "Good phrase",
+  rationale: "Rule",
+  status: "approved",
+  card_id: 1502,
+};
+const nonDueBeyondCapCard = {
+  id: 1502,
+  deck_id: 1,
+  front: "Beyond cap non-due card",
+  back: "Answer",
+  kind: "interview_phrase",
+  error_id: 88,
+  repetitions: 1,
+  interval_days: 6,
+  ease_factor: 2.5,
+  due_date: "2099-01-01",
+};
+const hiddenDueCard = {
+  id: 1501,
+  deck_id: 1,
+  front: "Beyond cap due card",
+  back: "Answer",
+  kind: "interview_phrase",
+  error_id: null,
+  repetitions: 0,
+  interval_days: 0,
+  ease_factor: 2.5,
+  due_date: "2020-01-01",
+};
+
+function makeNonDueCardsPage(offset) {
+  return Array.from({ length: 100 }, (_, i) => ({
+    id: offset + i + 1,
+    deck_id: 1,
+    front: `Card ${offset + i + 1}`,
+    back: `Back ${offset + i + 1}`,
+    kind: "interview_phrase",
+    error_id: null,
+    repetitions: 1,
+    interval_days: 10,
+    ease_factor: 2.5,
+    due_date: "2099-01-01",
+  }));
+}
+
+globalThis.fetch = async (path) => {
+  if (path === "/health") return jsonRes({ status: "ok" });
+  if (path.startsWith("/decks?offset=0")) return jsonRes([deck1]);
+  if (path.startsWith("/decks/1/due")) return jsonRes([hiddenDueCard]);
+  if (path.startsWith("/cards?deck_id=1")) {
+    const m = /offset=(\d+)/.exec(path);
+    const offset = m ? Number(m[1]) : 0;
+    return jsonRes(makeNonDueCardsPage(offset));
+  }
+  if (path === "/cards/1502") return jsonRes(nonDueBeyondCapCard);
+  if (path.startsWith("/errors?offset=0")) return jsonRes([err88]);
+  if (path === "/templates") return jsonRes([]);
+  if (path.startsWith("/sources?")) return jsonRes([]);
+  if (path.startsWith("/analytics/learning")) {
+    return jsonRes({ reviews: { recall: { numerator: 0, denominator: 0 } } });
+  }
+  return jsonRes({ detail: `Unexpected ${path}` }, 404);
+};
+
+await import(APP_URL);
+await flush(30);
+
+const main = document.getElementById("main-content");
+assert.equal(
+  main.querySelector(".hero-due-number").textContent.trim(),
+  "1",
+  "Dashboard should initially show 1 due card from /decks/1/due"
+);
+
+// Inspect non-due beyond-cap linked card #1502 from Errors view
+document.getElementById("nav-errors").click();
+await flush();
+findButtonByText(main, "Tarjeta #1502").click();
+await flush();
+assert.equal(document.getElementById("modal-backdrop").hidden, false);
+
+// Close modal and return to Dashboard
+document.getElementById("modal-close-btn").click();
+await flush();
+document.getElementById("nav-dashboard").click();
+await flush();
+
+assert.equal(
+  main.querySelector(".hero-due-number").textContent.trim(),
+  "1",
+  "Inspecting a non-due card in a capped deck must preserve due count from /decks/1/due"
+);
+"""
+    )
