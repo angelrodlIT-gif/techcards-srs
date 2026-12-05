@@ -1005,6 +1005,214 @@ const scenarios = {
     await flushMicrotasks();
     assert.equal(dom.main.querySelector('[data-error-id="20"]'), null);
   },
+
+  async issue_115_capped_reload_keeps_refocused_beyond_cap_error_pinned() {
+    const makeErrorBatch = (offset) =>
+      Array.from({ length: 100 }, (_, i) => {
+        const id = String(offset + i + 1);
+        return { id, attempted: `A${id}`, corrected: `C${id}`, rationale: "R", status: "draft", card_id: null };
+      });
+    const studyCard1500 = {
+      card_id: "1500",
+      deck_id: "1",
+      front: "F1500",
+      kind: "technical_term",
+      error_id: "1500",
+      due_date: "2026-12-05",
+      repetitions: 0,
+      interval_days: 0,
+      ease_factor: 2.5,
+    };
+    const err1500V1 = { id: "1500", attempted: "A1500", corrected: "Pinned v1", rationale: "R", status: "approved", card_id: "1500" };
+    const err1500V2 = { id: "1500", attempted: "A1500", corrected: "Refocused v2", rationale: "R", status: "approved", card_id: "1500" };
+    const err1500Stale = { id: "1500", attempted: "A1500", corrected: "Stale reval", rationale: "R", status: "approved", card_id: "1500" };
+
+    let reloadCycle = 0;
+    let err1500Calls = 0;
+    const cappedReload2Gate = createDeferred();
+    const refocusErr1500 = createDeferred();
+    const staleRevalidateErr1500 = createDeferred();
+
+    const dom = installDom(async (p, opts = {}) => {
+      if (p === "/health") return jsonResponse({ status: "ok" });
+      if (p.startsWith("/decks?")) return jsonResponse([{ id: "1", name: "Deck 1", description: "" }]);
+      if (p === "/decks/1/due?offset=0&limit=100") return jsonResponse([studyCard1500]);
+      if (p === "/cards?deck_id=1&offset=0&limit=100") return jsonResponse([]);
+      if (p.startsWith("/study/next")) return jsonResponse(studyCard1500);
+      if (p.startsWith("/errors?")) {
+        const m = p.match(/offset=(\d+)/);
+        const offset = m ? Number(m[1]) : 0;
+        if (offset === 0) reloadCycle += 1;
+        if (reloadCycle === 2 && offset === 0) await cappedReload2Gate.promise;
+        return jsonResponse(makeErrorBatch(offset));
+      }
+      if (p === "/errors/1500") {
+        err1500Calls += 1;
+        if (err1500Calls === 1) return jsonResponse(err1500V1);
+        if (err1500Calls === 2) return await refocusErr1500.promise;
+        if (err1500Calls === 3) return await staleRevalidateErr1500.promise;
+        return jsonResponse(err1500V2);
+      }
+      if (p === "/errors/1/discard" && opts.method === "POST") {
+        return jsonResponse({ id: "1", attempted: "A1", corrected: "C1", rationale: "R", status: "discarded", card_id: null });
+      }
+      if (p === "/errors/2/discard" && opts.method === "POST") {
+        return jsonResponse({ id: "2", attempted: "A2", corrected: "C2", rationale: "R", status: "discarded", card_id: null });
+      }
+      if (p === "/templates") return jsonResponse([]);
+      if (p.startsWith("/sources")) return jsonResponse([]);
+      if (p.startsWith("/analytics/learning")) return jsonResponse({ reviews: { recall: { denominator: 0 } } });
+      return jsonResponse({ detail: "Not found" }, 404);
+    });
+
+    await bootApp();
+    dom.byId.get("nav-study").click();
+    await flushMicrotasks();
+    findButtonByText(dom.main, "ERR-1500").click();
+    await flushMicrotasks();
+    assert.ok(dom.main.querySelector('[data-error-id="1500"]')?.classList.contains("error-card-highlighted"));
+
+    // Start capped reload #2 in the background
+    findButtonByText(dom.main.querySelector('[data-error-id="1"]'), "Descartar").click();
+    await flushMicrotasks(6);
+
+    // While reload #2 is in flight, follow the same beyond-cap ERR-1500 link
+    dom.byId.get("nav-study").click();
+    await flushMicrotasks();
+    findButtonByText(dom.main, "ERR-1500").click();
+    await flushMicrotasks(6);
+    assert.equal(err1500Calls, 2);
+
+    // Capped reload #2 finishes first, reinserting pinned snapshot and starting revalidatePinnedError (#3)
+    cappedReload2Gate.resolve();
+    await flushMicrotasks();
+    assert.equal(err1500Calls, 3);
+
+    // focusError's GET /errors/1500 (#2) finishes next -> must keep ERR-1500 pinned and invalidate #3
+    refocusErr1500.resolve(jsonResponse(err1500V2));
+    await flushMicrotasks();
+    let node = dom.main.querySelector('[data-error-id="1500"]');
+    assert.ok(node?.classList.contains("error-card-highlighted"));
+    assert.ok(node.textContent.includes("Refocused v2"));
+
+    // Older in-flight revalidatePinnedError (#3) finishes late -> must be ignored
+    staleRevalidateErr1500.resolve(jsonResponse(err1500Stale));
+    await flushMicrotasks();
+    node = dom.main.querySelector('[data-error-id="1500"]');
+    assert.ok(node?.textContent.includes("Refocused v2"));
+    assert.equal(node.textContent.includes("Stale reval"), false);
+
+    // Next capped reload (#3) must still preserve the highlighted ERR-1500
+    findButtonByText(dom.main.querySelector('[data-error-id="2"]'), "Descartar").click();
+    await flushMicrotasks();
+    node = dom.main.querySelector('[data-error-id="1500"]');
+    assert.ok(node?.classList.contains("error-card-highlighted"));
+    assert.ok(node.textContent.includes("Refocused v2"));
+  },
+
+  async issue_115_out_of_order_404_due_refresh_keeps_newer_count() {
+    const makeDueSlice = (offset, totalCount) => {
+      const remaining = Math.max(0, totalCount - offset);
+      const count = Math.min(100, remaining);
+      return Array.from({ length: count }, (_, i) => {
+        const id = String(offset + i + 1);
+        return {
+          id,
+          deck_id: "1",
+          front: `Due${id}`,
+          back: "B",
+          kind: "technical_term",
+          due_date: "2026-12-05",
+          repetitions: 0,
+        };
+      });
+    };
+
+    const err1500 = { id: "1500", attempted: "A1500", corrected: "C1500", rationale: "R", status: "approved", card_id: "1500" };
+    const err1501 = { id: "1501", attempted: "A1501", corrected: "C1501", rationale: "R", status: "approved", card_id: "1501" };
+    const card1500 = { id: "1500", deck_id: "1", front: "Beyond cap 1500", back: "B", kind: "technical_term", error_id: "1500", due_date: "2026-12-05", repetitions: 0 };
+    const card1501 = { id: "1501", deck_id: "1", front: "Beyond cap 1501", back: "B", kind: "technical_term", error_id: "1501", due_date: "2026-12-05", repetitions: 0 };
+
+    const deletedCards = new Set();
+    let dueRefreshStarts = 0;
+    let currentDueCount = 1000;
+    const olderDueRefreshGate = createDeferred();
+
+    const dom = installDom(async (p) => {
+      if (p === "/health") return jsonResponse({ status: "ok" });
+      if (p.startsWith("/decks?")) return jsonResponse([{ id: "1", name: "Capped Deck", description: "" }]);
+      if (p.startsWith("/decks/1/due?")) {
+        const m = p.match(/offset=(\d+)/);
+        const offset = m ? Number(m[1]) : 0;
+        if (offset === 0) {
+          dueRefreshStarts += 1;
+          if (dueRefreshStarts === 2) {
+            await olderDueRefreshGate.promise;
+            return jsonResponse(makeDueSlice(0, 999));
+          }
+          if (dueRefreshStarts === 3) {
+            currentDueCount = 998;
+          }
+        }
+        return jsonResponse(makeDueSlice(offset, currentDueCount));
+      }
+      if (p.startsWith("/cards?deck_id=1")) {
+        const m = p.match(/offset=(\d+)/);
+        return jsonResponse(makeDueSlice(m ? Number(m[1]) : 0, 1000));
+      }
+      if (p.startsWith("/errors?")) return jsonResponse([err1500, err1501]);
+      if (p === "/cards/1500") {
+        if (deletedCards.has("1500")) return jsonResponse({ detail: "Not found" }, 404);
+        return jsonResponse(card1500);
+      }
+      if (p === "/cards/1501") {
+        if (deletedCards.has("1501")) return jsonResponse({ detail: "Not found" }, 404);
+        return jsonResponse(card1501);
+      }
+      if (p === "/templates") return jsonResponse([]);
+      if (p.startsWith("/sources")) return jsonResponse([]);
+      if (p.startsWith("/analytics/learning")) return jsonResponse({ reviews: { recall: { denominator: 0 } } });
+      return jsonResponse({ detail: "Not found" }, 404);
+    });
+
+    await bootApp();
+    assert.equal(dom.navBadgeDue.textContent, "1,000");
+
+    dom.byId.get("nav-errors").click();
+    await flushMicrotasks();
+
+    // Load both beyond-cap cards into deck 1 stats
+    findButtonByText(dom.main.querySelector('[data-error-id="1500"]'), "Tarjeta #1500").click();
+    await flushMicrotasks();
+    dom.modalClose.click();
+    await flushMicrotasks();
+
+    findButtonByText(dom.main.querySelector('[data-error-id="1501"]'), "Tarjeta #1501").click();
+    await flushMicrotasks();
+    dom.modalClose.click();
+    await flushMicrotasks();
+
+    // Both cards are deleted on the server
+    deletedCards.add("1500");
+    deletedCards.add("1501");
+
+    // First 404 starts older due refresh (gated)
+    findButtonByText(dom.main.querySelector('[data-error-id="1500"]'), "Tarjeta #1500").click();
+    await flushMicrotasks(6);
+    assert.equal(dueRefreshStarts, 2);
+
+    // Second 404 starts newer due refresh -> returns 998 first
+    findButtonByText(dom.main.querySelector('[data-error-id="1501"]'), "Tarjeta #1501").click();
+    await flushMicrotasks();
+    assert.equal(dueRefreshStarts, 3);
+    assert.equal(dom.navBadgeDue.textContent, "998");
+
+    // Older due refresh now completes with 999 -> must NOT overwrite 998
+    currentDueCount = 999;
+    olderDueRefreshGate.resolve();
+    await flushMicrotasks();
+    assert.equal(dom.navBadgeDue.textContent, "998");
+  },
 };
 
 const name = process.argv[2];

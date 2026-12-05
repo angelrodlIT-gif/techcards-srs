@@ -126,6 +126,7 @@ def test_ui_has_no_external_cdns_and_preserves_mobile_and_id_safeguards(client):
         "pinnedRevalidateSeq",
         "deletedErrorIds",
         "beyondCapCardIds",
+        "deckDueRefreshSeq",
         "dueCapped",
         "study.reveal.card_id !== study.card.card_id",
     ):
@@ -302,6 +303,8 @@ UI_SCENARIOS_SCRIPT = REPO_ROOT / "tests" / "ui_linkback_scenarios.mjs"
         "issue_112_revalidate_invalidation_and_beyond_cap_card_404",
         "issue_112_delayed_revalidate_invalidated_by_discard",
         "issue_114_discard_races_and_capped_due_integrity",
+        "issue_115_capped_reload_keeps_refocused_beyond_cap_error_pinned",
+        "issue_115_out_of_order_404_due_refresh_keeps_newer_count",
     ],
 )
 def test_ui_card_error_linkback_and_race_regressions(scenario):

@@ -415,6 +415,14 @@ let pinnedFocusedError = null;
 const deletedErrorIds = new Set();
 const beyondCapErrorIds = new Set();
 const beyondCapCardIds = new Set();
+const deckDueRefreshSeq = new Map();
+
+function nextDeckDueRefreshSeq(deckId) {
+  const key = String(deckId);
+  const next = (deckDueRefreshSeq.get(key) || 0) + 1;
+  deckDueRefreshSeq.set(key, next);
+  return next;
+}
 
 function resetAsyncTracking() {
   dataModeEpoch += 1;
@@ -430,6 +438,7 @@ function resetAsyncTracking() {
   deletedErrorIds.clear();
   beyondCapErrorIds.clear();
   beyondCapCardIds.clear();
+  deckDueRefreshSeq.clear();
 }
 
 function escapeAttrValue(value) {
@@ -567,8 +576,16 @@ async function removeCardFromDeckStats(cardId, openedEpoch) {
   if (cappedDeckIdsToRefresh.length > 0 && !state.demoMode) {
     await Promise.all(
       cappedDeckIdsToRefresh.map(async (deckId) => {
+        const key = String(deckId);
+        const dueSeq = nextDeckDueRefreshSeq(key);
         const dueRes = await api.listDueCards(deckId);
-        if (state.demoMode || openedEpoch !== dataModeEpoch) return;
+        if (
+          state.demoMode ||
+          openedEpoch !== dataModeEpoch ||
+          deckDueRefreshSeq.get(key) !== dueSeq
+        ) {
+          return;
+        }
         if (dueRes.ok && state.deckStats[deckId]) {
           state.deckStats[deckId].due = dueRes.data.length;
           state.deckStats[deckId].dueCapped = Boolean(
@@ -582,9 +599,12 @@ async function removeCardFromDeckStats(cardId, openedEpoch) {
 
 async function refreshDeckStats(decks) {
   const epoch = dataModeEpoch;
+  const dueSeqs = new Map();
   const stats = {};
   await Promise.all(
     decks.map(async (deck) => {
+      const key = String(deck.id);
+      dueSeqs.set(key, nextDeckDueRefreshSeq(key));
       const [dueRes, cardsRes] = await Promise.all([
         api.listDueCards(deck.id),
         api.listCards(deck.id),
@@ -603,6 +623,14 @@ async function refreshDeckStats(decks) {
     })
   );
   if (state.demoMode || epoch !== dataModeEpoch) return;
+  for (const [deckId, st] of Object.entries(stats)) {
+    const key = String(deckId);
+    const existing = state.deckStats[deckId];
+    if (existing && deckDueRefreshSeq.get(key) !== dueSeqs.get(key)) {
+      st.due = existing.due;
+      st.dueCapped = existing.dueCapped;
+    }
+  }
   state.deckStats = stats;
   const canonicalCardIds = new Set();
   for (const st of Object.values(stats)) {
@@ -1146,7 +1174,9 @@ const actions = {
     }
 
     if (errorsListApplySeq > applySeqAtFetch) {
-      const newerInList = state.errors.find((e) => e.id === targetId);
+      const newerInList = !beyondCapErrorIds.has(targetId)
+        ? state.errors.find((e) => e.id === targetId)
+        : null;
       if (newerInList) {
         beyondCapErrorIds.delete(targetId);
         pinnedFocusedError = null;
@@ -1171,6 +1201,7 @@ const actions = {
     if (!inCanonicalList) {
       beyondCapErrorIds.add(fetched.id);
       pinnedFocusedError = { id: fetched.id, item: fetched };
+      pinnedRevalidateSeq += 1;
     }
     upsertErrorInState(fetched);
     activateError(fetched);
@@ -1259,6 +1290,8 @@ const actions = {
     }
 
     if (!state.deckStats[deckId]) {
+      const key = String(deckId);
+      const dueSeq = nextDeckDueRefreshSeq(key);
       const [dueRes, cardsRes] = await Promise.all([
         api.listDueCards(deckId),
         api.listCards(deckId),
@@ -1280,13 +1313,15 @@ const actions = {
         beyondCapCardIds.delete(card.id);
       }
       const mastery = computeDeckMastery(cards);
+      const existing = state.deckStats[deckId];
+      const keepExistingDue = Boolean(existing && deckDueRefreshSeq.get(key) !== dueSeq);
       state.deckStats[deckId] = {
         total: cards.length,
-        due,
+        due: keepExistingDue ? existing.due : due,
         mastered: mastery.mastered,
         cards,
         cardsCapped,
-        dueCapped,
+        dueCapped: keepExistingDue ? existing.dueCapped : dueCapped,
       };
     } else {
       const stats = state.deckStats[deckId];
