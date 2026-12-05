@@ -1,5 +1,6 @@
 """Tests for the main Cabina UI routes, static assets, security, and API study flow."""
 
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -96,7 +97,16 @@ def test_ui_has_no_external_cdns_and_preserves_mobile_and_id_safeguards(client):
     api_js = client.get("/ui/api.js").text
     assert "quoteLargeIdFields" in api_js
     assert "parseJsonPreservingIds" in api_js
-    for client_fn in ("updateDeck", "updateCard", "updateSource", "updateError", "studyAudio"):
+    for client_fn in (
+        "getDeck",
+        "getCard",
+        "getError",
+        "updateDeck",
+        "updateCard",
+        "updateSource",
+        "updateError",
+        "studyAudio",
+    ):
         assert client_fn in api_js
 
     app_js = client.get("/ui/app.js").text
@@ -105,6 +115,15 @@ def test_ui_has_no_external_cdns_and_preserves_mobile_and_id_safeguards(client):
         "openEditCardModal",
         "openEditSourceModal",
         "openEditErrorModal",
+        "focusError",
+        "inspectLinkedCard",
+        "errorsListApplySeq",
+        "pinnedApplySeq",
+        "pinnedRevalidateSeq",
+        "deletedErrorIds",
+        "beyondCapCardIds",
+        "deckDueRefreshSeq",
+        "dueCapped",
         "dataModeEpoch",
         "studyRequestSeq",
         "study.reveal.card_id !== study.card.card_id",
@@ -265,3 +284,61 @@ def test_ui_real_api_study_workflow(client):
 
     # Delete deck cleans up cleanly
     assert client.delete(f"/decks/{deck_id}").status_code == 204
+
+
+def test_ui_bidirectional_linkback_api_endpoints(client):
+    deck = client.post(
+        "/decks", json={"name": "Linkback Deck", "description": "Bidirectional card/error"}
+    ).json()
+    deck_id = deck["id"]
+
+    err = client.post(
+        "/errors",
+        json={
+            "attempted": "It depends of the lock.",
+            "corrected": "It depends on the lock.",
+            "rationale": "Use 'depends on'.",
+        },
+    ).json()
+    err_id = err["id"]
+
+    approved = client.post(f"/errors/{err_id}/approve", json={"deck_id": deck_id})
+    assert approved.status_code == 201
+    card_id = approved.json()["card"]["id"]
+
+    fetched_err = client.get(f"/errors/{err_id}")
+    assert fetched_err.status_code == 200
+    assert fetched_err.json()["card_id"] == card_id
+
+    fetched_card = client.get(f"/cards/{card_id}")
+    assert fetched_card.status_code == 200
+    assert fetched_card.json()["error_id"] == err_id
+    assert fetched_card.json()["deck_id"] == deck_id
+
+    fetched_deck = client.get(f"/decks/{deck_id}")
+    assert fetched_deck.status_code == 200
+    assert fetched_deck.json()["id"] == deck_id
+
+
+def test_ui_js_syntax_and_linkback_scenarios():
+    for js_file in sorted(UI_DIR.glob("*.js")):
+        res = subprocess.run(
+            ["node", "--check", str(js_file)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, f"node --check failed for {js_file.name}: {res.stderr}"
+
+    scenario_script = REPO_ROOT / "tests" / "ui_linkback_scenarios.mjs"
+    res = subprocess.run(
+        ["node", str(scenario_script)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"ui_linkback_scenarios.mjs failed:\n{res.stdout}\n{res.stderr}"
+    assert "PASS: #118.A" in res.stdout
+    assert "PASS: #118.B" in res.stdout
+    assert "All 16 UI link-back scenarios passed." in res.stdout
