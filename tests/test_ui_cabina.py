@@ -339,4 +339,4 @@ def test_ui_js_syntax_and_linkback_scenarios():
         check=False,
     )
     assert res.returncode == 0, f"ui_linkback_scenarios.mjs failed:\n{res.stdout}\n{res.stderr}"
-    assert "All 11 UI link-back scenarios passed." in res.stdout
+    assert "All 14 UI link-back scenarios passed." in res.stdout

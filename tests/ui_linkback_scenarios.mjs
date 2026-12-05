@@ -1074,7 +1074,7 @@ scenario("#116.3 moved beyond-cap due card updates uncapped and capped deck due 
     throw new Error(`Unexpected fetch: ${url}`);
   };
   await actions.inspectLinkedCard("7001");
-  assert.equal(state.deckStats["10"].due, 6); // 5 + newly cached due card
+  assert.equal(state.deckStats["10"].due, 5, "Beyond-cap due card already counted in uncapped due queue must not double-count");
   modal.close({ immediate: true });
 
   // Server moves card 7001 from Deck 10 to Deck 20
@@ -1097,7 +1097,7 @@ scenario("#116.3 moved beyond-cap due card updates uncapped and capped deck due 
   await actions.inspectLinkedCard("7001");
 
   assert.equal(state.deckStats["10"].cards.some((c) => c.id === "7001"), false);
-  assert.equal(state.deckStats["10"].due, 5, "Source uncapped deck due count must decrement");
+  assert.equal(state.deckStats["10"].due, 4, "Source uncapped deck due count must decrement");
   assert.equal(state.deckStats["20"].cards.some((c) => c.id === "7001"), true);
   assert.equal(state.deckStats["20"].due, 3, "Destination uncapped deck due count must increment");
   assert.equal(byId.get("modal-title").textContent, "Deck B");
@@ -1183,6 +1183,258 @@ scenario("#116.3 moved beyond-cap due card updates uncapped and capped deck due 
   assert.equal(state.deckStats["30"].dueCapped, false);
   assert.equal(state.deckStats["40"].due, 1000);
   assert.equal(state.deckStats["40"].dueCapped, true);
+});
+
+/* ==========================================================================
+   Scenario 12 (Sol #117 Finding 1): Beyond-cap due card never double-counts uncapped due queue
+   ========================================================================== */
+scenario("#117.1 inspecting beyond-cap due card never double-counts uncapped deck due count", async () => {
+  resetAllState();
+  state.view = "errors";
+
+  const thousandNonDueCards = Array.from({ length: 1000 }, (_, i) => ({
+    id: i + 1,
+    deck_id: 50,
+    front: `Non-due ${i + 1}`,
+    back: `Back ${i + 1}`,
+    kind: "vocabulary",
+    due_date: "2099-01-01",
+    repetitions: 3,
+    interval_days: 30,
+    ease_factor: 2.5,
+  }));
+  const beyondCapDueCard = {
+    id: 1050,
+    deck_id: 50,
+    front: "Beyond-cap due card",
+    back: "Answer",
+    kind: "vocabulary",
+    due_date: state.todayKey,
+    repetitions: 0,
+    interval_days: 0,
+    ease_factor: 2.5,
+  };
+
+  // Part A: Deck loaded via real refreshAll() -> fetchDeckStat() (has dueIds, cardsCapped=true, dueCapped=false, due=1)
+  fetchHandler = async (url) => {
+    if (url === "/health") return jsonResponse(200, { status: "ok" });
+    if (url.startsWith("/decks?")) return jsonResponse(200, makePageSlice([{ id: 50, name: "Big Deck", description: "" }], url));
+    if (url.startsWith("/decks/50/due")) return jsonResponse(200, makePageSlice([beyondCapDueCard], url));
+    if (url.startsWith("/cards?deck_id=50")) return jsonResponse(200, makePageSlice(thousandNonDueCards, url));
+    if (url.startsWith("/errors?")) return jsonResponse(200, []);
+    if (url.startsWith("/templates")) return jsonResponse(200, []);
+    if (url.startsWith("/sources?")) return jsonResponse(200, []);
+    if (url.startsWith("/analytics/learning")) {
+      return jsonResponse(200, { reviews: { total: 0 }, practice: {}, error_correction: {}, data_quality: {} });
+    }
+    if (url === "/cards/1050") return jsonResponse(200, beyondCapDueCard);
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  await actions.refreshAll();
+  assert.equal(state.deckStats["50"].cardsCapped, true);
+  assert.equal(state.deckStats["50"].dueCapped, false);
+  assert.equal(state.deckStats["50"].due, 1);
+  assert.equal(state.deckStats["50"].cards.some((c) => c.id === "1050"), false);
+
+  await actions.inspectLinkedCard("1050");
+  assert.equal(modal.isOpen(), true);
+  assert.equal(state.deckStats["50"].cards.some((c) => c.id === "1050"), true);
+  assert.equal(state.deckStats["50"].due, 1, "Uncapped due count must remain 1 (not double-counted to 2)");
+  assert.equal(byId.get("nav-badge-due").textContent, "1");
+  modal.close({ immediate: true });
+
+  // Part B: Synthetic deckStats without dueIds (cardsCapped=true, dueCapped=false, due=1)
+  resetAllState();
+  state.view = "errors";
+  state.decks = [{ id: "51", name: "Synthetic Capped Deck", description: "" }];
+  state.deckStats = {
+    "51": { total: 1000, due: 1, mastered: 0, cards: [], cardsCapped: true, dueCapped: false },
+  };
+  fetchHandler = async (url) => {
+    if (url === "/cards/1051") {
+      return jsonResponse(200, {
+        ...beyondCapDueCard,
+        id: 1051,
+        deck_id: 51,
+      });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+  await actions.inspectLinkedCard("1051");
+  assert.equal(state.deckStats["51"].due, 1, "Uncapped due count must remain 1 even without pre-populated dueIds");
+});
+
+/* ==========================================================================
+   Scenario 13 (Sol #117 Finding 2): Overlapping inspectLinkedCard never resurrects deleted card
+   ========================================================================== */
+scenario("#117.2 overlapping inspectLinkedCard delayed 200 never resurrects card deleted by newer 404", async () => {
+  resetAllState();
+  state.view = "errors";
+  state.decks = [{ id: "60", name: "Deck 60", description: "" }];
+  state.deckStats = {
+    "60": {
+      total: 1000,
+      due: 1,
+      mastered: 0,
+      cards: [
+        {
+          id: "9060",
+          deck_id: "60",
+          front: "Soon-deleted card",
+          back: "Back",
+          kind: "vocabulary",
+          due_date: state.todayKey,
+          repetitions: 0,
+          interval_days: 0,
+          ease_factor: 2.5,
+        },
+      ],
+      dueIds: new Set(["9060"]),
+      cardsCapped: true,
+      dueCapped: false,
+    },
+  };
+
+  const firstInspectDeferred = deferred();
+  let getCardCalls = 0;
+  fetchHandler = async (url) => {
+    if (url === "/cards/9060") {
+      getCardCalls += 1;
+      if (getCardCalls === 1) return firstInspectDeferred.promise;
+      return jsonResponse(404, { detail: "Card not found" });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  // Inspection #1 starts and is slow
+  const firstPromise = actions.inspectLinkedCard("9060");
+  // Inspection #2 starts after #1 and returns 404 first
+  await actions.inspectLinkedCard("9060");
+
+  assert.equal(state.deckStats["60"].cards.some((c) => c.id === "9060"), false, "404 must remove card from deck cache");
+  assert.equal(state.deckStats["60"].due, 0, "404 must decrement due count");
+  assert.equal(modal.isOpen(), false);
+
+  // Now Inspection #1's delayed 200 resolves -> must NOT resurrect card or open modal
+  firstInspectDeferred.resolve(
+    jsonResponse(200, {
+      id: 9060,
+      deck_id: 60,
+      front: "Soon-deleted card",
+      back: "Back",
+      kind: "vocabulary",
+      due_date: state.todayKey,
+      repetitions: 0,
+      interval_days: 0,
+      ease_factor: 2.5,
+    })
+  );
+  await firstPromise;
+
+  assert.equal(
+    state.deckStats["60"].cards.some((c) => c.id === "9060"),
+    false,
+    "Delayed 200 from older inspection must NOT resurrect deleted card in deck cache"
+  );
+  assert.equal(state.deckStats["60"].due, 0, "Delayed 200 must NOT re-increment due count");
+  assert.equal(modal.isOpen(), false, "Delayed 200 must NOT open inspector modal");
+});
+
+/* ==========================================================================
+   Scenario 14 (Sol #117 Finding 3): Older revalidatePinnedError never undoes discardError
+   ========================================================================== */
+scenario("#117.3 older revalidatePinnedError GET never reverts successful discardError when reload fails with 503", async () => {
+  resetAllState();
+  state.view = "errors";
+
+  const thousandErrors = Array.from({ length: 1000 }, (_, i) => ({
+    id: i + 1,
+    attempted: `a${i + 1}`,
+    corrected: `c${i + 1}`,
+    rationale: "r",
+    status: "draft",
+    card_id: null,
+  }));
+
+  let get1700Calls = 0;
+  const staleRevalDeferred = deferred();
+  const postDiscardReloadDeferred = deferred();
+
+  fetchHandler = async (url, opts) => {
+    if (url === "/errors/1700") {
+      get1700Calls += 1;
+      if (get1700Calls === 1) {
+        return jsonResponse(200, {
+          id: 1700,
+          attempted: "draft err",
+          corrected: "fixed err",
+          rationale: "r",
+          status: "draft",
+          card_id: null,
+        });
+      }
+      // Second GET /errors/1700 is revalidatePinnedError (slow, will return stale "draft")
+      return staleRevalDeferred.promise;
+    }
+    if (url === "/errors/1700/discard" && opts.method === "POST") {
+      return jsonResponse(200, {
+        id: 1700,
+        attempted: "draft err",
+        corrected: "fixed err",
+        rationale: "r",
+        status: "discarded",
+        card_id: null,
+      });
+    }
+    if (url.startsWith("/errors?")) {
+      if (get1700Calls < 2) {
+        return jsonResponse(200, makePageSlice(thousandErrors, url));
+      }
+      return postDiscardReloadDeferred.promise;
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  // Step 1: Pin beyond-cap ERR-1700 in draft, then trigger capped loadErrors -> starts revalidatePinnedError("1700")
+  await actions.focusError("1700");
+  await actions.loadErrors();
+  assert.equal(get1700Calls, 2, "Expected revalidatePinnedError GET to be in flight");
+
+  // Step 2: User discards ERR-1700 -> POST /errors/1700/discard succeeds (status: discarded),
+  // and post-mutation loadErrors() is now pending.
+  const discardPromise = actions.discardError("1700");
+  await flushMicrotasks(10);
+  assert.equal(
+    state.errors.find((e) => e.id === "1700")?.status,
+    "discarded",
+    "discardError must move row to discarded immediately"
+  );
+
+  // Step 3: Older revalidatePinnedError resolves with stale "draft" while post-mutation reload is still pending
+  staleRevalDeferred.resolve(
+    jsonResponse(200, {
+      id: 1700,
+      attempted: "draft err",
+      corrected: "fixed err",
+      rationale: "r",
+      status: "draft",
+      card_id: null,
+    })
+  );
+  await flushMicrotasks(10);
+
+  // Step 4: Post-mutation loadErrors() fails with 503
+  postDiscardReloadDeferred.resolve(jsonResponse(503, { detail: "Temporary outage" }));
+  await discardPromise;
+
+  const row = state.errors.find((e) => e.id === "1700");
+  assert.ok(row, "ERR-1700 must still be present on board");
+  assert.equal(
+    row.status,
+    "discarded",
+    "Older revalidatePinnedError must NOT revert discarded row back to draft"
+  );
 });
 
 /* ==========================================================================
