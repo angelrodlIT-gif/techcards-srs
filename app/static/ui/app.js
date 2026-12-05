@@ -375,6 +375,8 @@ function loadDemoDataset(variant = "demo") {
   dataModeEpoch += 1;
   studyRequestSeq += 1;
   errorsRequestSeq += 1;
+  lastCompletedErrorsListSeq = 0;
+  lastCompletedErrorsHasMore = false;
   focusErrorSeq += 1;
   pinnedError = null;
   deletedErrorIds.clear();
@@ -441,6 +443,8 @@ let heatmapSeq = 0;
 let dataModeEpoch = 0;
 let studyRequestSeq = 0;
 let errorsRequestSeq = 0;
+let lastCompletedErrorsListSeq = 0;
+let lastCompletedErrorsHasMore = false;
 let focusErrorSeq = 0;
 let pinnedError = null; // { item, listSeqAtFetch }
 const deletedErrorIds = new Set();
@@ -456,6 +460,10 @@ function upsertErrorItem(item) {
 }
 
 function applyErrorsList(items, { hasMore = false, listRequestSeq = 0 } = {}) {
+  if (listRequestSeq >= lastCompletedErrorsListSeq) {
+    lastCompletedErrorsListSeq = listRequestSeq;
+    lastCompletedErrorsHasMore = Boolean(hasMore);
+  }
   const nextErrors = (Array.isArray(items) ? items : []).filter(
     (e) => e && !deletedErrorIds.has(e.id)
   );
@@ -575,7 +583,7 @@ async function loadErrors() {
   if (res.ok) {
     applyErrorsList(res.data, { hasMore: res.hasMore, listRequestSeq: seq });
     state.errorsError = "";
-  } else if (pinnedError && seq <= pinnedError.listSeqAtFetch && state.errors.length > 0) {
+  } else if (state.errors.length > 0) {
     state.errorsError = "";
     toast.show(res.error, { tone: "error" });
   } else {
@@ -985,6 +993,8 @@ const actions = {
       dataModeEpoch += 1;
       studyRequestSeq += 1;
       errorsRequestSeq += 1;
+      lastCompletedErrorsListSeq = 0;
+      lastCompletedErrorsHasMore = false;
       focusErrorSeq += 1;
       pinnedError = null;
       deletedErrorIds.clear();
@@ -1455,6 +1465,7 @@ const actions = {
       return;
     }
 
+    const listSeqAtFetch = errorsRequestSeq;
     const res = await api.getError(errorId);
     if (
       fSeq !== focusErrorSeq ||
@@ -1471,15 +1482,30 @@ const actions = {
     }
 
     const fetched = res.data;
-    pinnedError = { item: fetched, listSeqAtFetch: errorsRequestSeq };
-    upsertErrorItem(fetched);
+    let target = fetched;
+    if (lastCompletedErrorsListSeq > listSeqAtFetch) {
+      const newerRow = state.errors.find((e) => e.id === fetched.id && !deletedErrorIds.has(e.id));
+      if (newerRow) {
+        target = newerRow;
+      } else if (!lastCompletedErrorsHasMore) {
+        toast.show(`No se encontró ERR-${errorId}.`, { tone: "error" });
+        return;
+      } else {
+        pinnedError = { item: fetched, listSeqAtFetch };
+        upsertErrorItem(fetched);
+      }
+    } else {
+      pinnedError = { item: fetched, listSeqAtFetch };
+      upsertErrorItem(fetched);
+    }
+
     state.errorsError = "";
-    state.highlightedErrorId = fetched.id;
-    state.errorsMobileCol = fetched.status || "draft";
+    state.highlightedErrorId = target.id;
+    state.errorsMobileCol = target.status || "draft";
     if (state.view === "study") clearStudyAudio();
     state.view = "errors";
     render();
-    scrollHighlightedIntoView(`[data-error-id="${escapeAttrValue(fetched.id)}"]`);
+    scrollHighlightedIntoView(`[data-error-id="${escapeAttrValue(target.id)}"]`);
   },
 
   async inspectLinkedCard(cardId) {
@@ -1547,7 +1573,21 @@ const actions = {
 
     const existingStats = state.deckStats[deckId];
     const cards = cardsRes.ok ? [...cardsRes.data] : [...(existingStats?.cards || [])];
-    if (!cards.some((c) => c.id === card.id)) {
+    const cardPresentInFreshList = cards.some((c) => c.id === card.id);
+    if (cardsRes.ok && !cardsRes.hasMore && !cardPresentInFreshList) {
+      const due = dueRes.ok ? dueRes.data.length : (existingStats?.due ?? 0);
+      const mastery = computeDeckMastery(cards);
+      state.deckStats[deckId] = {
+        total: cards.length,
+        due,
+        mastered: mastery.mastered,
+        cards,
+      };
+      updateChrome();
+      toast.show(`La tarjeta #${cardId} ya no existe.`, { tone: "error" });
+      return;
+    }
+    if (!cardPresentInFreshList) {
       cards.unshift(card);
     }
     const due = dueRes.ok

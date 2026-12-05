@@ -964,7 +964,7 @@ globalThis.fetch = async (url) => {
   if (path === "/health") return jsonResponse(200, { status: "ok" });
   if (path.startsWith("/decks?")) return jsonResponse(200, [deck1]);
   if (path.startsWith("/decks/1/due")) return jsonResponse(200, []);
-  if (path.startsWith("/cards?deck_id=1")) return jsonResponse(200, []);
+  if (path.startsWith("/cards?deck_id=1&")) return jsonResponse(200, []);
   if (path.startsWith("/errors?")) return jsonResponse(200, [err99]);
   if (path === "/templates") return jsonResponse(200, []);
   if (path.startsWith("/sources?")) return jsonResponse(200, []);
@@ -1349,4 +1349,300 @@ process.exit(0);
         "err1050PreservedAndHighlighted": True,
         "postDeleteReloadCount": 1,
         "err1050AfterDeleteReload": False,
+    }
+
+
+def test_ui_slow_get_error_does_not_overwrite_newer_board_row():
+    result = _run_ui_node_test(
+        r"""
+const { doc, byId } = createDomEnv();
+const deck = { id: 1, name: "Cloud Deck", description: "" };
+const err20Draft = {
+  id: 20,
+  attempted: "wrong 20",
+  corrected: "right 20",
+  rationale: "rule 20",
+  status: "draft",
+  card_id: null,
+};
+const err20Discarded = { ...err20Draft, status: "discarded" };
+const err10Old = {
+  id: 10,
+  attempted: "depends of DNS",
+  corrected: "old corrected text",
+  rationale: "old rule",
+  status: "approved",
+  card_id: 101,
+};
+const err10New = {
+  id: 10,
+  attempted: "depends of DNS",
+  corrected: "newer edited text",
+  rationale: "newer rule",
+  status: "approved",
+  card_id: 101,
+};
+
+let errorsListCalls = 0;
+const discardDeferred = deferred();
+const getError10Deferred = deferred();
+
+globalThis.fetch = async (url, opts = {}) => {
+  const path = String(url);
+  if (path === "/health") return jsonResponse(200, { status: "ok" });
+  if (path.startsWith("/decks?")) return jsonResponse(200, [deck]);
+  if (path.startsWith("/decks/1/due")) return jsonResponse(200, []);
+  if (path.startsWith("/cards?deck_id=1")) return jsonResponse(200, []);
+  if (path === "/templates") return jsonResponse(200, []);
+  if (path.startsWith("/sources?")) return jsonResponse(200, []);
+  if (path.startsWith("/analytics/learning")) {
+    return jsonResponse(200, { reviews: { recall: { denominator: 0 } }, practice: {} });
+  }
+  if (path.startsWith("/study/next")) {
+    return jsonResponse(200, {
+      card_id: 101,
+      deck_id: 1,
+      front: "Correct: depends of DNS",
+      kind: "interview_phrase",
+      source_label: "error:10",
+      error_id: 10,
+      due_date: "2026-01-01",
+      repetitions: 0,
+      interval_days: 0,
+      ease_factor: 2.5,
+    });
+  }
+  if (path === "/errors/20/discard" && opts.method === "POST") {
+    return discardDeferred.promise;
+  }
+  if (path === "/errors/10") {
+    return getError10Deferred.promise;
+  }
+  if (path.startsWith("/errors?")) {
+    errorsListCalls += 1;
+    if (errorsListCalls === 1) return jsonResponse(200, [err20Draft]);
+    return jsonResponse(200, [err20Discarded, err10New]);
+  }
+  throw new Error(`Unexpected fetch: ${path}`);
+};
+
+await bootApp(APP_JS_PATH);
+doc.querySelector('[data-view="errors"]').click();
+await flush();
+
+// 1. Start discarding ERR-20 (POST /errors/20/discard stays in flight)
+findButton(byId.get("main-content"), (b) => b.textContent.trim() === "Descartar").click();
+await flush(3);
+
+// 2. Jump to Study and click ERR-10 -> starts slow GET /errors/10 (not in cached board yet)
+doc.querySelector('[data-view="study"]').click();
+await flush();
+findButton(byId.get("main-content"), (b) => b.textContent.includes("ERR-10")).click();
+await flush(3);
+
+// 3. Discard finishes; newer loadErrors() returns err10New while GET /errors/10 is in flight
+discardDeferred.resolve(jsonResponse(200, err20Discarded));
+await flush();
+
+// 4. Slow GET /errors/10 resolves with stale err10Old -> must NOT overwrite err10New
+getError10Deferred.resolve(jsonResponse(200, err10Old));
+await flush();
+
+const err10Card = byId
+  .get("main-content")
+  .querySelector('.error-card-highlighted[data-error-id="10"]');
+const cardText = err10Card?.textContent || "";
+
+console.log(JSON.stringify({
+  highlighted: Boolean(err10Card),
+  hasNewText: cardText.includes("newer edited text"),
+  hasOldText: cardText.includes("old corrected text"),
+}));
+process.exit(0);
+"""
+    )
+    assert result == {
+        "highlighted": True,
+        "hasNewText": True,
+        "hasOldText": False,
+    }
+
+
+def test_ui_failed_background_reload_preserves_freshly_focused_cached_error():
+    result = _run_ui_node_test(
+        r"""
+const { doc, byId } = createDomEnv();
+const deck = { id: 1, name: "Cloud Deck", description: "" };
+const card101 = {
+  id: 101,
+  deck_id: 1,
+  front: "Correct: wrong 10",
+  back: "right 10",
+  kind: "interview_phrase",
+  error_id: 10,
+  repetitions: 0,
+  interval_days: 0,
+  ease_factor: 2.5,
+  due_date: "2026-01-01",
+};
+const err10 = {
+  id: 10,
+  attempted: "wrong 10",
+  corrected: "right 10",
+  rationale: "rule 10",
+  status: "approved",
+  card_id: 101,
+};
+const err20Draft = {
+  id: 20,
+  attempted: "wrong 20",
+  corrected: "right 20",
+  rationale: "rule 20",
+  status: "draft",
+  card_id: null,
+};
+const err20Discarded = { ...err20Draft, status: "discarded" };
+
+let errorsListCalls = 0;
+const postDiscardReloadDeferred = deferred();
+
+globalThis.fetch = async (url, opts = {}) => {
+  const path = String(url);
+  if (path === "/health") return jsonResponse(200, { status: "ok" });
+  if (path.startsWith("/decks?")) return jsonResponse(200, [deck]);
+  if (path.startsWith("/decks/1/due")) return jsonResponse(200, [card101]);
+  if (path.startsWith("/cards?deck_id=1")) return jsonResponse(200, [card101]);
+  if (path === "/templates") return jsonResponse(200, []);
+  if (path.startsWith("/sources?")) return jsonResponse(200, []);
+  if (path.startsWith("/analytics/learning")) {
+    return jsonResponse(200, { reviews: { recall: { denominator: 0 } }, practice: {} });
+  }
+  if (path === "/errors/20/discard" && opts.method === "POST") {
+    return jsonResponse(200, err20Discarded);
+  }
+  if (path.startsWith("/errors?")) {
+    errorsListCalls += 1;
+    if (errorsListCalls === 1) return jsonResponse(200, [err10, err20Draft]);
+    return postDiscardReloadDeferred.promise;
+  }
+  throw new Error(`Unexpected fetch: ${path}`);
+};
+
+await bootApp(APP_JS_PATH);
+doc.querySelector('[data-view="errors"]').click();
+await flush();
+
+// 1. Discard ERR-20 -> triggers pending background loadErrors()
+findButton(byId.get("main-content"), (b) => b.textContent.trim() === "Descartar").click();
+await flush(4);
+
+// 2. While reload is pending, open Deck Inspector and follow cached link to ERR-10
+findButton(byId.get("main-content"), (b) => b.textContent.includes("Tarjeta #101")).click();
+await flush(3);
+findButton(byId.get("modal-body"), (b) => b.textContent.includes("ERR-10")).click();
+await flush(3);
+
+// 3. Pending background loadErrors() fails -> must NOT hide board or focused ERR-10
+postDiscardReloadDeferred.resolve(jsonResponse(500, { detail: "db timeout" }));
+await flush();
+
+const hasErrorBox = Boolean(byId.get("main-content").querySelector(".inline-error-box"));
+const err10Highlighted = Boolean(
+  byId.get("main-content").querySelector('.error-card-highlighted[data-error-id="10"]')
+);
+const errorToasts = byId.get("toast-region").querySelectorAll(".toast-error").length;
+
+console.log(JSON.stringify({
+  hasErrorBox,
+  err10Highlighted,
+  errorToasts,
+}));
+process.exit(0);
+"""
+    )
+    assert result == {
+        "hasErrorBox": False,
+        "err10Highlighted": True,
+        "errorToasts": 1,
+    }
+
+
+def test_ui_inspect_linked_card_does_not_resurrect_deleted_card():
+    result = _run_ui_node_test(
+        r"""
+const { doc, byId } = createDomEnv();
+const deck = { id: 1, name: "Cloud Deck", description: "" };
+const err10 = {
+  id: 10,
+  attempted: "wrong 10",
+  corrected: "right 10",
+  rationale: "rule 10",
+  status: "approved",
+  card_id: 999,
+};
+const deletedCard999 = {
+  id: 999,
+  deck_id: 1,
+  front: "Deleted card front",
+  back: "Deleted card back",
+  kind: "interview_phrase",
+  error_id: 10,
+  repetitions: 0,
+  interval_days: 0,
+  ease_factor: 2.5,
+  due_date: "2026-01-01",
+};
+
+globalThis.fetch = async (url) => {
+  const path = String(url);
+  if (path === "/health") return jsonResponse(200, { status: "ok" });
+  if (path.startsWith("/decks?")) return jsonResponse(200, [deck]);
+  if (path.startsWith("/decks/1/due")) return jsonResponse(200, []);
+  if (path.startsWith("/cards?deck_id=1")) return jsonResponse(200, []);
+  if (path.startsWith("/errors?")) return jsonResponse(200, [err10]);
+  if (path === "/templates") return jsonResponse(200, []);
+  if (path.startsWith("/sources?")) return jsonResponse(200, []);
+  if (path.startsWith("/analytics/learning")) {
+    return jsonResponse(200, { reviews: { recall: { denominator: 0 } }, practice: {} });
+  }
+  if (path === "/cards/999") return jsonResponse(200, deletedCard999);
+  throw new Error(`Unexpected fetch: ${path}`);
+};
+
+await bootApp(APP_JS_PATH);
+doc.querySelector('[data-view="errors"]').click();
+await flush();
+
+// Click Tarjeta #999: GET /cards/999 succeeds, then complete GET /cards?deck_id=1 returns []
+findButton(byId.get("main-content"), (b) => b.textContent.includes("Tarjeta #999")).click();
+await flush();
+
+const modalHidden = byId.get("modal-backdrop").hidden;
+const errorToastText = Array.from(byId.get("toast-region").querySelectorAll(".toast-error"))
+  .map((el) => el.textContent)
+  .join(" | ");
+
+// Open Cloud Deck from Dashboard to confirm card 999 was NOT resurrected into state.deckStats
+doc.querySelector('[data-view="dashboard"]').click();
+await flush();
+const inspectBtn = findButton(byId.get("main-content"), (b) =>
+  b.textContent.trim() === "Tarjetas"
+);
+if (!inspectBtn) throw new Error("Missing Tarjetas button on Dashboard");
+inspectBtn.click();
+await flush();
+const card999Resurrected = Boolean(byId.get("modal-body").querySelector('[data-card-id="999"]'));
+
+console.log(JSON.stringify({
+  modalHidden,
+  hasMissingToast: errorToastText.includes("La tarjeta #999 ya no existe."),
+  card999Resurrected,
+}));
+process.exit(0);
+"""
+    )
+    assert result == {
+        "modalHidden": True,
+        "hasMissingToast": True,
+        "card999Resurrected": False,
     }
