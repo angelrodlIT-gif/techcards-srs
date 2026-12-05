@@ -86,6 +86,8 @@ const state = {
   errors: [],
   errorsLoading: false,
   errorsError: "",
+  errorsHasMore: false,
+  focusedErrorId: "",
 
   heatmap: {
     dateKeys: initialDateKeys,
@@ -344,6 +346,7 @@ function computeDemoDeckStats(data) {
 function loadDemoDataset(variant = "demo") {
   dataModeEpoch += 1;
   studyRequestSeq += 1;
+  resetLinkbackTrackers();
   modal.close({ immediate: true });
   clearStudyAudio();
 
@@ -405,6 +408,189 @@ function syncUrlDemoParam(mode) {
 let heatmapSeq = 0;
 let dataModeEpoch = 0;
 let studyRequestSeq = 0;
+let viewChangeSeq = 0;
+let linkedCardRequestSeq = 0;
+let errorsRequestSeq = 0;
+let errorsListApplySeq = 0;
+let focusErrorRequestSeq = 0;
+let pinnedRevalidateSeq = 0;
+let pinnedErrorId = "";
+const deletedErrorIds = new Set();
+const beyondCapCardIds = new Set();
+
+function resetLinkbackTrackers() {
+  viewChangeSeq += 1;
+  linkedCardRequestSeq += 1;
+  errorsRequestSeq += 1;
+  errorsListApplySeq += 1;
+  focusErrorRequestSeq += 1;
+  pinnedRevalidateSeq += 1;
+  pinnedErrorId = "";
+  deletedErrorIds.clear();
+  beyondCapCardIds.clear();
+  state.focusedErrorId = "";
+  state.errorsHasMore = false;
+}
+
+function upsertErrorInState(errorItem) {
+  if (!errorItem) return;
+  const idx = state.errors.findIndex((e) => e.id === errorItem.id);
+  if (idx >= 0) {
+    state.errors[idx] = errorItem;
+  } else {
+    state.errors.unshift(errorItem);
+  }
+}
+
+function scrollFocusedErrorIntoView(errorId) {
+  if (!errorId || !mainEl?.querySelector) return;
+  const escaped =
+    typeof CSS !== "undefined" && typeof CSS.escape === "function"
+      ? CSS.escape(errorId)
+      : String(errorId).replace(/["\\]/g, "\\$&");
+  const cardEl = mainEl.querySelector(`[data-error-id="${escaped}"]`);
+  if (cardEl && typeof cardEl.scrollIntoView === "function") {
+    cardEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+}
+
+async function revalidatePinnedError(errorId) {
+  if (!errorId || state.demoMode) return;
+  const revSeq = ++pinnedRevalidateSeq;
+  const openedEpoch = dataModeEpoch;
+  const applySeqAtFetch = errorsListApplySeq;
+
+  const res = await api.getError(errorId);
+  if (
+    revSeq !== pinnedRevalidateSeq ||
+    openedEpoch !== dataModeEpoch ||
+    state.demoMode ||
+    errorsListApplySeq !== applySeqAtFetch ||
+    pinnedErrorId !== errorId ||
+    deletedErrorIds.has(errorId)
+  ) {
+    return;
+  }
+
+  if (res.status === 404) {
+    deletedErrorIds.add(errorId);
+    pinnedErrorId = "";
+    state.errors = state.errors.filter((e) => e.id !== errorId);
+    if (state.focusedErrorId === errorId) {
+      state.focusedErrorId = "";
+    }
+    renderIfView("errors");
+    return;
+  }
+
+  if (!res.ok || !res.data) return;
+
+  upsertErrorInState(res.data);
+  if (state.focusedErrorId === errorId && res.data.status) {
+    state.errorsMobileCol = res.data.status;
+  }
+  renderIfView("errors");
+}
+
+function applyErrorsList(items, { hasMore = false } = {}) {
+  errorsListApplySeq += 1;
+  pinnedRevalidateSeq += 1;
+  state.errorsError = "";
+  state.errorsHasMore = Boolean(hasMore);
+
+  const nextErrors = Array.isArray(items) ? [...items] : [];
+  let shouldRevalidatePinned = "";
+
+  if (pinnedErrorId) {
+    if (deletedErrorIds.has(pinnedErrorId)) {
+      if (state.focusedErrorId === pinnedErrorId) state.focusedErrorId = "";
+      pinnedErrorId = "";
+    } else if (nextErrors.some((e) => e.id === pinnedErrorId)) {
+      pinnedErrorId = "";
+    } else if (state.errorsHasMore) {
+      const prevPinned = state.errors.find((e) => e.id === pinnedErrorId);
+      if (prevPinned) {
+        nextErrors.push(prevPinned);
+        shouldRevalidatePinned = pinnedErrorId;
+      } else {
+        if (state.focusedErrorId === pinnedErrorId) state.focusedErrorId = "";
+        pinnedErrorId = "";
+      }
+    } else {
+      if (state.focusedErrorId === pinnedErrorId) state.focusedErrorId = "";
+      pinnedErrorId = "";
+    }
+  }
+
+  if (state.focusedErrorId && !nextErrors.some((e) => e.id === state.focusedErrorId)) {
+    state.focusedErrorId = "";
+  }
+
+  state.errors = nextErrors;
+  if (state.focusedErrorId) {
+    const focused = state.errors.find((e) => e.id === state.focusedErrorId);
+    if (focused?.status) state.errorsMobileCol = focused.status;
+  }
+
+  if (shouldRevalidatePinned) {
+    revalidatePinnedError(shouldRevalidatePinned);
+  }
+}
+
+function upsertDeckInState(deck) {
+  if (!deck) return;
+  const idx = state.decks.findIndex((d) => d.id === deck.id);
+  if (idx >= 0) {
+    state.decks[idx] = deck;
+  } else {
+    state.decks.push(deck);
+  }
+}
+
+function recomputeDeckStatsEntry(cards, { capped = false } = {}) {
+  const due = cards.filter((c) => c.due_date && c.due_date <= state.todayKey).length;
+  const mastery = computeDeckMastery(cards);
+  return {
+    total: cards.length,
+    due,
+    mastered: mastery.mastered,
+    cards,
+    capped: Boolean(capped),
+  };
+}
+
+function upsertCardInDeckStats(card, { markBeyondCap = false } = {}) {
+  if (!card) return;
+  for (const [dId, st] of Object.entries(state.deckStats)) {
+    if (dId !== card.deck_id && Array.isArray(st.cards) && st.cards.some((c) => c.id === card.id)) {
+      const filtered = st.cards.filter((c) => c.id !== card.id);
+      state.deckStats[dId] = recomputeDeckStatsEntry(filtered, { capped: st.capped });
+    }
+  }
+  const current = state.deckStats[card.deck_id];
+  const existingCards = Array.isArray(current?.cards) ? [...current.cards] : [];
+  const idx = existingCards.findIndex((c) => c.id === card.id);
+  if (idx >= 0) {
+    existingCards[idx] = card;
+  } else {
+    existingCards.push(card);
+  }
+  const capped = current ? Boolean(current.capped || markBeyondCap) : true;
+  state.deckStats[card.deck_id] = recomputeDeckStatsEntry(existingCards, { capped });
+  if (markBeyondCap) {
+    beyondCapCardIds.add(card.id);
+  }
+}
+
+function removeCardFromDeckStats(cardId) {
+  beyondCapCardIds.delete(cardId);
+  for (const [dId, st] of Object.entries(state.deckStats)) {
+    if (Array.isArray(st.cards) && st.cards.some((c) => c.id === cardId)) {
+      const filtered = st.cards.filter((c) => c.id !== cardId);
+      state.deckStats[dId] = recomputeDeckStatsEntry(filtered, { capped: st.capped });
+    }
+  }
+}
 
 async function refreshDeckStats(decks) {
   const stats = {};
@@ -417,11 +603,18 @@ async function refreshDeckStats(decks) {
       const cards = cardsRes.ok ? cardsRes.data : [];
       const due = dueRes.ok ? dueRes.data.length : 0;
       const mastery = computeDeckMastery(cards);
+      const capped = Boolean(cardsRes.ok && cardsRes.hasMore);
+      if (!capped) {
+        for (const c of cards) {
+          beyondCapCardIds.delete(c.id);
+        }
+      }
       stats[deck.id] = {
         total: cards.length,
         due,
         mastered: mastery.mastered,
         cards,
+        capped,
       };
     })
   );
@@ -485,14 +678,16 @@ async function loadSources() {
 
 async function loadErrors() {
   if (state.demoMode) return;
+  const seq = ++errorsRequestSeq;
+  const openedEpoch = dataModeEpoch;
   state.errorsLoading = true;
   state.errorsError = "";
   renderIfView("errors");
   const res = await api.listErrors();
-  if (state.demoMode) return;
+  if (seq !== errorsRequestSeq || openedEpoch !== dataModeEpoch || state.demoMode) return;
   state.errorsLoading = false;
   if (res.ok) {
-    state.errors = res.data;
+    applyErrorsList(res.data, { hasMore: res.hasMore });
   } else {
     state.errorsError = res.error;
   }
@@ -528,6 +723,7 @@ async function refreshAll() {
   }
 
   const refreshEpoch = dataModeEpoch;
+  const errSeq = ++errorsRequestSeq;
   state.loadError = "";
   const [healthRes, decksRes, errorsRes, templatesRes, sourcesRes] = await Promise.all([
     api.health(),
@@ -565,7 +761,13 @@ async function refreshAll() {
     state.loadError = decksRes.error;
   }
 
-  if (errorsRes.ok) state.errors = errorsRes.data;
+  if (errSeq === errorsRequestSeq) {
+    if (errorsRes.ok) {
+      applyErrorsList(errorsRes.data, { hasMore: errorsRes.hasMore });
+    } else {
+      state.errorsError = errorsRes.error;
+    }
+  }
   if (templatesRes.ok) state.templates = Array.isArray(templatesRes.data) ? templatesRes.data : [];
   if (sourcesRes.ok) state.sources = sourcesRes.data;
 
@@ -836,6 +1038,12 @@ const actions = {
     if (state.view === "study" && view !== "study") {
       clearStudyAudio();
     }
+    if (state.view !== view) {
+      viewChangeSeq += 1;
+      if (state.view === "errors" && view !== "errors") {
+        state.focusedErrorId = "";
+      }
+    }
     state.view = view;
     if (opts.tab) state.createTab = opts.tab;
     render();
@@ -888,6 +1096,7 @@ const actions = {
     } else {
       dataModeEpoch += 1;
       studyRequestSeq += 1;
+      resetLinkbackTrackers();
       modal.close({ immediate: true });
       clearStudyAudio();
       state.demoMode = false;
@@ -950,6 +1159,12 @@ const actions = {
 
   async startStudy(deckId, { keepFilters = false } = {}) {
     const resolvedDeckId = deckId || state.decks[0]?.id || "";
+    if (state.view !== "study") {
+      viewChangeSeq += 1;
+      if (state.view === "errors") {
+        state.focusedErrorId = "";
+      }
+    }
     state.view = "study";
     state.selectedDeckId = resolvedDeckId;
     state.study = {
@@ -1275,6 +1490,10 @@ const actions = {
           if (openedEpoch !== dataModeEpoch) return;
           actions.openEditCardModal(deckId, card);
         },
+        onFocusError: (errorId) => {
+          if (openedEpoch !== dataModeEpoch) return;
+          actions.focusError(errorId);
+        },
         onDeleteCard: async (cardId) => {
           if (openedEpoch !== dataModeEpoch) return;
           if (state.demoMode) {
@@ -1301,16 +1520,21 @@ const actions = {
     });
   },
 
-  openEditCardModal(returnDeckId, card) {
+  openEditCardModal(returnDeckId, card, { returnToInspector = true } = {}) {
     const openedEpoch = dataModeEpoch;
     modal.open({
       title: `Editar tarjeta #${card.id}`,
       content: buildEditCardModalContent({
         card,
         decks: state.decks,
+        onFocusError: (errorId) => {
+          if (openedEpoch !== dataModeEpoch) return;
+          actions.focusError(errorId);
+        },
         onCancel: () => {
           if (openedEpoch !== dataModeEpoch) return;
-          actions.openDeckInspector(returnDeckId);
+          if (returnToInspector) actions.openDeckInspector(returnDeckId);
+          else modal.close();
         },
         onSubmit: async (payload) => {
           if (openedEpoch !== dataModeEpoch) return;
@@ -1319,10 +1543,12 @@ const actions = {
             if (target) Object.assign(target, payload);
             state.deckStats = computeDemoDeckStats(state.demoData);
             toast.show("Tarjeta actualizada en memoria (Datos demo).", { tone: "success" });
-            actions.openDeckInspector(payload.deck_id || returnDeckId);
+            if (returnToInspector) actions.openDeckInspector(payload.deck_id || returnDeckId);
+            else modal.close();
             render();
             return;
           }
+          const wasBeyondCap = beyondCapCardIds.has(card.id);
           const res = await api.updateCard(card.id, payload);
           if (openedEpoch !== dataModeEpoch) return;
           if (!res.ok) {
@@ -1332,11 +1558,185 @@ const actions = {
           toast.show("Tarjeta actualizada.", { tone: "success" });
           await refreshDeckStats(state.decks);
           if (openedEpoch !== dataModeEpoch) return;
-          actions.openDeckInspector(res.data.deck_id || returnDeckId);
+          if (wasBeyondCap && res.data) {
+            upsertCardInDeckStats(res.data, { markBeyondCap: true });
+          }
+          if (returnToInspector) actions.openDeckInspector(res.data.deck_id || returnDeckId);
+          else modal.close();
           render();
         },
       }),
     });
+  },
+
+  async focusError(errorId) {
+    if (!errorId) return;
+    if (modal.isOpen()) {
+      modal.close({ immediate: true });
+    }
+    if (state.view === "study") {
+      clearStudyAudio();
+    }
+    if (state.view !== "errors") {
+      viewChangeSeq += 1;
+      state.view = "errors";
+    }
+
+    if (state.demoMode) {
+      const target = state.errors.find((e) => e.id === errorId);
+      if (!target) {
+        toast.show(`No se encontró ERR-${errorId} en Datos demo.`, { tone: "error" });
+        render();
+        return;
+      }
+      state.focusedErrorId = target.id;
+      state.errorsMobileCol = target.status || "draft";
+      render();
+      scrollFocusedErrorIntoView(target.id);
+      return;
+    }
+
+    const existing = state.errors.find((e) => e.id === errorId);
+    if (existing) {
+      state.errorsError = "";
+      state.focusedErrorId = existing.id;
+      state.errorsMobileCol = existing.status || "draft";
+      render();
+      scrollFocusedErrorIntoView(existing.id);
+      return;
+    }
+
+    const focusSeq = ++focusErrorRequestSeq;
+    const openedEpoch = dataModeEpoch;
+    const applySeqAtFetch = errorsListApplySeq;
+    const startViewSeq = viewChangeSeq;
+    render();
+
+    const res = await api.getError(errorId);
+    if (
+      focusSeq !== focusErrorRequestSeq ||
+      openedEpoch !== dataModeEpoch ||
+      state.demoMode ||
+      viewChangeSeq !== startViewSeq ||
+      state.view !== "errors"
+    ) {
+      return;
+    }
+
+    if (!res.ok || !res.data) {
+      toast.show(res.error || `No se encontró ERR-${errorId}.`, { tone: "error" });
+      return;
+    }
+
+    if (errorsListApplySeq > applySeqAtFetch) {
+      const freshInList = state.errors.find((e) => e.id === errorId);
+      if (freshInList) {
+        state.errorsError = "";
+        state.focusedErrorId = freshInList.id;
+        state.errorsMobileCol = freshInList.status || "draft";
+        render();
+        scrollFocusedErrorIntoView(freshInList.id);
+      }
+      return;
+    }
+
+    if (deletedErrorIds.has(res.data.id)) {
+      return;
+    }
+
+    state.errorsError = "";
+    upsertErrorInState(res.data);
+    pinnedErrorId = res.data.id;
+    pinnedRevalidateSeq += 1;
+    state.focusedErrorId = res.data.id;
+    state.errorsMobileCol = res.data.status || "draft";
+    render();
+    scrollFocusedErrorIntoView(res.data.id);
+  },
+
+  async inspectLinkedCard(cardId) {
+    if (!cardId) return;
+
+    if (state.demoMode) {
+      const target = state.demoData?.cards?.find((c) => c.id === cardId);
+      if (!target) {
+        toast.show(`No se encontró la tarjeta #${cardId} en Datos demo.`, { tone: "error" });
+        return;
+      }
+      actions.openEditCardModal(target.deck_id, target, { returnToInspector: false });
+      return;
+    }
+
+    let cachedCard = null;
+    let cachedDeckStats = null;
+    for (const st of Object.values(state.deckStats)) {
+      const found = (st.cards || []).find((c) => c.id === cardId);
+      if (found) {
+        cachedCard = found;
+        cachedDeckStats = st;
+        break;
+      }
+    }
+
+    const deckKnown = cachedCard ? state.decks.some((d) => d.id === cachedCard.deck_id) : false;
+    const needsFetch =
+      !cachedCard ||
+      !deckKnown ||
+      beyondCapCardIds.has(cardId) ||
+      Boolean(cachedDeckStats?.capped);
+
+    if (!needsFetch) {
+      actions.openEditCardModal(cachedCard.deck_id, cachedCard, { returnToInspector: false });
+      return;
+    }
+
+    const reqSeq = ++linkedCardRequestSeq;
+    const openedEpoch = dataModeEpoch;
+    const startView = state.view;
+    const startViewSeq = viewChangeSeq;
+    const startModalSeq = modal.getOpenSeq();
+
+    const isStillValid = () =>
+      reqSeq === linkedCardRequestSeq &&
+      openedEpoch === dataModeEpoch &&
+      !state.demoMode &&
+      state.view === startView &&
+      viewChangeSeq === startViewSeq &&
+      modal.getOpenSeq() === startModalSeq &&
+      !modal.isOpen();
+
+    const cardRes = await api.getCard(cardId);
+    if (!isStillValid()) return;
+
+    if (!cardRes.ok || !cardRes.data) {
+      if (cardRes.status === 404) {
+        removeCardFromDeckStats(cardId);
+        updateChrome();
+      }
+      toast.show(cardRes.error || `No se encontró la tarjeta #${cardId}.`, { tone: "error" });
+      return;
+    }
+
+    const card = cardRes.data;
+    let markBeyondCap =
+      !cachedCard ||
+      beyondCapCardIds.has(card.id) ||
+      Boolean(state.deckStats[card.deck_id]?.capped);
+
+    if (!state.decks.some((d) => d.id === card.deck_id)) {
+      const deckRes = await api.getDeck(card.deck_id);
+      if (!isStillValid()) return;
+      if (!deckRes.ok || !deckRes.data) {
+        toast.show(deckRes.error || `No se encontró el mazo #${card.deck_id}.`, { tone: "error" });
+        return;
+      }
+      upsertDeckInState(deckRes.data);
+      markBeyondCap = true;
+    }
+
+    upsertCardInDeckStats(card, { markBeyondCap });
+    updateChrome();
+    actions.openEditCardModal(card.deck_id, card, { returnToInspector: false });
   },
 
   // Create cards & templates
@@ -1709,6 +2109,7 @@ const actions = {
             return;
           }
           modal.close();
+          if (res.data?.error) upsertErrorInState(res.data.error);
           toast.show(`Error aprobado → Tarjeta #${res.data.card.id} creada.`, { tone: "success" });
           await Promise.all([loadErrors(), refreshDeckStats(state.decks)]);
           render();
@@ -1743,6 +2144,7 @@ const actions = {
             return;
           }
           modal.close();
+          if (res.data) upsertErrorInState(res.data);
           toast.show("Error actualizado.", { tone: "success" });
           await loadErrors();
         },
@@ -1764,6 +2166,7 @@ const actions = {
       if (res.status === 409) await loadErrors();
       return;
     }
+    if (res.data) upsertErrorInState(res.data);
     toast.show("Error descartado.");
     await loadErrors();
   },
@@ -1817,6 +2220,18 @@ const actions = {
                 if (!res.ok) {
                   toast.show(res.error, { tone: "error" });
                   return;
+                }
+                deletedErrorIds.add(err.id);
+                state.errors = state.errors.filter((e) => e.id !== err.id);
+                if (pinnedErrorId === err.id) {
+                  pinnedErrorId = "";
+                  pinnedRevalidateSeq += 1;
+                }
+                if (state.focusedErrorId === err.id) {
+                  state.focusedErrorId = "";
+                }
+                if (delCard && err.card_id) {
+                  removeCardFromDeckStats(err.card_id);
                 }
                 modal.close();
                 toast.show("Error eliminado.", { tone: "success" });
