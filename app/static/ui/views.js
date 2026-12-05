@@ -572,7 +572,18 @@ export function renderStudyView(ctx) {
               })
             : null,
           card.error_id
-            ? h("span", { className: "kind-chip kind-chip-warn", textContent: "Remediación" })
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  className: "kind-chip kind-chip-warn kind-chip-link mono",
+                  "aria-label": `Ver error ERR-${card.error_id} en el tablero de errores`,
+                  title: `Ir a ERR-${card.error_id} en el tablero de errores`,
+                  onClick: () => actions.focusError(card.error_id),
+                },
+                `Remediación · ERR-${card.error_id}`,
+                createIcon("external", 11)
+              )
             : null
         ),
         h("span", {
@@ -1518,7 +1529,7 @@ export function renderErrorsView(ctx) {
     )
   );
 
-  if (state.errorsLoading) {
+  if (state.errorsLoading && state.errors.length === 0) {
     return h(
       "div",
       { className: "studio-stack", "aria-busy": "true" },
@@ -1533,18 +1544,17 @@ export function renderErrorsView(ctx) {
     );
   }
 
-  if (state.errorsError) {
-    return h(
-      "div",
-      { className: "studio-stack" },
-      header,
-      h(
+  const errorBanner = state.errorsError
+    ? h(
         "div",
         { className: "inline-error-box", role: "alert" },
         h("span", { textContent: state.errorsError }),
         h("button", { type: "button", className: "btn btn-secondary btn-sm", onClick: actions.loadErrors }, "Reintentar")
       )
-    );
+    : null;
+
+  if (state.errorsError && state.errors.length === 0) {
+    return h("div", { className: "studio-stack" }, header, errorBanner);
   }
 
   const columns = [
@@ -1609,7 +1619,13 @@ export function renderErrorsView(ctx) {
               ...col.items.map((err) =>
                 h(
                   "article",
-                  { className: "error-card" },
+                  {
+                    className:
+                      state.highlightedErrorId && state.highlightedErrorId === err.id
+                        ? "error-card error-card-highlighted"
+                        : "error-card",
+                    dataset: { errorId: err.id },
+                  },
                   h(
                     "div",
                     { className: "error-diff" },
@@ -1622,7 +1638,18 @@ export function renderErrorsView(ctx) {
                     { className: "error-card-meta" },
                     h("span", { className: "mono", textContent: `ERR-${err.id}` }),
                     err.card_id
-                      ? h("span", { className: "kind-chip kind-chip-success mono", textContent: `Tarjeta #${err.card_id}` })
+                      ? h(
+                          "button",
+                          {
+                            type: "button",
+                            className: "kind-chip kind-chip-success kind-chip-link mono",
+                            "aria-label": `Inspeccionar tarjeta #${err.card_id}`,
+                            title: `Abrir tarjeta #${err.card_id} en el inspector del mazo`,
+                            onClick: () => actions.inspectLinkedCard(err.card_id),
+                          },
+                          `Tarjeta #${err.card_id}`,
+                          createIcon("external", 11)
+                        )
                       : null
                   ),
                   h(
@@ -1682,7 +1709,14 @@ export function renderErrorsView(ctx) {
     )
   );
 
-  return h("div", { className: "studio-stack" }, header, mobileTabs, board);
+  return h(
+    "div",
+    { className: "studio-stack", "aria-busy": state.errorsLoading ? "true" : null },
+    header,
+    errorBanner,
+    mobileTabs,
+    board
+  );
 }
 
 /* ==========================================================================
@@ -2003,15 +2037,18 @@ export function buildDeckInspectorContent({
   deck,
   cards,
   stats,
+  highlightCardId = "",
   onStudy,
   onEditDeck,
   onDeleteDeck,
   onEditCard,
   onDeleteCard,
+  onFocusError = null,
   onClose,
 }) {
   const PAGE_SIZE = 40;
-  let visibleCount = PAGE_SIZE;
+  const highlightIdx = highlightCardId ? cards.findIndex((c) => c.id === highlightCardId) : -1;
+  let visibleCount = highlightIdx >= PAGE_SIZE ? highlightIdx + 1 : PAGE_SIZE;
 
   const listWrap = h("div", { className: "card-preview-list" });
   const loadMoreWrap = h("div", { className: "form-actions", style: "justify-content:center;margin-top:12px;" });
@@ -2032,10 +2069,16 @@ export function buildDeckInspectorContent({
 
     const slice = cards.slice(0, visibleCount);
     slice.forEach((card) => {
+      const isHighlighted = Boolean(highlightCardId && card.id === highlightCardId);
       listWrap.append(
         h(
           "article",
-          { className: "card-preview-item" },
+          {
+            className: isHighlighted
+              ? "card-preview-item card-preview-item-highlighted"
+              : "card-preview-item",
+            dataset: { cardId: card.id },
+          },
           h(
             "div",
             { className: "card-preview-head" },
@@ -2043,6 +2086,23 @@ export function buildDeckInspectorContent({
               "div",
               { style: "display:flex;flex-wrap:wrap;gap:6px;align-items:center;" },
               h("span", { className: "kind-chip kind-chip-accent", textContent: kindLabel(card.kind) }),
+              card.error_id
+                ? h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "kind-chip kind-chip-warn kind-chip-link mono",
+                      "aria-label": `Ver error ERR-${card.error_id} en el tablero de errores`,
+                      title: `Ir a ERR-${card.error_id} en el tablero de errores`,
+                      onClick: () => {
+                        onClose();
+                        if (onFocusError) onFocusError(card.error_id);
+                      },
+                    },
+                    `ERR-${card.error_id}`,
+                    createIcon("external", 11)
+                  )
+                : null,
               h("span", {
                 className: "muted tabular",
                 style: "font-size:12px",
