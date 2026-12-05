@@ -23,12 +23,16 @@ jobs:
       DATABASE_URL: postgresql+psycopg://techcards:ci-only-password@localhost:5435/techcards_test
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - uses: astral-sh/setup-uv@v6
         with:
           version: "0.13.9"
           python-version: "3.12"
           enable-cache: true
       - run: uv sync --frozen
+      - run: node --check app/static/ui/*.js
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - name: SQLite tests

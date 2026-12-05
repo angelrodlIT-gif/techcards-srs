@@ -1,5 +1,7 @@
 """Tests for the main Cabina UI routes, static assets, security, and API study flow."""
 
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -96,7 +98,16 @@ def test_ui_has_no_external_cdns_and_preserves_mobile_and_id_safeguards(client):
     api_js = client.get("/ui/api.js").text
     assert "quoteLargeIdFields" in api_js
     assert "parseJsonPreservingIds" in api_js
-    for client_fn in ("updateDeck", "updateCard", "updateSource", "updateError", "studyAudio"):
+    for client_fn in (
+        "getDeck",
+        "getCard",
+        "getError",
+        "updateDeck",
+        "updateCard",
+        "updateSource",
+        "updateError",
+        "studyAudio",
+    ):
         assert client_fn in api_js
 
     app_js = client.get("/ui/app.js").text
@@ -105,8 +116,17 @@ def test_ui_has_no_external_cdns_and_preserves_mobile_and_id_safeguards(client):
         "openEditCardModal",
         "openEditSourceModal",
         "openEditErrorModal",
+        "focusError",
+        "inspectLinkedCard",
+        "applyErrorsList",
+        "revalidatePinnedError",
         "dataModeEpoch",
         "studyRequestSeq",
+        "errorsListApplySeq",
+        "pinnedRevalidateSeq",
+        "deletedErrorIds",
+        "beyondCapCardIds",
+        "dueCapped",
         "study.reveal.card_id !== study.card.card_id",
     ):
         assert handler in app_js
@@ -265,3 +285,37 @@ def test_ui_real_api_study_workflow(client):
 
     # Delete deck cleans up cleanly
     assert client.delete(f"/decks/{deck_id}").status_code == 204
+
+
+UI_SCENARIOS_SCRIPT = REPO_ROOT / "tests" / "ui_linkback_scenarios.mjs"
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "issue_90_bidirectional_and_modal_and_deck_cap",
+        "issue_90_stale_errors_error_fallback",
+        "issue_92_cached_focus_preserves_reload_and_ordering",
+        "issue_94_beyond_cap_preserved_without_resurrection",
+        "issue_96_in_flight_reload_wins_over_slow_get_error",
+        "issue_96_capped_reload_finishing_first_still_pins_beyond_cap",
+        "issue_112_revalidate_invalidation_and_beyond_cap_card_404",
+        "issue_112_delayed_revalidate_invalidated_by_discard",
+        "issue_114_discard_races_and_capped_due_integrity",
+    ],
+)
+def test_ui_card_error_linkback_and_race_regressions(scenario):
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "node is required to execute UI linkback regression tests"
+    proc = subprocess.run(
+        [node_bin, str(UI_SCENARIOS_SCRIPT), scenario],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"UI scenario {scenario!r} failed (rc={proc.returncode}):\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
