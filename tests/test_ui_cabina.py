@@ -1,5 +1,7 @@
 """Tests for the main Cabina UI routes, static assets, security, and API study flow."""
 
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -96,7 +98,16 @@ def test_ui_has_no_external_cdns_and_preserves_mobile_and_id_safeguards(client):
     api_js = client.get("/ui/api.js").text
     assert "quoteLargeIdFields" in api_js
     assert "parseJsonPreservingIds" in api_js
-    for client_fn in ("updateDeck", "updateCard", "updateSource", "updateError", "studyAudio"):
+    for client_fn in (
+        "getDeck",
+        "getCard",
+        "getError",
+        "updateDeck",
+        "updateCard",
+        "updateSource",
+        "updateError",
+        "studyAudio",
+    ):
         assert client_fn in api_js
 
     app_js = client.get("/ui/app.js").text
@@ -105,6 +116,11 @@ def test_ui_has_no_external_cdns_and_preserves_mobile_and_id_safeguards(client):
         "openEditCardModal",
         "openEditSourceModal",
         "openEditErrorModal",
+        "focusError",
+        "inspectLinkedCard",
+        "uiInteractionSeq",
+        "errorsRequestSeq",
+        "errorsListApplySeq",
         "dataModeEpoch",
         "studyRequestSeq",
         "study.reveal.card_id !== study.card.card_id",
@@ -265,3 +281,1213 @@ def test_ui_real_api_study_workflow(client):
 
     # Delete deck cleans up cleanly
     assert client.delete(f"/decks/{deck_id}").status_code == 204
+
+
+_NODE_DOM_HARNESS = r"""
+import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+
+class FakeNode {
+  constructor() {
+    this.childNodes = [];
+    this.parentNode = null;
+  }
+  remove() {
+    if (!this.parentNode) return;
+    const idx = this.parentNode.childNodes.indexOf(this);
+    if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
+    this.parentNode = null;
+  }
+  contains(other) {
+    if (this === other) return true;
+    for (const child of this.childNodes) {
+      if (child.contains && child.contains(other)) return true;
+    }
+    return false;
+  }
+}
+
+class FakeTextNode extends FakeNode {
+  constructor(text) {
+    super();
+    this._text = String(text);
+  }
+  get textContent() {
+    return this._text;
+  }
+  set textContent(val) {
+    this._text = String(val);
+  }
+}
+
+function camelToKebab(name) {
+  return name.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
+}
+
+function kebabToCamel(name) {
+  return name.replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+}
+
+function matchesSimpleSelector(el, sel) {
+  if (!(el instanceof FakeElement)) return false;
+  let remaining = sel.trim();
+  if (!remaining) return false;
+
+  const tagMatch = remaining.match(/^[a-zA-Z0-9_-]+/);
+  if (tagMatch) {
+    if (el.tagName.toLowerCase() !== tagMatch[0].toLowerCase()) return false;
+    remaining = remaining.slice(tagMatch[0].length);
+  }
+
+  while (remaining.length > 0) {
+    if (remaining.startsWith("#")) {
+      const m = remaining.match(/^#([a-zA-Z0-9_-]+)/);
+      if (!m || el.id !== m[1]) return false;
+      remaining = remaining.slice(m[0].length);
+    } else if (remaining.startsWith(".")) {
+      const m = remaining.match(/^\.([a-zA-Z0-9_-]+)/);
+      if (!m || !el.classList.contains(m[1])) return false;
+      remaining = remaining.slice(m[0].length);
+    } else if (remaining.startsWith("[")) {
+      const m = remaining.match(/^\[([a-zA-Z0-9_-]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\]/);
+      if (!m) return false;
+      const attrName = m[1];
+      const expected = m[2] ?? m[3] ?? m[4];
+      const actual = el.getAttribute(attrName);
+      if (actual === null) return false;
+      if (expected !== undefined && actual !== expected) return false;
+      remaining = remaining.slice(m[0].length);
+    } else if (remaining.startsWith(":not(")) {
+      const end = remaining.indexOf(")");
+      if (end < 0) return false;
+      const inner = remaining.slice(5, end);
+      if (matchesSimpleSelector(el, inner)) return false;
+      remaining = remaining.slice(end + 1);
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+function splitSelectorTokens(selectorPart) {
+  const tokens = [];
+  let cur = "";
+  let bracketDepth = 0;
+  let quote = "";
+  for (const ch of selectorPart.trim()) {
+    if (quote) {
+      cur += ch;
+      if (ch === quote) quote = "";
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur += ch;
+    } else if (ch === "[") {
+      bracketDepth += 1;
+      cur += ch;
+    } else if (ch === "]") {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      cur += ch;
+    } else if (/\s/.test(ch) && bracketDepth === 0) {
+      if (cur) {
+        tokens.push(cur);
+        cur = "";
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+function matchesSelectorList(el, selector) {
+  return selector.split(",").some((part) => {
+    const tokens = splitSelectorTokens(part);
+    if (tokens.length === 0) return false;
+    if (!matchesSimpleSelector(el, tokens[tokens.length - 1])) return false;
+    let cur = el.parentNode;
+    for (let i = tokens.length - 2; i >= 0; i -= 1) {
+      let matched = false;
+      while (cur) {
+        if (matchesSimpleSelector(cur, tokens[i])) {
+          matched = true;
+          cur = cur.parentNode;
+          break;
+        }
+        cur = cur.parentNode;
+      }
+      if (!matched) return false;
+    }
+    return true;
+  });
+}
+
+class FakeElement extends FakeNode {
+  constructor(tag) {
+    super();
+    this.tagName = String(tag).toUpperCase();
+    this.attrs = new Map();
+    this.listeners = new Map();
+    this._classes = new Set();
+    this.hidden = false;
+    this.disabled = false;
+    this.checked = false;
+    this.selected = false;
+    this.required = false;
+    this.readOnly = false;
+    this.value = "";
+    this.offsetParent = {};
+    this.scrollIntoViewCalls = 0;
+
+    this.classList = {
+      add: (...cls) => {
+        for (const c of cls) if (c) this._classes.add(c);
+      },
+      remove: (...cls) => {
+        for (const c of cls) this._classes.delete(c);
+      },
+      toggle: (c, force) => {
+        if (force === undefined) {
+          if (this._classes.has(c)) this._classes.delete(c);
+          else this._classes.add(c);
+        } else if (force) {
+          this._classes.add(c);
+        } else {
+          this._classes.delete(c);
+        }
+      },
+      contains: (c) => this._classes.has(c),
+    };
+
+    const el = this;
+    this.dataset = new Proxy(
+      {},
+      {
+        get(_, prop) {
+          if (typeof prop !== "string") return undefined;
+          const v = el.attrs.get(`data-${camelToKebab(prop)}`);
+          return v === undefined ? undefined : v;
+        },
+        set(_, prop, val) {
+          if (typeof prop !== "string") return false;
+          el.attrs.set(`data-${camelToKebab(prop)}`, String(val));
+          return true;
+        },
+      }
+    );
+  }
+
+  get id() {
+    return this.attrs.get("id") || "";
+  }
+  set id(val) {
+    this.attrs.set("id", String(val));
+  }
+
+  get className() {
+    return Array.from(this._classes).join(" ");
+  }
+  set className(val) {
+    this._classes = new Set(String(val || "").split(/\s+/).filter(Boolean));
+  }
+
+  get textContent() {
+    return this.childNodes.map((c) => c.textContent).join("");
+  }
+  set textContent(val) {
+    const empty = val === "" || val === null || val === undefined;
+    this.replaceChildren(empty ? [] : [new FakeTextNode(val)]);
+  }
+
+  setAttribute(name, value) {
+    const str = String(value);
+    if (name === "class") {
+      this.className = str;
+    } else if (name === "disabled") {
+      this.disabled = true;
+    } else if (name === "hidden") {
+      this.hidden = true;
+    } else {
+      this.attrs.set(name, str);
+    }
+  }
+
+  getAttribute(name) {
+    if (name === "class") return this.className;
+    if (name === "disabled") return this.disabled ? "" : null;
+    if (name === "hidden") return this.hidden ? "" : null;
+    return this.attrs.has(name) ? this.attrs.get(name) : null;
+  }
+
+  removeAttribute(name) {
+    if (name === "disabled") this.disabled = false;
+    else if (name === "hidden") this.hidden = false;
+    this.attrs.delete(name);
+  }
+
+  append(...nodes) {
+    for (const n of nodes) {
+      if (n === null || n === undefined) continue;
+      const child = n instanceof FakeNode ? n : new FakeTextNode(n);
+      if (child.parentNode) child.remove();
+      child.parentNode = this;
+      this.childNodes.push(child);
+    }
+  }
+
+  replaceChildren(...nodes) {
+    for (const old of this.childNodes) old.parentNode = null;
+    this.childNodes = [];
+    for (const n of nodes.flat()) {
+      this.append(n);
+    }
+  }
+
+  addEventListener(type, fn) {
+    const key = String(type).toLowerCase();
+    if (!this.listeners.has(key)) this.listeners.set(key, []);
+    this.listeners.get(key).push(fn);
+  }
+
+  dispatchEvent(event) {
+    const key = String(event.type).toLowerCase();
+    const list = this.listeners.get(key) || [];
+    event.target = event.target || this;
+    event.currentTarget = this;
+    for (const fn of [...list]) {
+      fn(event);
+    }
+  }
+
+  click() {
+    if (this.disabled) return;
+    this.dispatchEvent({
+      type: "click",
+      preventDefault() {},
+      stopPropagation() {},
+    });
+  }
+
+  focus() {
+    globalThis.document.activeElement = this;
+  }
+
+  scrollIntoView() {
+    this.scrollIntoViewCalls += 1;
+  }
+
+  querySelectorAll(selector) {
+    const out = [];
+    const walk = (node) => {
+      for (const child of node.childNodes) {
+        if (child instanceof FakeElement) {
+          if (matchesSelectorList(child, selector)) out.push(child);
+          walk(child);
+        }
+      }
+    };
+    walk(this);
+    return out;
+  }
+
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+}
+
+function createEnv() {
+  const root = new FakeElement("html");
+  const body = new FakeElement("body");
+  root.append(body);
+
+  const byId = new Map();
+  const makeEl = (tag, id, attrs = {}) => {
+    const el = new FakeElement(tag);
+    if (id) {
+      el.id = id;
+      byId.set(id, el);
+    }
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === "hidden") el.hidden = Boolean(v);
+      else el.setAttribute(k, v);
+    }
+    body.append(el);
+    return el;
+  };
+
+  makeEl("div", "app-shell");
+  makeEl("main", "main-content");
+  makeEl("span", "mobile-view-title");
+  makeEl("span", "api-status-label");
+  makeEl("span", "api-status-dot");
+  makeEl("span", "mobile-status-dot");
+  makeEl("span", "nav-badge-due", { hidden: true });
+  makeEl("span", "nav-badge-errors", { hidden: true });
+  makeEl("span", "mobile-badge-due", { hidden: true });
+  makeEl("input", "demo-mode-toggle");
+  makeEl("div", "demo-variant-bar", { hidden: true });
+  makeEl("div", "demo-banner", { hidden: true });
+  makeEl("strong", "demo-banner-title");
+  makeEl("span", "demo-banner-desc");
+  makeEl("button", "theme-toggle-btn");
+  makeEl("span", "theme-toggle-label");
+  makeEl("span", "theme-toggle-icon");
+  makeEl("span", "mobile-theme-icon");
+  makeEl("meta", "theme-color-meta");
+  makeEl("span", "cmd-shortcut-hint");
+  makeEl("div", "toast-region");
+
+  const modalBackdrop = makeEl("div", "modal-backdrop", { hidden: true });
+  const modalPanel = new FakeElement("div");
+  modalPanel.id = "modal-panel";
+  byId.set("modal-panel", modalPanel);
+  const modalTitle = new FakeElement("h2");
+  modalTitle.id = "modal-title";
+  byId.set("modal-title", modalTitle);
+  const modalBody = new FakeElement("div");
+  modalBody.id = "modal-body";
+  byId.set("modal-body", modalBody);
+  const modalCloseBtn = new FakeElement("button");
+  modalCloseBtn.id = "modal-close-btn";
+  byId.set("modal-close-btn", modalCloseBtn);
+  modalPanel.append(modalTitle, modalCloseBtn, modalBody);
+  modalBackdrop.append(modalPanel);
+
+  const cmdBackdrop = makeEl("div", "command-palette-backdrop", { hidden: true });
+  const cmdInput = new FakeElement("input");
+  cmdInput.id = "cmd-input";
+  byId.set("cmd-input", cmdInput);
+  const cmdResults = new FakeElement("div");
+  cmdResults.id = "cmd-results";
+  byId.set("cmd-results", cmdResults);
+  cmdBackdrop.append(cmdInput, cmdResults);
+
+  for (const viewName of ["dashboard", "study", "create", "errors", "analytics"]) {
+    const navBtn = makeEl("button", `nav-${viewName}`);
+    navBtn.dataset.view = viewName;
+  }
+
+  const docListeners = new Map();
+  const doc = {
+    documentElement: root,
+    body,
+    hidden: false,
+    activeElement: null,
+    createElement: (tag) => new FakeElement(tag),
+    createElementNS: (_ns, tag) => new FakeElement(tag),
+    createTextNode: (text) => new FakeTextNode(text),
+    getElementById: (id) => byId.get(id) || null,
+    querySelectorAll: (sel) => root.querySelectorAll(sel),
+    querySelector: (sel) => root.querySelector(sel),
+    addEventListener: (type, fn) => {
+      const k = String(type).toLowerCase();
+      if (!docListeners.has(k)) docListeners.set(k, []);
+      docListeners.get(k).push(fn);
+    },
+    dispatchEvent: (ev) => {
+      const list = docListeners.get(String(ev.type).toLowerCase()) || [];
+      for (const fn of [...list]) fn(ev);
+    },
+  };
+
+  const storage = new Map();
+  globalThis.Node = FakeNode;
+  globalThis.document = doc;
+  globalThis.localStorage = {
+    getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: (k) => storage.delete(k),
+  };
+  globalThis.window = {
+    location: { href: "http://127.0.0.1:8000/ui/", search: "" },
+    history: { replaceState() {} },
+    matchMedia: () => ({ matches: true }),
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+    clearTimeout: (id) => clearTimeout(id),
+  };
+  globalThis.URL.createObjectURL = () => "blob:mock";
+  globalThis.URL.revokeObjectURL = () => {};
+
+  return { doc, byId };
+}
+
+function jsonResponse(body, status = 200) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    async text() {
+      if (status === 204 || body === null || body === undefined) return "";
+      return typeof body === "string" ? body : JSON.stringify(body);
+    },
+  };
+}
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function flush(ticks = 8) {
+  for (let i = 0; i < ticks; i += 1) {
+    await new Promise((r) => setTimeout(r, 0));
+  }
+}
+
+function findButtonByText(root, textSubstr) {
+  return root.querySelectorAll("button").find((b) => b.textContent.includes(textSubstr)) || null;
+}
+
+function emptyAnalytics() {
+  return jsonResponse({ reviews: { recall: { numerator: 0, denominator: 0 } }, practice: {} });
+}
+
+const { doc, byId } = createEnv();
+const appUrl = pathToFileURL(process.env.TECHCARDS_APP_JS).href;
+"""
+
+
+def _run_ui_node_test(scenario_js: str) -> None:
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "node is required to run UI behavioral regression tests"
+    full_script = _NODE_DOM_HARNESS + "\n" + scenario_js + "\nprocess.exit(0);\n"
+    proc = subprocess.run(
+        [node_bin, "--input-type=module", "-e", full_script],
+        env={"PATH": "", **dict(subprocess.os.environ), "TECHCARDS_APP_JS": str(UI_DIR / "app.js")},
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Node UI test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+
+def test_ui_bidirectional_card_error_navigation_and_slice_expansion():
+    """#16: Bidirectional ERR-<id> <-> Tarjeta #<id> across Errors, Inspector, and Focus Mode."""
+    _run_ui_node_test(
+        r"""
+const cards = [];
+for (let i = 1; i <= 46; i += 1) {
+  cards.push({
+    id: i,
+    deck_id: 1,
+    front: `Question ${i}`,
+    back: `Answer ${i}`,
+    kind: "interview_phrase",
+    source_label: i === 46 ? "error:10" : null,
+    accepted_answers: [],
+    explanation: null,
+    error_id: i === 46 ? 10 : null,
+    repetitions: 0,
+    interval_days: 0,
+    ease_factor: 2.5,
+    due_date: "2026-01-01",
+  });
+}
+
+globalThis.fetch = async (url) => {
+  const path = String(url);
+  if (path === "/health") return jsonResponse({ status: "ok" });
+  if (path.startsWith("/decks?")) {
+    return jsonResponse([{ id: 1, name: "Cloud", description: "AWS" }]);
+  }
+  if (path.startsWith("/decks/1/due")) return jsonResponse(cards);
+  if (path.startsWith("/cards?deck_id=1")) return jsonResponse(cards);
+  if (path.startsWith("/errors?")) {
+    return jsonResponse([
+      {
+        id: 10,
+        attempted: "did not responded",
+        corrected: "did not respond",
+        rationale: "base verb",
+        status: "approved",
+        card_id: 46,
+      },
+    ]);
+  }
+  if (path === "/templates") return jsonResponse([]);
+  if (path.startsWith("/sources")) return jsonResponse([]);
+  if (path.startsWith("/analytics/learning")) return emptyAnalytics();
+  if (path.startsWith("/study/next")) {
+    return jsonResponse({
+      card_id: 46, deck_id: 1, front: "Question 46", kind: "interview_phrase",
+      source_label: "error:10", error_id: 10, due_date: "2026-01-01",
+      repetitions: 0, interval_days: 0, ease_factor: 2.5,
+    });
+  }
+  return jsonResponse({ detail: `unhandled ${path}` }, 404);
+};
+
+await import(appUrl);
+await flush();
+
+// 1. Errors -> Tarjeta #46 opens Deck Inspector, expands slice past 40, highlights #46
+byId.get("nav-errors").click();
+await flush();
+const cardLinkBtn = findButtonByText(byId.get("main-content"), "Tarjeta #46");
+assert.ok(cardLinkBtn, "Expected clickable Tarjeta #46 button on Errors board");
+cardLinkBtn.click();
+await flush();
+
+assert.equal(byId.get("modal-backdrop").hidden, false, "Deck inspector should be open");
+assert.equal(byId.get("modal-title").textContent, "Cloud");
+const modalBody = byId.get("modal-body");
+const highlightedCard = modalBody.querySelector('.card-preview-item[data-card-id="46"]');
+assert.ok(highlightedCard, "Card #46 beyond PAGE_SIZE=40 should render via slice expansion");
+assert.ok(highlightedCard.classList.contains("card-preview-item-highlight"));
+
+// 2. Deck Inspector -> ERR-10 closes modal, opens Errors, switches mobile col, highlights
+const errLinkInInspector = findButtonByText(highlightedCard, "ERR-10");
+assert.ok(errLinkInInspector, "Expected clickable ERR-10 button inside Deck Inspector");
+errLinkInInspector.click();
+await flush();
+
+const main = byId.get("main-content");
+assert.equal(byId.get("modal-backdrop").hidden, true, "Modal should close on error jump");
+const highlightedErr = main.querySelector('.error-card[data-error-id="10"]');
+assert.ok(highlightedErr, "ERR-10 should be rendered");
+assert.ok(highlightedErr.classList.contains("error-card-highlight"));
+const approvedCol = main.querySelector('section[aria-label="Columna Aprobado"]');
+assert.equal(approvedCol.dataset.mobileHidden, "false", "Mobile col should switch");
+
+// 3. Focus Mode -> Remediacion · ERR-10 jumps to Errors and highlights ERR-10
+byId.get("nav-study").click();
+await flush();
+const focusErrBtn = findButtonByText(main, "ERR-10");
+assert.ok(focusErrBtn, "Expected clickable ERR-10 chip in Focus Mode");
+focusErrBtn.click();
+await flush();
+
+const errFromFocus = main.querySelector('.error-card[data-error-id="10"]');
+assert.ok(errFromFocus && errFromFocus.classList.contains("error-card-highlight"));
+"""
+    )
+
+
+def test_ui_modal_and_view_replacement_race_guard():
+    """#90: Slow inspectLinkedCard/focusError must never overwrite a newer modal or view."""
+    _run_ui_node_test(
+        r"""
+const cardDeferred = deferred();
+const errDeferred = deferred();
+
+globalThis.fetch = async (url) => {
+  const path = String(url);
+  if (path === "/health") return jsonResponse({ status: "ok" });
+  if (path.startsWith("/decks?")) {
+    return jsonResponse([{ id: 1, name: "Cloud", description: "" }]);
+  }
+  if (path.startsWith("/decks/1/due")) return jsonResponse([]);
+  if (path.startsWith("/cards?deck_id=1&")) return jsonResponse([]);
+  if (path.startsWith("/errors?")) {
+    return jsonResponse([
+      {
+        id: 10, attempted: "old", corrected: "new", rationale: "r",
+        status: "approved", card_id: 202,
+      },
+      {
+        id: 20, attempted: "draft err", corrected: "fixed err", rationale: "r2",
+        status: "draft", card_id: null,
+      },
+    ]);
+  }
+  if (path === "/cards/202") return cardDeferred.promise;
+  if (path === "/decks/99") {
+    return jsonResponse({ id: 99, name: "Slow Deck", description: "" });
+  }
+  if (path.startsWith("/cards?deck_id=99")) {
+    return jsonResponse([
+      {
+        id: 202, deck_id: 99, front: "F", back: "B", kind: "vocabulary",
+        due_date: "2026-01-01", repetitions: 0,
+      },
+    ]);
+  }
+  if (path.startsWith("/decks/99/due")) return jsonResponse([]);
+  if (path === "/errors/303") return errDeferred.promise;
+  if (path === "/templates") return jsonResponse([]);
+  if (path.startsWith("/sources")) return jsonResponse([]);
+  if (path.startsWith("/analytics/learning")) return emptyAnalytics();
+  if (path.startsWith("/study/next")) {
+    return jsonResponse({
+      card_id: 300, deck_id: 1, front: "Study Q", kind: "vocabulary",
+      source_label: "error:303", error_id: 303, due_date: "2026-01-01",
+      repetitions: 0, interval_days: 0, ease_factor: 2.5,
+    });
+  }
+  return jsonResponse({ detail: `unhandled ${path}` }, 404);
+};
+
+await import(appUrl);
+await flush();
+
+// Slow inspectLinkedCard(202) while user opens Editar ERR-20 modal
+const main = byId.get("main-content");
+byId.get("nav-errors").click();
+await flush();
+findButtonByText(main, "Tarjeta #202").click();
+await flush(2);
+
+const err20Card = main.querySelector('.error-card[data-error-id="20"]');
+findButtonByText(err20Card, "Editar").click();
+await flush(2);
+assert.equal(byId.get("modal-title").textContent, "Editar ERR-20");
+
+cardDeferred.resolve(
+  jsonResponse({
+    id: 202, deck_id: 99, front: "F", back: "B", kind: "vocabulary",
+    due_date: "2026-01-01", repetitions: 0,
+  })
+);
+await flush();
+assert.equal(byId.get("modal-backdrop").hidden, false);
+assert.equal(
+  byId.get("modal-title").textContent,
+  "Editar ERR-20",
+  "Slow inspectLinkedCard must not overwrite Editar ERR-20 modal"
+);
+
+// Slow focusError(303) while user navigates to dashboard
+byId.get("modal-close-btn").click();
+await flush();
+byId.get("nav-study").click();
+await flush();
+findButtonByText(main, "ERR-303").click();
+await flush(2);
+byId.get("nav-dashboard").click();
+await flush(2);
+
+errDeferred.resolve(
+  jsonResponse({
+    id: 303, attempted: "a", corrected: "b", rationale: "c",
+    status: "approved", card_id: 300,
+  })
+);
+await flush();
+assert.equal(
+  byId.get("mobile-view-title").textContent,
+  "Cabina",
+  "Slow focusError must not yank user away from newer view"
+);
+"""
+    )
+
+
+def test_ui_beyond_cap_deck_and_concurrent_card_deletion_guard():
+    """#90 + concurrency: beyond-cap deck opens cleanly; deleted card is not resurrected."""
+    _run_ui_node_test(
+        r"""
+globalThis.fetch = async (url) => {
+  const path = String(url);
+  if (path === "/health") return jsonResponse({ status: "ok" });
+  if (path.startsWith("/decks?")) {
+    return jsonResponse([{ id: 1, name: "Deck 1", description: "" }]);
+  }
+  if (path.startsWith("/decks/1/due")) return jsonResponse([]);
+  if (path.startsWith("/cards?deck_id=1&")) return jsonResponse([]);
+  if (path.startsWith("/errors?")) {
+    return jsonResponse([
+      {
+        id: 30, attempted: "a", corrected: "b", rationale: "r",
+        status: "approved", card_id: 301,
+      },
+      {
+        id: 31, attempted: "c", corrected: "d", rationale: "r",
+        status: "approved", card_id: 302,
+      },
+    ]);
+  }
+  if (path === "/cards/301") {
+    return jsonResponse({
+      id: 301, deck_id: 1001, front: "Beyond Cap Q", back: "A",
+      kind: "vocabulary", due_date: "2026-01-01", repetitions: 0, error_id: 30,
+    });
+  }
+  if (path === "/decks/1001") {
+    return jsonResponse({ id: 1001, name: "Beyond Cap Deck", description: "" });
+  }
+  if (path.startsWith("/cards?deck_id=1001")) {
+    return jsonResponse([
+      {
+        id: 301, deck_id: 1001, front: "Beyond Cap Q", back: "A",
+        kind: "vocabulary", due_date: "2026-01-01", repetitions: 0, error_id: 30,
+      },
+    ]);
+  }
+  if (path.startsWith("/decks/1001/due")) {
+    return jsonResponse([
+      {
+        id: 301, deck_id: 1001, front: "Beyond Cap Q", back: "A",
+        kind: "vocabulary", due_date: "2026-01-01", repetitions: 0, error_id: 30,
+      },
+    ]);
+  }
+  if (path === "/cards/302") {
+    return jsonResponse({
+      id: 302, deck_id: 1002, front: "Deleted Card Q", back: "A",
+      kind: "vocabulary", due_date: "2026-01-01", repetitions: 0, error_id: 31,
+    });
+  }
+  if (path === "/decks/1002") {
+    return jsonResponse({ id: 1002, name: "Deck 1002", description: "" });
+  }
+  if (path.startsWith("/cards?deck_id=1002")) return jsonResponse([]);
+  if (path.startsWith("/decks/1002/due")) return jsonResponse([]);
+  if (path === "/templates") return jsonResponse([]);
+  if (path.startsWith("/sources")) return jsonResponse([]);
+  if (path.startsWith("/analytics/learning")) return emptyAnalytics();
+  return jsonResponse({ detail: `unhandled ${path}` }, 404);
+};
+
+await import(appUrl);
+await flush();
+
+const main = byId.get("main-content");
+const modalBody = byId.get("modal-body");
+const toasts = byId.get("toast-region");
+byId.get("nav-errors").click();
+await flush();
+
+// 1. Beyond-cap deck opens cleanly with no error toast
+findButtonByText(main, "Tarjeta #301").click();
+await flush();
+assert.equal(byId.get("modal-backdrop").hidden, false);
+assert.equal(byId.get("modal-title").textContent, "Beyond Cap Deck");
+const card301 = modalBody.querySelector('.card-preview-item[data-card-id="301"]');
+assert.ok(card301 && card301.classList.contains("card-preview-item-highlight"));
+assert.equal(toasts.querySelectorAll(".toast-error").length, 0);
+
+// 2. Concurrently deleted card: must not resurrect or highlight; must show honest toast
+byId.get("modal-close-btn").click();
+await flush();
+findButtonByText(main, "Tarjeta #302").click();
+await flush();
+assert.equal(byId.get("modal-backdrop").hidden, true);
+assert.equal(modalBody.querySelector('.card-preview-item[data-card-id="302"]'), null);
+assert.ok(toasts.querySelectorAll(".toast-error").length >= 1);
+"""
+    )
+
+
+def test_ui_focus_error_clears_stale_error_and_ignores_background_reload_failure():
+    """#90: focusError clears stale errorsError on GET /errors/{id} fallback."""
+    _run_ui_node_test(
+        r"""
+let errorsCallCount = 0;
+
+globalThis.fetch = async (url) => {
+  const path = String(url);
+  if (path === "/health") return jsonResponse({ status: "ok" });
+  if (path.startsWith("/decks?")) {
+    return jsonResponse([{ id: 1, name: "Cloud", description: "" }]);
+  }
+  if (path.startsWith("/decks/1/due")) return jsonResponse([]);
+  if (path.startsWith("/cards?deck_id=1&")) {
+    return jsonResponse([
+      {
+        id: 420, deck_id: 1, front: "Q42", back: "A42", kind: "vocabulary",
+        due_date: "2026-01-01", repetitions: 0, error_id: 42,
+      },
+    ]);
+  }
+  if (path.startsWith("/errors?")) {
+    errorsCallCount += 1;
+    return jsonResponse({ detail: "Temporary DB failure" }, 500);
+  }
+  if (path === "/errors/42") {
+    return jsonResponse({
+      id: 42, attempted: "bad", corrected: "good", rationale: "why",
+      status: "approved", card_id: 420,
+    });
+  }
+  if (path === "/templates") return jsonResponse([]);
+  if (path.startsWith("/sources")) return jsonResponse([]);
+  if (path.startsWith("/analytics/learning")) return emptyAnalytics();
+  if (path.startsWith("/study/next")) {
+    return jsonResponse({
+      card_id: 420, deck_id: 1, front: "Q42", kind: "vocabulary",
+      source_label: "error:42", error_id: 42, due_date: "2026-01-01",
+      repetitions: 0, interval_days: 0, ease_factor: 2.5,
+    });
+  }
+  return jsonResponse({ detail: `unhandled ${path}` }, 404);
+};
+
+await import(appUrl);
+await flush();
+
+const main = byId.get("main-content");
+byId.get("nav-errors").click();
+await flush();
+assert.ok(main.querySelector(".inline-error-box"), "Expected inline error box");
+
+byId.get("nav-study").click();
+await flush();
+findButtonByText(main, "ERR-42").click();
+await flush();
+
+assert.equal(main.querySelector(".inline-error-box"), null, "errorsError should clear");
+const err42 = main.querySelector('.error-card[data-error-id="42"]');
+assert.ok(err42 && err42.classList.contains("error-card-highlight"));
+const approvedCol = main.querySelector('section[aria-label="Columna Aprobado"]');
+assert.equal(approvedCol.dataset.mobileHidden, "false");
+assert.ok(errorsCallCount >= 1);
+"""
+    )
+
+
+def test_ui_background_reload_failure_does_not_hide_focused_cached_error():
+    """#90: Background loadErrors() failure after focusing cached error must not hide board."""
+    _run_ui_node_test(
+        r"""
+let errorsCallCount = 0;
+const discardReloadDeferred = deferred();
+
+globalThis.fetch = async (url, opts = {}) => {
+  const path = String(url);
+  if (path === "/health") return jsonResponse({ status: "ok" });
+  if (path.startsWith("/decks?")) {
+    return jsonResponse([{ id: 1, name: "Cloud", description: "" }]);
+  }
+  if (path.startsWith("/decks/1/due")) return jsonResponse([]);
+  if (path.startsWith("/cards?deck_id=1&")) {
+    return jsonResponse([
+      {
+        id: 101, deck_id: 1, front: "Q10", back: "A10", kind: "vocabulary",
+        due_date: "2026-01-01", repetitions: 0, error_id: 10,
+      },
+    ]);
+  }
+  if (path.startsWith("/errors?")) {
+    errorsCallCount += 1;
+    if (errorsCallCount === 1) {
+      return jsonResponse([
+        {
+          id: 10, attempted: "a10", corrected: "c10", rationale: "r10",
+          status: "approved", card_id: 101,
+        },
+        {
+          id: 20, attempted: "a20", corrected: "c20", rationale: "r20",
+          status: "draft", card_id: null,
+        },
+      ]);
+    }
+    return discardReloadDeferred.promise;
+  }
+  if (path === "/errors/20/discard" && opts.method === "POST") {
+    return jsonResponse({
+      id: 20, attempted: "a20", corrected: "c20", rationale: "r20",
+      status: "discarded", card_id: null,
+    });
+  }
+  if (path === "/templates") return jsonResponse([]);
+  if (path.startsWith("/sources")) return jsonResponse([]);
+  if (path.startsWith("/analytics/learning")) return emptyAnalytics();
+  return jsonResponse({ detail: `unhandled ${path}` }, 404);
+};
+
+await import(appUrl);
+await flush();
+
+const main = byId.get("main-content");
+byId.get("nav-errors").click();
+await flush();
+
+const err20 = main.querySelector('.error-card[data-error-id="20"]');
+findButtonByText(err20, "Descartar").click();
+await flush(2);
+
+findButtonByText(main, "Tarjeta #101").click();
+await flush(2);
+findButtonByText(byId.get("modal-body"), "ERR-10").click();
+await flush(2);
+
+discardReloadDeferred.resolve(jsonResponse({ detail: "Server error" }, 500));
+await flush();
+
+assert.equal(main.querySelector(".inline-error-box"), null);
+const err10 = main.querySelector('.error-card[data-error-id="10"]');
+assert.ok(err10 && err10.classList.contains("error-card-highlight"));
+"""
+    )
+
+
+def test_ui_cached_focus_error_preserves_pending_post_mutation_reload():
+    """#92: Cached focusError must not invalidate an in-flight post-mutation reload."""
+    _run_ui_node_test(
+        r"""
+let errorsCallCount = 0;
+const discardReloadDeferred = deferred();
+
+globalThis.fetch = async (url, opts = {}) => {
+  const path = String(url);
+  if (path === "/health") return jsonResponse({ status: "ok" });
+  if (path.startsWith("/decks?")) {
+    return jsonResponse([{ id: 1, name: "Cloud", description: "" }]);
+  }
+  if (path.startsWith("/decks/1/due")) return jsonResponse([]);
+  if (path.startsWith("/cards?deck_id=1&")) {
+    return jsonResponse([
+      {
+        id: 101, deck_id: 1, front: "Q10", back: "A10", kind: "vocabulary",
+        due_date: "2026-01-01", repetitions: 0, error_id: 10,
+      },
+    ]);
+  }
+  if (path.startsWith("/errors?")) {
+    errorsCallCount += 1;
+    if (errorsCallCount === 1) {
+      return jsonResponse([
+        {
+          id: 10, attempted: "a10", corrected: "c10", rationale: "r10",
+          status: "approved", card_id: 101,
+        },
+        {
+          id: 20, attempted: "a20", corrected: "c20", rationale: "r20",
+          status: "draft", card_id: null,
+        },
+      ]);
+    }
+    return discardReloadDeferred.promise;
+  }
+  if (path === "/errors/20/discard" && opts.method === "POST") {
+    return jsonResponse({
+      id: 20, attempted: "a20", corrected: "c20", rationale: "r20",
+      status: "discarded", card_id: null,
+    });
+  }
+  if (path === "/templates") return jsonResponse([]);
+  if (path.startsWith("/sources")) return jsonResponse([]);
+  if (path.startsWith("/analytics/learning")) return emptyAnalytics();
+  return jsonResponse({ detail: `unhandled ${path}` }, 404);
+};
+
+await import(appUrl);
+await flush();
+
+const main = byId.get("main-content");
+byId.get("nav-errors").click();
+await flush();
+
+const err20Before = main.querySelector('.error-card[data-error-id="20"]');
+findButtonByText(err20Before, "Descartar").click();
+await flush(2);
+
+findButtonByText(main, "Tarjeta #101").click();
+await flush(2);
+findButtonByText(byId.get("modal-body"), "ERR-10").click();
+await flush(2);
+
+discardReloadDeferred.resolve(
+  jsonResponse([
+    {
+      id: 10, attempted: "a10", corrected: "c10", rationale: "r10",
+      status: "approved", card_id: 101,
+    },
+    {
+      id: 20, attempted: "a20", corrected: "c20", rationale: "r20",
+      status: "discarded", card_id: null,
+    },
+  ])
+);
+await flush();
+
+const discardedCol = main.querySelector('section[aria-label="Columna Descartado"]');
+assert.ok(discardedCol.querySelector('.error-card[data-error-id="20"]'));
+const err10 = main.querySelector('.error-card[data-error-id="10"]');
+assert.ok(err10 && err10.classList.contains("error-card-highlight"));
+"""
+    )
+
+
+def test_ui_beyond_cap_focused_error_preserved_without_resurrecting_deleted():
+    """#94: Capped reload preserves beyond-cap focused error without resurrecting deleted."""
+    _run_ui_node_test(
+        r"""
+let firstCappedReloadDeferred = null;
+let reloadPhase = 0;
+
+function makePage(offset) {
+  const arr = [];
+  for (let i = 0; i < 100; i += 1) {
+    const id = offset + i + 1;
+    arr.push({
+      id, attempted: `a${id}`, corrected: `c${id}`,
+      rationale: "r", status: "draft", card_id: null,
+    });
+  }
+  return arr;
+}
+
+globalThis.fetch = async (url, opts = {}) => {
+  const path = String(url);
+  if (path === "/health") return jsonResponse({ status: "ok" });
+  if (path.startsWith("/decks?")) {
+    return jsonResponse([{ id: 1, name: "Cloud", description: "" }]);
+  }
+  if (path.startsWith("/decks/1/due")) return jsonResponse([]);
+  if (path.startsWith("/cards?deck_id=1&")) {
+    return jsonResponse([
+      {
+        id: 10500, deck_id: 1, front: "Q1050", back: "A1050",
+        kind: "vocabulary", due_date: "2026-01-01", repetitions: 0, error_id: 1050,
+      },
+    ]);
+  }
+  if (path.startsWith("/errors?")) {
+    const u = new URL(`http://local${path}`);
+    const offset = Number(u.searchParams.get("offset") || "0");
+    if (offset === 0) reloadPhase += 1;
+    if (reloadPhase === 2 && offset === 0) {
+      firstCappedReloadDeferred = deferred();
+      return firstCappedReloadDeferred.promise;
+    }
+    return jsonResponse(makePage(offset));
+  }
+  if (path === "/errors/1050" && (!opts.method || opts.method === "GET")) {
+    return jsonResponse({
+      id: 1050, attempted: "beyond cap", corrected: "fixed beyond cap",
+      rationale: "r", status: "approved", card_id: 10500,
+    });
+  }
+  if (path === "/errors/1/discard" && opts.method === "POST") {
+    return jsonResponse({
+      id: 1, attempted: "a1", corrected: "c1",
+      rationale: "r", status: "discarded", card_id: null,
+    });
+  }
+  if (path.startsWith("/errors/1050") && opts.method === "DELETE") {
+    return jsonResponse(null, 204);
+  }
+  if (path === "/templates") return jsonResponse([]);
+  if (path.startsWith("/sources")) return jsonResponse([]);
+  if (path.startsWith("/analytics/learning")) return emptyAnalytics();
+  if (path.startsWith("/study/next")) {
+    return jsonResponse({
+      card_id: 10500, deck_id: 1, front: "Q1050", kind: "vocabulary",
+      source_label: "error:1050", error_id: 1050, due_date: "2026-01-01",
+      repetitions: 0, interval_days: 0, ease_factor: 2.5,
+    });
+  }
+  return jsonResponse({ detail: `unhandled ${path}` }, 404);
+};
+
+await import(appUrl);
+await flush(20);
+
+const main = byId.get("main-content");
+byId.get("nav-errors").click();
+await flush(5);
+const err1 = main.querySelector('.error-card[data-error-id="1"]');
+findButtonByText(err1, "Descartar").click();
+await flush(4);
+assert.ok(firstCappedReloadDeferred, "Expected pending capped loadErrors reload");
+
+byId.get("nav-study").click();
+await flush(4);
+findButtonByText(main, "ERR-1050").click();
+await flush(4);
+assert.ok(main.querySelector('.error-card[data-error-id="1050"]'));
+
+firstCappedReloadDeferred.resolve(jsonResponse(makePage(0)));
+await flush(20);
+
+const err1050 = main.querySelector('.error-card[data-error-id="1050"]');
+assert.ok(err1050, "Pending capped reload must preserve beyond-cap ERR-1050");
+assert.ok(err1050.classList.contains("error-card-highlight"));
+
+findButtonByText(err1050, "Eliminar").click();
+await flush(2);
+byId.get("modal-body").querySelector(".btn-danger").click();
+await flush(20);
+
+assert.equal(main.querySelector('.error-card[data-error-id="1050"]'), null);
+"""
+    )
+
+
+def test_ui_slow_get_error_does_not_overwrite_row_updated_by_inflight_reload():
+    """#96: Slow GET /errors/{id} must not overwrite a row updated by in-flight reload."""
+    _run_ui_node_test(
+        r"""
+const initialErrorsDeferred = deferred();
+const slowGetErrorDeferred = deferred();
+
+globalThis.fetch = async (url) => {
+  const path = String(url);
+  if (path === "/health") return jsonResponse({ status: "ok" });
+  if (path.startsWith("/decks?")) {
+    return jsonResponse([{ id: 1, name: "Cloud", description: "" }]);
+  }
+  if (path.startsWith("/decks/1/due")) return jsonResponse([]);
+  if (path.startsWith("/cards?deck_id=1&")) return jsonResponse([]);
+  if (path.startsWith("/errors?")) return initialErrorsDeferred.promise;
+  if (path === "/errors/50") return slowGetErrorDeferred.promise;
+  if (path === "/templates") return jsonResponse([]);
+  if (path.startsWith("/sources")) return jsonResponse([]);
+  if (path.startsWith("/analytics/learning")) return emptyAnalytics();
+  if (path.startsWith("/study/next")) {
+    return jsonResponse({
+      card_id: 500, deck_id: 1, front: "Q50", kind: "vocabulary",
+      source_label: "error:50", error_id: 50, due_date: "2026-01-01",
+      repetitions: 0, interval_days: 0, ease_factor: 2.5,
+    });
+  }
+  return jsonResponse({ detail: `unhandled ${path}` }, 404);
+};
+
+await import(appUrl);
+await flush(4);
+initialErrorsDeferred.resolve(jsonResponse([]));
+await flush(8);
+
+const inflightBoardReload = deferred();
+const origFetch = globalThis.fetch;
+globalThis.fetch = async (url, opts) => {
+  const path = String(url);
+  if (path.startsWith("/errors?")) return inflightBoardReload.promise;
+  return origFetch(url, opts);
+};
+
+const main = byId.get("main-content");
+byId.get("nav-errors").click();
+await flush(2);
+
+byId.get("nav-study").click();
+await flush(4);
+findButtonByText(main, "ERR-50").click();
+await flush(2);
+
+inflightBoardReload.resolve(
+  jsonResponse([
+    {
+      id: 50, attempted: "old attempt", corrected: "Fresh server correction",
+      rationale: "fresh", status: "approved", card_id: 500,
+    },
+  ])
+);
+await flush(4);
+
+slowGetErrorDeferred.resolve(
+  jsonResponse({
+    id: 50, attempted: "old attempt", corrected: "Stale correction",
+    rationale: "stale", status: "draft", card_id: null,
+  })
+);
+await flush(6);
+
+const approvedCol = main.querySelector('section[aria-label="Columna Aprobado"]');
+const err50 = approvedCol.querySelector('.error-card[data-error-id="50"]');
+assert.ok(err50, "ERR-50 must stay in Aprobado column from fresher reload");
+assert.ok(err50.classList.contains("error-card-highlight"));
+assert.ok(err50.textContent.includes("Fresh server correction"));
+assert.ok(!err50.textContent.includes("Stale correction"));
+"""
+    )

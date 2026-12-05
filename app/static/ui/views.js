@@ -572,7 +572,17 @@ export function renderStudyView(ctx) {
               })
             : null,
           card.error_id
-            ? h("span", { className: "kind-chip kind-chip-warn", textContent: "Remediación" })
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  className: "kind-chip kind-chip-warn kind-chip-link mono",
+                  title: `Abrir ERR-${card.error_id} en el tablero de errores`,
+                  "aria-label": `Abrir ERR-${card.error_id} en el tablero de errores`,
+                  onClick: () => actions.focusError(card.error_id),
+                },
+                `Remediación · ERR-${card.error_id}`
+              )
             : null
         ),
         h("span", {
@@ -1609,7 +1619,10 @@ export function renderErrorsView(ctx) {
               ...col.items.map((err) =>
                 h(
                   "article",
-                  { className: "error-card" },
+                  {
+                    className: err.id === state.highlightedErrorId ? "error-card error-card-highlight" : "error-card",
+                    dataset: { errorId: err.id },
+                  },
                   h(
                     "div",
                     { className: "error-diff" },
@@ -1622,7 +1635,17 @@ export function renderErrorsView(ctx) {
                     { className: "error-card-meta" },
                     h("span", { className: "mono", textContent: `ERR-${err.id}` }),
                     err.card_id
-                      ? h("span", { className: "kind-chip kind-chip-success mono", textContent: `Tarjeta #${err.card_id}` })
+                      ? h(
+                          "button",
+                          {
+                            type: "button",
+                            className: "kind-chip kind-chip-success kind-chip-link mono",
+                            title: `Inspeccionar tarjeta #${err.card_id}`,
+                            "aria-label": `Inspeccionar tarjeta #${err.card_id}`,
+                            onClick: () => actions.inspectLinkedCard(err.card_id),
+                          },
+                          `Tarjeta #${err.card_id}`
+                        )
                       : null
                   ),
                   h(
@@ -2003,15 +2026,18 @@ export function buildDeckInspectorContent({
   deck,
   cards,
   stats,
+  highlightCardId = "",
   onStudy,
   onEditDeck,
   onDeleteDeck,
   onEditCard,
   onDeleteCard,
+  onFocusError,
   onClose,
 }) {
   const PAGE_SIZE = 40;
-  let visibleCount = PAGE_SIZE;
+  const highlightIdx = highlightCardId ? cards.findIndex((c) => c.id === highlightCardId) : -1;
+  let visibleCount = highlightIdx >= 0 ? Math.max(PAGE_SIZE, highlightIdx + 1) : PAGE_SIZE;
 
   const listWrap = h("div", { className: "card-preview-list" });
   const loadMoreWrap = h("div", { className: "form-actions", style: "justify-content:center;margin-top:12px;" });
@@ -2035,7 +2061,11 @@ export function buildDeckInspectorContent({
       listWrap.append(
         h(
           "article",
-          { className: "card-preview-item" },
+          {
+            className:
+              card.id === highlightCardId ? "card-preview-item card-preview-item-highlight" : "card-preview-item",
+            dataset: { cardId: card.id },
+          },
           h(
             "div",
             { className: "card-preview-head" },
@@ -2043,6 +2073,19 @@ export function buildDeckInspectorContent({
               "div",
               { style: "display:flex;flex-wrap:wrap;gap:6px;align-items:center;" },
               h("span", { className: "kind-chip kind-chip-accent", textContent: kindLabel(card.kind) }),
+              card.error_id && onFocusError
+                ? h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "kind-chip kind-chip-warn kind-chip-link mono",
+                      title: `Abrir ERR-${card.error_id} en el tablero de errores`,
+                      "aria-label": `Abrir ERR-${card.error_id} en el tablero de errores`,
+                      onClick: () => onFocusError(card.error_id),
+                    },
+                    `ERR-${card.error_id}`
+                  )
+                : null,
               h("span", {
                 className: "muted tabular",
                 style: "font-size:12px",
