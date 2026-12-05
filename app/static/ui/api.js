@@ -219,6 +219,7 @@ export const api = {
 
   // Decks
   listDecks: (signal) => fetchAllPages("/decks", { limit: 100, maxPages: 10, signal }),
+  getDeck: (deckId, signal) => apiRequest(`/decks/${encodeURIComponent(deckId)}`, { signal }),
   createDeck: (payload) => apiRequest("/decks", { method: "POST", body: payload }),
   updateDeck: (deckId, payload) =>
     apiRequest(`/decks/${encodeURIComponent(deckId)}`, { method: "PUT", body: payload }),
@@ -231,6 +232,7 @@ export const api = {
     const path = deckId ? `/cards?deck_id=${encodeURIComponent(deckId)}` : "/cards";
     return fetchAllPages(path, { limit: 100, maxPages: 10, signal });
   },
+  getCard: (cardId, signal) => apiRequest(`/cards/${encodeURIComponent(cardId)}`, { signal }),
   createCard: (payload) => apiRequest("/cards", { method: "POST", body: payload }),
   updateCard: (cardId, payload) =>
     apiRequest(`/cards/${encodeURIComponent(cardId)}`, { method: "PUT", body: payload }),
@@ -306,6 +308,7 @@ export const api = {
     const path = status ? `/errors?status=${encodeURIComponent(status)}` : "/errors";
     return fetchAllPages(path, { limit: 100, maxPages: 10, signal });
   },
+  getError: (errorId, signal) => apiRequest(`/errors/${encodeURIComponent(errorId)}`, { signal }),
   createError: (payload) => apiRequest("/errors", { method: "POST", body: payload }),
   suggestError: (payload) => apiRequest("/errors/suggest", { method: "POST", body: payload }),
   updateError: (errorId, payload) =>

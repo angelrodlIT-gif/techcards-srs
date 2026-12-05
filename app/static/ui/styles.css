@@ -959,6 +959,22 @@ select {
   color: var(--success-text);
 }
 
+.kind-chip-link {
+  cursor: pointer;
+  appearance: none;
+  font-family: inherit;
+  line-height: inherit;
+  transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .kind-chip-link:hover {
+    border-color: var(--accent-border);
+    background: var(--accent-surface);
+    color: var(--accent-text);
+  }
+}
+
 /* Forms */
 .form-grid {
   display: flex;
@@ -2082,6 +2098,11 @@ select {
   min-width: 0;
 }
 
+.card-preview-item-highlighted {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 2px var(--accent-surface);
+}
+
 .card-preview-head {
   display: flex;
   align-items: flex-start;
@@ -2248,6 +2269,11 @@ select {
   flex-direction: column;
   gap: 10px;
   min-width: 0;
+}
+
+.error-card-highlighted {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 2px var(--accent-surface);
 }
 
 .error-diff {
