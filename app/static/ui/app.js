@@ -354,9 +354,11 @@ function loadDemoDataset(variant = "demo") {
   studyRequestSeq += 1;
   errorsRequestSeq += 1;
   errorsListApplySeq += 1;
+  pinnedRevalidateSeq += 1;
   pinnedFocusedError = null;
   lastErrorsListHasMore = false;
   deletedErrorIds.clear();
+  beyondCapErrorIds.clear();
   bumpUiInteraction();
   modal.close({ immediate: true });
   clearStudyAudio();
@@ -422,9 +424,11 @@ let dataModeEpoch = 0;
 let studyRequestSeq = 0;
 let errorsRequestSeq = 0;
 let errorsListApplySeq = 0;
+let pinnedRevalidateSeq = 0;
 let pinnedFocusedError = null;
 let lastErrorsListHasMore = false;
 const deletedErrorIds = new Set();
+const beyondCapErrorIds = new Set();
 
 function escapeAttrValue(value) {
   if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
@@ -449,12 +453,48 @@ function scrollHighlightedCard(cardId) {
   }
 }
 
+async function revalidatePinnedError(errorId) {
+  if (!errorId || state.demoMode) return;
+  const seq = ++pinnedRevalidateSeq;
+  const openedEpoch = dataModeEpoch;
+  const res = await api.getError(errorId);
+  if (state.demoMode || openedEpoch !== dataModeEpoch || seq !== pinnedRevalidateSeq) {
+    return;
+  }
+  if (!res.ok || !res.data) {
+    if (res.status === 404) {
+      deletedErrorIds.add(errorId);
+      beyondCapErrorIds.delete(errorId);
+      if (pinnedFocusedError?.id === errorId) pinnedFocusedError = null;
+      if (state.highlightedErrorId === errorId) state.highlightedErrorId = "";
+      state.errors = state.errors.filter((e) => e.id !== errorId);
+      renderIfView("errors");
+    }
+    return;
+  }
+  if (deletedErrorIds.has(errorId)) return;
+  const fresh = res.data;
+  if (pinnedFocusedError?.id === errorId) {
+    pinnedFocusedError = fresh;
+  }
+  const idx = state.errors.findIndex((e) => e.id === errorId);
+  if (idx >= 0) {
+    state.errors[idx] = fresh;
+    renderIfView("errors");
+  }
+}
+
 function applyErrorsList(items, { hasMore = false } = {}) {
   errorsListApplySeq += 1;
   lastErrorsListHasMore = Boolean(hasMore);
   const list = Array.isArray(items) ? items.filter((e) => !deletedErrorIds.has(e.id)) : [];
+  for (const item of list) {
+    beyondCapErrorIds.delete(item.id);
+  }
+  let pinnedIdToRevalidate = null;
   if (pinnedFocusedError) {
     if (deletedErrorIds.has(pinnedFocusedError.id)) {
+      beyondCapErrorIds.delete(pinnedFocusedError.id);
       if (state.highlightedErrorId === pinnedFocusedError.id) {
         state.highlightedErrorId = "";
       }
@@ -462,10 +502,14 @@ function applyErrorsList(items, { hasMore = false } = {}) {
     } else {
       const freshMatch = list.find((e) => e.id === pinnedFocusedError.id);
       if (freshMatch) {
-        pinnedFocusedError = freshMatch;
+        beyondCapErrorIds.delete(freshMatch.id);
+        pinnedFocusedError = null;
       } else if (hasMore) {
         list.push(pinnedFocusedError);
+        beyondCapErrorIds.add(pinnedFocusedError.id);
+        pinnedIdToRevalidate = pinnedFocusedError.id;
       } else {
+        beyondCapErrorIds.delete(pinnedFocusedError.id);
         if (state.highlightedErrorId === pinnedFocusedError.id) {
           state.highlightedErrorId = "";
         }
@@ -477,6 +521,9 @@ function applyErrorsList(items, { hasMore = false } = {}) {
   state.errorsError = "";
   if (state.highlightedErrorId && !state.errors.some((e) => e.id === state.highlightedErrorId)) {
     state.highlightedErrorId = "";
+  }
+  if (pinnedIdToRevalidate !== null) {
+    revalidatePinnedError(pinnedIdToRevalidate);
   }
 }
 
@@ -851,8 +898,13 @@ function updateCmdSelection() {
   });
 }
 
+function isCommandPaletteOpen() {
+  return Boolean(cmdBackdrop && !cmdBackdrop.hidden);
+}
+
 function openCommandPalette() {
   if (!cmdBackdrop.hidden) return;
+  bumpUiInteraction();
   cmdPrevFocus = document.activeElement;
   cmdBackdrop.hidden = false;
   cmdInput.value = "";
@@ -863,6 +915,7 @@ function openCommandPalette() {
 
 function closeCommandPalette() {
   if (cmdBackdrop.hidden) return;
+  bumpUiInteraction();
   cmdBackdrop.hidden = true;
   if (cmdPrevFocus && typeof cmdPrevFocus.focus === "function") {
     cmdPrevFocus.focus();
@@ -985,9 +1038,11 @@ const actions = {
       studyRequestSeq += 1;
       errorsRequestSeq += 1;
       errorsListApplySeq += 1;
+      pinnedRevalidateSeq += 1;
       pinnedFocusedError = null;
       lastErrorsListHasMore = false;
       deletedErrorIds.clear();
+      beyondCapErrorIds.clear();
       bumpUiInteraction();
       modal.close({ immediate: true });
       clearStudyAudio();
@@ -1434,6 +1489,15 @@ const actions = {
       scrollHighlightedError(err.id);
     };
 
+    const removeMissingError = (id) => {
+      deletedErrorIds.add(id);
+      beyondCapErrorIds.delete(id);
+      if (pinnedFocusedError?.id === id) pinnedFocusedError = null;
+      if (state.highlightedErrorId === id) state.highlightedErrorId = "";
+      state.errors = state.errors.filter((e) => e.id !== id);
+      renderIfView("errors");
+    };
+
     if (state.demoMode) {
       const target = state.errors.find((e) => e.id === errorId);
       if (!target) {
@@ -1445,7 +1509,9 @@ const actions = {
     }
 
     const cached = state.errors.find((e) => e.id === errorId);
-    if (cached && !deletedErrorIds.has(errorId)) {
+    const isPinnedBeyondCap =
+      beyondCapErrorIds.has(errorId) || pinnedFocusedError?.id === errorId;
+    if (cached && !deletedErrorIds.has(errorId) && !isPinnedBeyondCap) {
       if (pinnedFocusedError && pinnedFocusedError.id !== cached.id) {
         pinnedFocusedError = null;
       }
@@ -1455,15 +1521,17 @@ const actions = {
 
     const applySeqAtFetch = errorsListApplySeq;
     const res = await api.getError(errorId);
-    if (state.demoMode || openedEpoch !== dataModeEpoch || interactionSeq !== uiInteractionSeq) {
+    if (
+      state.demoMode ||
+      openedEpoch !== dataModeEpoch ||
+      interactionSeq !== uiInteractionSeq ||
+      isCommandPaletteOpen()
+    ) {
       return;
     }
     if (!res.ok || !res.data) {
       if (res.status === 404) {
-        deletedErrorIds.add(errorId);
-        if (pinnedFocusedError?.id === errorId) pinnedFocusedError = null;
-        if (state.highlightedErrorId === errorId) state.highlightedErrorId = "";
-        state.errors = state.errors.filter((e) => e.id !== errorId);
+        removeMissingError(errorId);
         toast.show(`ERR-${errorId} ya no existe o fue eliminado.`, { tone: "error" });
       } else {
         toast.show(res.error || `No se pudo cargar ERR-${errorId}.`, { tone: "error" });
@@ -1476,21 +1544,53 @@ const actions = {
       return;
     }
 
-    const fetched = res.data;
+    let fetched = res.data;
     if (errorsListApplySeq > applySeqAtFetch) {
       const current = state.errors.find((e) => e.id === fetched.id);
-      if (current) {
+      if (current && !beyondCapErrorIds.has(current.id)) {
         activateError(current);
         return;
       }
       if (!lastErrorsListHasMore) {
+        removeMissingError(errorId);
         toast.show(`ERR-${errorId} ya no existe o fue eliminado.`, { tone: "error" });
         return;
       }
-      state.errors = [...state.errors, fetched];
-      pinnedFocusedError = fetched;
-      activateError(fetched);
-      return;
+      const recheckApplySeq = errorsListApplySeq;
+      const recheckRes = await api.getError(errorId);
+      if (
+        state.demoMode ||
+        openedEpoch !== dataModeEpoch ||
+        interactionSeq !== uiInteractionSeq ||
+        isCommandPaletteOpen()
+      ) {
+        return;
+      }
+      if (!recheckRes.ok || !recheckRes.data) {
+        if (recheckRes.status === 404) {
+          removeMissingError(errorId);
+          toast.show(`ERR-${errorId} ya no existe o fue eliminado.`, { tone: "error" });
+        } else {
+          toast.show(recheckRes.error || `No se pudo cargar ERR-${errorId}.`, { tone: "error" });
+        }
+        return;
+      }
+      if (deletedErrorIds.has(errorId)) {
+        toast.show(`ERR-${errorId} ya fue eliminado.`, { tone: "error" });
+        return;
+      }
+      if (errorsListApplySeq > recheckApplySeq) {
+        const latest = state.errors.find((e) => e.id === errorId && !beyondCapErrorIds.has(e.id));
+        if (latest) {
+          activateError(latest);
+          return;
+        }
+        toast.show(`ERR-${errorId} cambió mientras se actualizaba la lista. Inténtalo de nuevo.`, {
+          tone: "error",
+        });
+        return;
+      }
+      fetched = recheckRes.data;
     }
 
     const existingIdx = state.errors.findIndex((e) => e.id === fetched.id);
@@ -1499,6 +1599,7 @@ const actions = {
     } else {
       state.errors = [...state.errors, fetched];
     }
+    beyondCapErrorIds.add(fetched.id);
     pinnedFocusedError = fetched;
     activateError(fetched);
   },
@@ -1531,7 +1632,12 @@ const actions = {
     }
 
     const cardRes = await api.getCard(cardId);
-    if (state.demoMode || openedEpoch !== dataModeEpoch || interactionSeq !== uiInteractionSeq) {
+    if (
+      state.demoMode ||
+      openedEpoch !== dataModeEpoch ||
+      interactionSeq !== uiInteractionSeq ||
+      isCommandPaletteOpen()
+    ) {
       return;
     }
     if (!cardRes.ok || !cardRes.data) {
@@ -1552,7 +1658,12 @@ const actions = {
       api.listCards(deckId),
       api.listDueCards(deckId),
     ]);
-    if (state.demoMode || openedEpoch !== dataModeEpoch || interactionSeq !== uiInteractionSeq) {
+    if (
+      state.demoMode ||
+      openedEpoch !== dataModeEpoch ||
+      interactionSeq !== uiInteractionSeq ||
+      isCommandPaletteOpen()
+    ) {
       return;
     }
     if (!deckRes.ok || !deckRes.data) {
@@ -1569,6 +1680,64 @@ const actions = {
     }
 
     const deck = deckRes.data;
+    const fetchedCards = Array.isArray(cardsRes.data) ? cardsRes.data : [];
+    let inspectorCards = fetchedCards;
+    let targetCard = fetchedCards.find((c) => c.id === card.id) || null;
+
+    if (!targetCard) {
+      if (!cardsRes.hasMore) {
+        const existingDeckIdx = state.decks.findIndex((d) => d.id === deck.id);
+        if (existingDeckIdx >= 0) {
+          state.decks[existingDeckIdx] = deck;
+        } else {
+          state.decks = [...state.decks, deck];
+        }
+        const dueCount =
+          dueRes.ok && Array.isArray(dueRes.data)
+            ? dueRes.data.length
+            : fetchedCards.filter((c) => c.due_date <= state.todayKey).length;
+        const mastery = computeDeckMastery(fetchedCards);
+        state.deckStats[deck.id] = {
+          total: fetchedCards.length,
+          due: dueCount,
+          mastered: mastery.mastered,
+          cards: fetchedCards,
+        };
+        updateChrome();
+        toast.show(`La tarjeta #${cardId} ya no se encuentra en este mazo (pudo haber sido eliminada).`, {
+          tone: "error",
+        });
+        return;
+      }
+
+      const recheckRes = await api.getCard(cardId);
+      if (
+        state.demoMode ||
+        openedEpoch !== dataModeEpoch ||
+        interactionSeq !== uiInteractionSeq ||
+        isCommandPaletteOpen()
+      ) {
+        return;
+      }
+      if (!recheckRes.ok || !recheckRes.data) {
+        toast.show(
+          recheckRes.status === 404
+            ? `La tarjeta #${cardId} ya no existe o fue eliminada.`
+            : recheckRes.error || `No se pudo cargar la tarjeta #${cardId}.`,
+          { tone: "error" }
+        );
+        return;
+      }
+      if (recheckRes.data.deck_id !== deck.id) {
+        toast.show(`La tarjeta #${cardId} ya no se encuentra en este mazo (pudo haber sido eliminada).`, {
+          tone: "error",
+        });
+        return;
+      }
+      targetCard = recheckRes.data;
+      inspectorCards = [...fetchedCards, targetCard];
+    }
+
     const existingDeckIdx = state.decks.findIndex((d) => d.id === deck.id);
     if (existingDeckIdx >= 0) {
       state.decks[existingDeckIdx] = deck;
@@ -1576,28 +1745,20 @@ const actions = {
       state.decks = [...state.decks, deck];
     }
 
-    const fetchedCards = Array.isArray(cardsRes.data) ? cardsRes.data : [];
     const dueCount =
       dueRes.ok && Array.isArray(dueRes.data)
         ? dueRes.data.length
-        : fetchedCards.filter((c) => c.due_date <= state.todayKey).length;
-    const mastery = computeDeckMastery(fetchedCards);
+        : inspectorCards.filter((c) => c.due_date <= state.todayKey).length;
+    const mastery = computeDeckMastery(inspectorCards);
     state.deckStats[deck.id] = {
-      total: fetchedCards.length,
+      total: inspectorCards.length,
       due: dueCount,
       mastered: mastery.mastered,
-      cards: fetchedCards,
+      cards: inspectorCards,
     };
     updateChrome();
 
-    if (!fetchedCards.some((c) => c.id === card.id)) {
-      toast.show(`La tarjeta #${cardId} ya no se encuentra en este mazo (pudo haber sido eliminada).`, {
-        tone: "error",
-      });
-      return;
-    }
-
-    actions.openDeckInspector(deck.id, { highlightCardId: card.id });
+    actions.openDeckInspector(deck.id, { highlightCardId: targetCard.id });
   },
 
   openEditCardModal(returnDeckId, card) {
@@ -2118,6 +2279,7 @@ const actions = {
                   return;
                 }
                 deletedErrorIds.add(err.id);
+                beyondCapErrorIds.delete(err.id);
                 if (pinnedFocusedError?.id === err.id) pinnedFocusedError = null;
                 if (state.highlightedErrorId === err.id) state.highlightedErrorId = "";
                 state.errors = state.errors.filter((e) => e.id !== err.id);

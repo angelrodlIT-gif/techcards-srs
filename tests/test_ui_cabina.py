@@ -1491,3 +1491,432 @@ assert.ok(err50.textContent.includes("Fresh server correction"));
 assert.ok(!err50.textContent.includes("Stale correction"));
 """
     )
+
+
+def test_ui_capped_reload_and_cached_link_drop_deleted_beyond_cap_error():
+    """Sol R1 #1A: Capped reload and cached link revalidate beyond-cap errors and drop 404s."""
+    _run_ui_node_test(
+        r"""
+let err1050Deleted = false;
+let err1051Deleted = false;
+let studyErrorId = 1050;
+
+function makePage(offset) {
+  const arr = [];
+  for (let i = 0; i < 100; i += 1) {
+    const id = offset + i + 1;
+    arr.push({
+      id, attempted: `a${id}`, corrected: `c${id}`,
+      rationale: "r", status: "draft", card_id: id === 2 ? 200 : null,
+    });
+  }
+  return arr;
+}
+
+globalThis.fetch = async (url, opts = {}) => {
+  const path = String(url);
+  if (path === "/health") return jsonResponse({ status: "ok" });
+  if (path.startsWith("/decks?")) {
+    return jsonResponse([{ id: 1, name: "Cloud", description: "" }]);
+  }
+  if (path.startsWith("/decks/1/due")) return jsonResponse([]);
+  if (path.startsWith("/cards?deck_id=1&")) {
+    return jsonResponse([
+      {
+        id: 200, deck_id: 1, front: "Q1051", back: "A1051",
+        kind: "vocabulary", due_date: "2026-01-01", repetitions: 0, error_id: 1051,
+      },
+    ]);
+  }
+  if (path.startsWith("/errors?")) {
+    const u = new URL(`http://local${path}`);
+    const offset = Number(u.searchParams.get("offset") || "0");
+    return jsonResponse(makePage(offset));
+  }
+  if (path === "/errors/1/discard" && opts.method === "POST") {
+    return jsonResponse({
+      id: 1, attempted: "a1", corrected: "c1",
+      rationale: "r", status: "discarded", card_id: null,
+    });
+  }
+  if (path === "/errors/1050") {
+    if (err1050Deleted) return jsonResponse({ detail: "Not found" }, 404);
+    return jsonResponse({
+      id: 1050, attempted: "beyond 1050", corrected: "fixed 1050",
+      rationale: "r", status: "approved", card_id: 10500,
+    });
+  }
+  if (path === "/errors/1051") {
+    if (err1051Deleted) return jsonResponse({ detail: "Not found" }, 404);
+    return jsonResponse({
+      id: 1051, attempted: "beyond 1051", corrected: "fixed 1051",
+      rationale: "r", status: "approved", card_id: 10510,
+    });
+  }
+  if (path === "/templates") return jsonResponse([]);
+  if (path.startsWith("/sources")) return jsonResponse([]);
+  if (path.startsWith("/analytics/learning")) return emptyAnalytics();
+  if (path.startsWith("/study/next")) {
+    return jsonResponse({
+      card_id: studyErrorId * 10, deck_id: 1, front: `Q${studyErrorId}`, kind: "vocabulary",
+      source_label: `error:${studyErrorId}`, error_id: studyErrorId, due_date: "2026-01-01",
+      repetitions: 0, interval_days: 0, ease_factor: 2.5,
+    });
+  }
+  if (path.startsWith("/study/") && path.endsWith("/reveal")) {
+    return jsonResponse({
+      card_id: 10500, back: "A1050", example_sentence: "", notes: "",
+    });
+  }
+  if (path.startsWith("/study/") && path.endsWith("/grade") && opts.method === "POST") {
+    return jsonResponse({ ok: true });
+  }
+  return jsonResponse({ detail: `unhandled ${path}` }, 404);
+};
+
+await import(appUrl);
+await flush(20);
+
+const main = byId.get("main-content");
+const toasts = byId.get("toast-region");
+
+// 1. Focus beyond-cap ERR-1050 so it is pinned on the board
+byId.get("nav-study").click();
+await flush(6);
+findButtonByText(main, "ERR-1050").click();
+await flush(6);
+assert.ok(main.querySelector('.error-card[data-error-id="1050"]'));
+
+// Another tab deletes ERR-1050, then this tab triggers a capped reload via discard
+err1050Deleted = true;
+const err1 = main.querySelector('.error-card[data-error-id="1"]');
+findButtonByText(err1, "Descartar").click();
+await flush(25);
+assert.equal(
+  main.querySelector('.error-card[data-error-id="1050"]'),
+  null,
+  "Capped reload must revalidate and drop deleted beyond-cap ERR-1050"
+);
+
+// 2. Focus beyond-cap ERR-1051 via Deck Inspector, then another tab deletes it before any reload
+findButtonByText(main, "Tarjeta #200").click();
+await flush(4);
+findButtonByText(byId.get("modal-body"), "ERR-1051").click();
+await flush(6);
+assert.ok(main.querySelector('.error-card[data-error-id="1051"]'));
+
+// Click cached link to ERR-1051 after another tab deletes it (no reload in between)
+findButtonByText(main, "Tarjeta #200").click();
+await flush(4);
+err1051Deleted = true;
+findButtonByText(byId.get("modal-body"), "ERR-1051").click();
+await flush(6);
+assert.equal(
+  main.querySelector('.error-card[data-error-id="1051"]'),
+  null,
+  "Cached link to beyond-cap ERR-1051 must revalidate and not open stale row"
+);
+assert.ok(toasts.querySelectorAll(".toast-error").length >= 1);
+"""
+    )
+
+
+def test_ui_delayed_get_error_does_not_reinsert_deleted_error_after_capped_reload():
+    """Sol R1 #1B: Delayed GET /errors/{id} must not reinsert deleted row after capped reload."""
+    _run_ui_node_test(
+        r"""
+let reloadPhase = 0;
+let cappedReloadDeferred = null;
+const slowGetError1050 = deferred();
+let getError1050Calls = 0;
+
+function makePage(offset) {
+  const arr = [];
+  for (let i = 0; i < 100; i += 1) {
+    const id = offset + i + 1;
+    arr.push({
+      id, attempted: `a${id}`, corrected: `c${id}`,
+      rationale: "r", status: "draft", card_id: id === 2 ? 200 : null,
+    });
+  }
+  return arr;
+}
+
+globalThis.fetch = async (url, opts = {}) => {
+  const path = String(url);
+  if (path === "/health") return jsonResponse({ status: "ok" });
+  if (path.startsWith("/decks?")) {
+    return jsonResponse([{ id: 1, name: "Cloud", description: "" }]);
+  }
+  if (path.startsWith("/decks/1/due")) return jsonResponse([]);
+  if (path.startsWith("/cards?deck_id=1&")) {
+    return jsonResponse([
+      {
+        id: 200, deck_id: 1, front: "Q1051", back: "A1051",
+        kind: "vocabulary", due_date: "2026-01-01", repetitions: 0, error_id: 1051,
+      },
+    ]);
+  }
+  if (path.startsWith("/errors?")) {
+    const u = new URL(`http://local${path}`);
+    const offset = Number(u.searchParams.get("offset") || "0");
+    if (offset === 0) reloadPhase += 1;
+    if (reloadPhase === 2 && offset === 0) {
+      cappedReloadDeferred = deferred();
+      return cappedReloadDeferred.promise;
+    }
+    return jsonResponse(makePage(offset));
+  }
+  if (path === "/errors/1/discard" && opts.method === "POST") {
+    return jsonResponse({
+      id: 1, attempted: "a1", corrected: "c1",
+      rationale: "r", status: "discarded", card_id: null,
+    });
+  }
+  if (path === "/errors/1050") {
+    getError1050Calls += 1;
+    if (getError1050Calls === 1) return slowGetError1050.promise;
+    return jsonResponse({ detail: "Not found" }, 404);
+  }
+  if (path === "/templates") return jsonResponse([]);
+  if (path.startsWith("/sources")) return jsonResponse([]);
+  if (path.startsWith("/analytics/learning")) return emptyAnalytics();
+  if (path.startsWith("/study/next")) {
+    return jsonResponse({
+      card_id: 10500, deck_id: 1, front: "Q1050", kind: "vocabulary",
+      source_label: "error:1050", error_id: 1050, due_date: "2026-01-01",
+      repetitions: 0, interval_days: 0, ease_factor: 2.5,
+    });
+  }
+  return jsonResponse({ detail: `unhandled ${path}` }, 404);
+};
+
+await import(appUrl);
+await flush(20);
+
+const main = byId.get("main-content");
+const toasts = byId.get("toast-region");
+
+// Start a capped board reload that stays in flight
+byId.get("nav-errors").click();
+await flush(4);
+const err1 = main.querySelector('.error-card[data-error-id="1"]');
+findButtonByText(err1, "Descartar").click();
+await flush(4);
+assert.ok(cappedReloadDeferred, "Expected pending capped reload");
+
+// Navigate to Study and click ERR-1050; first GET /errors/1050 stays pending
+byId.get("nav-study").click();
+await flush(4);
+findButtonByText(main, "ERR-1050").click();
+await flush(4);
+
+// Capped reload finishes (hasMore === true) while ERR-1050 was deleted on server
+cappedReloadDeferred.resolve(jsonResponse(makePage(0)));
+await flush(20);
+
+// Delayed pre-deletion GET /errors/1050 #1 resolves with stale 200
+slowGetError1050.resolve(
+  jsonResponse({
+    id: 1050, attempted: "stale", corrected: "stale fix",
+    rationale: "r", status: "approved", card_id: 10500,
+  })
+);
+await flush(10);
+
+assert.equal(getError1050Calls, 2, "Must revalidate instead of inserting stale pre-reload row");
+assert.equal(
+  main.querySelector('.error-card[data-error-id="1050"]'),
+  null,
+  "Deleted ERR-1050 must not be reinserted"
+);
+assert.ok(toasts.querySelectorAll(".toast-error").length >= 1);
+"""
+    )
+
+
+def test_ui_inspect_linked_card_beyond_1000_card_deck_cap():
+    """Sol R1 #2: Beyond-1000 card opens when hasMore; !hasMore still treats missing as deleted."""
+    _run_ui_node_test(
+        r"""
+let card1051Calls = 0;
+
+function makeCardPage(deckId, offset) {
+  const arr = [];
+  for (let i = 0; i < 100; i += 1) {
+    const id = offset + i + 1;
+    arr.push({
+      id, deck_id: deckId, front: `Q${id}`, back: `A${id}`,
+      kind: "vocabulary", due_date: "2026-01-01", repetitions: 0, error_id: null,
+    });
+  }
+  return arr;
+}
+
+globalThis.fetch = async (url) => {
+  const path = String(url);
+  if (path === "/health") return jsonResponse({ status: "ok" });
+  if (path.startsWith("/decks?")) {
+    return jsonResponse([
+      { id: 1, name: "Huge Deck", description: "" },
+      { id: 2, name: "Small Deck", description: "" },
+    ]);
+  }
+  if (path.startsWith("/decks/1/due")) return jsonResponse([]);
+  if (path.startsWith("/decks/2/due")) return jsonResponse([]);
+  if (path.startsWith("/cards?deck_id=1&")) {
+    const u = new URL(`http://local${path}`);
+    const offset = Number(u.searchParams.get("offset") || "0");
+    return jsonResponse(makeCardPage(1, offset));
+  }
+  if (path.startsWith("/cards?deck_id=2&")) return jsonResponse([]);
+  if (path.startsWith("/errors?")) {
+    return jsonResponse([
+      { id: 30, attempted: "a", corrected: "b", rationale: "r", status: "approved", card_id: 1050 },
+      { id: 31, attempted: "c", corrected: "d", rationale: "r", status: "approved", card_id: 1051 },
+      { id: 32, attempted: "e", corrected: "f", rationale: "r", status: "approved", card_id: 2050 },
+    ]);
+  }
+  if (path === "/cards/1050") {
+    return jsonResponse({
+      id: 1050, deck_id: 1, front: "Beyond 1000 Q", back: "Beyond 1000 A",
+      kind: "vocabulary", due_date: "2026-01-01", repetitions: 0, error_id: 30,
+    });
+  }
+  if (path === "/cards/1051") {
+    card1051Calls += 1;
+    if (card1051Calls === 1) {
+      return jsonResponse({
+        id: 1051, deck_id: 1, front: "Vanished Q", back: "Vanished A",
+        kind: "vocabulary", due_date: "2026-01-01", repetitions: 0, error_id: 31,
+      });
+    }
+    return jsonResponse({ detail: "Not found" }, 404);
+  }
+  if (path === "/cards/2050") {
+    return jsonResponse({
+      id: 2050, deck_id: 2, front: "Deleted Small Deck Q", back: "A",
+      kind: "vocabulary", due_date: "2026-01-01", repetitions: 0, error_id: 32,
+    });
+  }
+  if (path === "/templates") return jsonResponse([]);
+  if (path.startsWith("/sources")) return jsonResponse([]);
+  if (path.startsWith("/analytics/learning")) return emptyAnalytics();
+  return jsonResponse({ detail: `unhandled ${path}` }, 404);
+};
+
+await import(appUrl);
+await flush(25);
+
+const main = byId.get("main-content");
+const modalBody = byId.get("modal-body");
+const toasts = byId.get("toast-region");
+byId.get("nav-errors").click();
+await flush(6);
+
+// 1. Valid card beyond 1,000-card deck cap opens and highlights cleanly
+findButtonByText(main, "Tarjeta #1050").click();
+await flush(25);
+assert.equal(byId.get("modal-backdrop").hidden, false);
+assert.equal(byId.get("modal-title").textContent, "Huge Deck");
+const card1050 = modalBody.querySelector('.card-preview-item[data-card-id="1050"]');
+assert.ok(card1050 && card1050.classList.contains("card-preview-item-highlight"));
+assert.equal(toasts.querySelectorAll(".toast-error").length, 0);
+
+// 2. Beyond-cap card deleted before re-check shows honest toast and does not open
+byId.get("modal-close-btn").click();
+await flush(4);
+findButtonByText(main, "Tarjeta #1051").click();
+await flush(25);
+assert.equal(byId.get("modal-backdrop").hidden, true);
+assert.equal(card1051Calls, 2);
+assert.equal(toasts.querySelectorAll(".toast-error").length, 1);
+
+// 3. Uncapped deck (!hasMore) missing card still treated as deleted
+findButtonByText(main, "Tarjeta #2050").click();
+await flush(10);
+assert.equal(byId.get("modal-backdrop").hidden, true);
+assert.equal(toasts.querySelectorAll(".toast-error").length, 2);
+"""
+    )
+
+
+def test_ui_command_palette_prevents_slow_card_lookup_from_stealing_focus():
+    """Sol R1 #3: Opening command palette via Ctrl+K stops slow card lookup from stealing focus."""
+    _run_ui_node_test(
+        r"""
+const slowCardDeferred = deferred();
+
+globalThis.fetch = async (url) => {
+  const path = String(url);
+  if (path === "/health") return jsonResponse({ status: "ok" });
+  if (path.startsWith("/decks?")) {
+    return jsonResponse([{ id: 1, name: "Cloud", description: "" }]);
+  }
+  if (path.startsWith("/decks/1/due")) return jsonResponse([]);
+  if (path.startsWith("/cards?deck_id=1&")) return jsonResponse([]);
+  if (path.startsWith("/errors?")) {
+    return jsonResponse([
+      { id: 90, attempted: "a", corrected: "b", rationale: "r", status: "approved", card_id: 901 },
+    ]);
+  }
+  if (path === "/cards/901") return slowCardDeferred.promise;
+  if (path === "/decks/99") {
+    return jsonResponse({ id: 99, name: "Other Deck", description: "" });
+  }
+  if (path.startsWith("/cards?deck_id=99&")) {
+    return jsonResponse([
+      {
+        id: 901, deck_id: 99, front: "Slow Card Q", back: "Slow Card A",
+        kind: "vocabulary", due_date: "2026-01-01", repetitions: 0, error_id: 90,
+      },
+    ]);
+  }
+  if (path.startsWith("/decks/99/due")) return jsonResponse([]);
+  if (path === "/templates") return jsonResponse([]);
+  if (path.startsWith("/sources")) return jsonResponse([]);
+  if (path.startsWith("/analytics/learning")) return emptyAnalytics();
+  return jsonResponse({ detail: `unhandled ${path}` }, 404);
+};
+
+await import(appUrl);
+await flush(8);
+
+const main = byId.get("main-content");
+const cmdBackdrop = byId.get("command-palette-backdrop");
+const cmdInput = byId.get("cmd-input");
+
+byId.get("nav-errors").click();
+await flush(4);
+
+// Click Tarjeta #901 -> triggers slow GET /cards/901 (not cached under numeric deck id)
+findButtonByText(main, "Tarjeta #901").click();
+await flush(2);
+
+// User opens Command Palette with Ctrl+K while lookup is pending
+document.dispatchEvent({
+  type: "keydown",
+  ctrlKey: true,
+  key: "k",
+  preventDefault() {},
+  stopPropagation() {},
+});
+await flush(2);
+
+assert.equal(cmdBackdrop.hidden, false, "Command palette should be open");
+assert.equal(document.activeElement, cmdInput, "Command palette input should have focus");
+
+// Now slow card lookup resolves
+slowCardDeferred.resolve(
+  jsonResponse({
+    id: 901, deck_id: 99, front: "Slow Card Q", back: "Slow Card A",
+    kind: "vocabulary", due_date: "2026-01-01", repetitions: 0, error_id: 90,
+  })
+);
+await flush(8);
+
+assert.equal(byId.get("modal-backdrop").hidden, true, "Delayed inspector must not open");
+assert.equal(cmdBackdrop.hidden, false, "Command palette must stay open");
+assert.equal(document.activeElement, cmdInput, "Command palette must retain focus");
+"""
+    )
