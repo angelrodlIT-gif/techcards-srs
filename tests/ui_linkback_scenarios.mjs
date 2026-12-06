@@ -910,4 +910,127 @@ await runScenario("#120 beyond-cap card reload omits deleted card in complete de
   assert.equal(state.deckStats["400"].cards[0].id, "8002");
 });
 
+await runScenario("#120 delayed getCard on already-loaded deck does not restore card omitted by complete refreshDeckStats", async () => {
+  state.view = "errors";
+  state.decks = [makeDeck({ id: "500", name: "Already Loaded Deck" })];
+  const survivingCard = makeCard({ id: "8502", deck_id: "500" });
+  const deletedCard = makeCard({ id: "8501", deck_id: "500" });
+  state.deckStats = {
+    "500": {
+      total: 1000,
+      due: 1,
+      mastered: 0,
+      cards: [survivingCard],
+      dueIds: new Set(["8502"]),
+      cardsCapped: true,
+      dueCapped: false,
+    },
+  };
+
+  const slowGetCard = createDeferred();
+  let listCardsMode = "complete";
+  const cappedPage = Array.from({ length: 100 }, (_, i) => makeCard({ id: `c500-${i}`, deck_id: "500" }));
+
+  fetchHandler = async (path) => {
+    if (path === "/cards/8501") return slowGetCard.promise;
+    if (path.startsWith("/decks/500/due")) return jsonResponse(200, [survivingCard]);
+    if (path.startsWith("/cards?deck_id=500")) {
+      return listCardsMode === "complete"
+        ? jsonResponse(200, [survivingCard])
+        : jsonResponse(200, cappedPage);
+    }
+    return jsonResponse(404, { detail: "unexpected" });
+  };
+
+  // Start inspectLinkedCard while deck and stats are already loaded (cardsCapped: true)
+  const inspectPromise = actions.inspectLinkedCard("8501");
+  await flushMicrotasks();
+
+  // Complete (uncapped) refreshDeckStats applies while GET /cards/8501 is in flight and omits 8501
+  await __test.refreshDeckStats(state.decks);
+  assert.equal(state.deckStats["500"].cardsCapped, false);
+  assert.equal(state.deckStats["500"].cards.some((c) => c.id === "8501"), false);
+
+  // Even if a subsequent capped refreshDeckStats applies, 8501 must remain omitted
+  listCardsMode = "capped";
+  await __test.refreshDeckStats(state.decks);
+  assert.equal(state.deckStats["500"].cardsCapped, true);
+
+  // Delayed 200 arrives for deleted card 8501 -> must NOT restore it or open inspector
+  slowGetCard.resolve(jsonResponse(200, deletedCard));
+  await inspectPromise;
+
+  assert.equal(modal.isOpen(), false);
+  assert.equal(state.deckStats["500"].cards.some((c) => c.id === "8501"), false);
+});
+
+await runScenario("#116 revalidatePinnedError started before edit does not overwrite saved row when reload fails", async () => {
+  state.view = "errors";
+  const initial = makeError({ id: "9501", status: "draft", card_id: null, corrected: "Before edit" });
+  fetchHandler = async (path) => {
+    if (path === "/errors/9501") return jsonResponse(200, initial);
+    return jsonResponse(404, { detail: "unexpected" });
+  };
+  await actions.focusError("9501");
+  assert.equal(__test.getTrackingSnapshot().pinnedFocusedError?.id, "9501");
+
+  // Start revalidation before edit
+  const slowReval = createDeferred();
+  const slowReload = createDeferred();
+  fetchHandler = async (path) => {
+    if (path === "/errors/9501") return slowReval.promise;
+    if (path.startsWith("/errors?")) return slowReload.promise;
+    return jsonResponse(404, { detail: "unexpected" });
+  };
+
+  const revalPromise = __test.revalidatePinnedError("9501");
+  await flushMicrotasks();
+
+  // Edit succeeds locally (upsertErrorInState bumps pinnedApplySeq) and triggers post-edit reload
+  const edited = makeError({ id: "9501", status: "draft", card_id: null, corrected: "After edit saved" });
+  __test.upsertErrorInState(edited);
+  const reloadPromise = actions.loadErrors();
+  await flushMicrotasks();
+
+  // Delayed pre-edit revalidation resolves while post-edit reload is still pending
+  slowReval.resolve(jsonResponse(200, initial));
+  await revalPromise;
+
+  // Post-edit reload fails -> board must still show the saved edit, never the stale pre-edit text
+  slowReload.resolve(jsonResponse(500, { detail: "Reload failed" }));
+  await reloadPromise;
+
+  assert.equal(state.errors.find((e) => e.id === "9501")?.corrected, "After edit saved");
+  assert.equal(__test.getTrackingSnapshot().pinnedFocusedError?.corrected, "After edit saved");
+});
+
+await runScenario("#92 applyErrorsList syncs errorsMobileCol when pending reload moves focused error from draft to approved", async () => {
+  state.view = "errors";
+  const err10 = makeError({ id: "10", status: "draft", card_id: null, corrected: "Draft version" });
+  __test.applyErrorsList([err10], { hasMore: false });
+
+  const deferredList = createDeferred();
+  fetchHandler = async (path) => {
+    if (path.startsWith("/errors?")) return deferredList.promise;
+    return jsonResponse(404, { detail: "unexpected" });
+  };
+
+  const reloadPromise = actions.loadErrors();
+  await flushMicrotasks();
+
+  // Focusing cached draft selects mobile Draft column
+  await actions.focusError("10");
+  assert.equal(state.focusedErrorId, "10");
+  assert.equal(state.errorsMobileCol, "draft");
+
+  // Pending reload returns error 10 as Approved -> mobile column must sync to Approved
+  const approved10 = makeError({ id: "10", status: "approved", card_id: "42", corrected: "Approved version" });
+  deferredList.resolve(jsonResponse(200, [approved10]));
+  await reloadPromise;
+
+  assert.equal(state.focusedErrorId, "10");
+  assert.equal(state.errorsMobileCol, "approved");
+  assert.equal(state.errors.find((e) => e.id === "10")?.status, "approved");
+});
+
 console.log(`All ${passed} link-back scenarios passed.`);

@@ -433,8 +433,11 @@ let focusErrorRequestSeq = 0;
 let pinnedRevalidateSeq = 0;
 let pinnedApplySeq = 0;
 let pinnedFocusedError = null;
+let deckCardsApplySeq = 0;
 const deletedErrorIds = new Set();
 const lastSeenInListSeq = new Map();
+const lastCompleteDeckCardsApplySeq = new Map();
+const lastSeenCardInDeckSeq = new Map();
 const beyondCapCardIds = new Set();
 const deckDueRefreshSeq = new Map();
 
@@ -448,9 +451,23 @@ function resetLinkbackTracking() {
   pinnedFocusedError = null;
   deletedErrorIds.clear();
   lastSeenInListSeq.clear();
+  lastCompleteDeckCardsApplySeq.clear();
+  lastSeenCardInDeckSeq.clear();
   beyondCapCardIds.clear();
   deckDueRefreshSeq.clear();
   state.focusedErrorId = "";
+}
+
+function recordDeckCardsApply(deckId, cards, { complete = false } = {}) {
+  deckCardsApplySeq += 1;
+  for (const c of cards) {
+    if (c && c.id) {
+      lastSeenCardInDeckSeq.set(`${deckId}:${c.id}`, deckCardsApplySeq);
+    }
+  }
+  if (complete) {
+    lastCompleteDeckCardsApplySeq.set(deckId, deckCardsApplySeq);
+  }
 }
 
 function scrollElementIntoView(selector, root = document) {
@@ -479,7 +496,10 @@ function findCardLocation(cardId) {
   return null;
 }
 
-function upsertDeckInState(deck, { cards = [], dueList = [], cardsCapped = false, dueCapped = false } = {}) {
+function upsertDeckInState(
+  deck,
+  { cards = [], dueList = [], cardsCapped = false, dueCapped = false, cardsOk = true } = {}
+) {
   const existingIdx = state.decks.findIndex((d) => d.id === deck.id);
   if (existingIdx >= 0) {
     state.decks[existingIdx] = deck;
@@ -498,6 +518,9 @@ function upsertDeckInState(deck, { cards = [], dueList = [], cardsCapped = false
     cardsCapped: Boolean(cardsCapped),
     dueCapped: Boolean(dueCapped),
   };
+  if (cardsOk) {
+    recordDeckCardsApply(deck.id, cards, { complete: !cardsCapped });
+  }
 }
 
 async function refreshDeckDueCount(deckId) {
@@ -693,6 +716,13 @@ function applyErrorsList(items, { hasMore = false } = {}) {
   state.errors = filtered;
   state.errorsError = "";
 
+  if (state.focusedErrorId) {
+    const focused = filtered.find((e) => e.id === state.focusedErrorId);
+    if (focused?.status) {
+      state.errorsMobileCol = focused.status;
+    }
+  }
+
   if (shouldRevalidatePinnedId) {
     revalidatePinnedError(shouldRevalidatePinnedId);
   }
@@ -702,6 +732,7 @@ async function revalidatePinnedError(errorId) {
   if (state.demoMode || !errorId) return;
   const revSeq = ++pinnedRevalidateSeq;
   const applySeqAtFetch = errorsListApplySeq;
+  const pinnedSeqAtFetch = pinnedApplySeq;
   const openedEpoch = dataModeEpoch;
 
   const res = await api.getError(errorId);
@@ -709,7 +740,8 @@ async function revalidatePinnedError(errorId) {
     state.demoMode ||
     openedEpoch !== dataModeEpoch ||
     revSeq !== pinnedRevalidateSeq ||
-    errorsListApplySeq !== applySeqAtFetch
+    errorsListApplySeq !== applySeqAtFetch ||
+    pinnedApplySeq !== pinnedSeqAtFetch
   ) {
     return;
   }
@@ -739,6 +771,7 @@ async function revalidatePinnedError(errorId) {
 async function refreshDeckStats(decks) {
   const openedEpoch = dataModeEpoch;
   const stats = {};
+  const cardApplyMeta = [];
   await Promise.all(
     decks.map(async (deck) => {
       const [dueRes, cardsRes] = await Promise.all([
@@ -759,10 +792,20 @@ async function refreshDeckStats(decks) {
         cardsCapped: Boolean(cardsRes.ok && cardsRes.hasMore),
         dueCapped: Boolean(dueRes.ok && dueRes.hasMore),
       };
+      if (cardsRes.ok) {
+        cardApplyMeta.push({
+          deckId: deck.id,
+          cards,
+          complete: !cardsRes.hasMore,
+        });
+      }
     })
   );
   if (state.demoMode || openedEpoch !== dataModeEpoch) return;
   state.deckStats = stats;
+  for (const meta of cardApplyMeta) {
+    recordDeckCardsApply(meta.deckId, meta.cards, { complete: meta.complete });
+  }
   for (const cardId of Array.from(beyondCapCardIds)) {
     const loc = findCardLocation(cardId);
     if (!loc || !state.deckStats[loc.deckId]?.cardsCapped) {
@@ -2133,6 +2176,7 @@ const actions = {
     const actionSeq = ++modalActionSeq;
     const openedEpoch = dataModeEpoch;
     const openedView = state.view;
+    const deckCardsSeqAtFetch = deckCardsApplySeq;
 
     const locStats = loc ? state.deckStats[loc.deckId] : null;
     const needsRevalidation =
@@ -2219,6 +2263,7 @@ const actions = {
           dueList,
           cardsCapped: false,
           dueCapped: Boolean(dueRes.ok && dueRes.hasMore),
+          cardsOk: true,
         });
         removeCardFromDeckStats(card.id);
         updateChrome();
@@ -2232,6 +2277,7 @@ const actions = {
         dueList,
         cardsCapped: freshDeckCardsCapped,
         dueCapped: Boolean(dueRes.ok && dueRes.hasMore),
+        cardsOk: Boolean(cardsRes.ok),
       });
     } else if (!state.deckStats[deck.id]) {
       const [dueRes, cardsRes] = await Promise.all([
@@ -2258,6 +2304,7 @@ const actions = {
           dueList,
           cardsCapped: false,
           dueCapped: Boolean(dueRes.ok && dueRes.hasMore),
+          cardsOk: true,
         });
         removeCardFromDeckStats(card.id);
         updateChrome();
@@ -2271,7 +2318,22 @@ const actions = {
         dueList,
         cardsCapped: freshDeckCardsCapped,
         dueCapped: Boolean(dueRes.ok && dueRes.hasMore),
+        cardsOk: Boolean(cardsRes.ok),
       });
+    }
+
+    // #120: When deck and stats were already loaded, check whether any complete (uncapped)
+    // card list applied while GET /cards/{id} was in flight omitted card.id.
+    if (!loadedFreshDeck) {
+      const completeSeq = lastCompleteDeckCardsApplySeq.get(deck.id) ?? 0;
+      const seenSeq = lastSeenCardInDeckSeq.get(`${deck.id}:${card.id}`) ?? 0;
+      if (completeSeq > deckCardsSeqAtFetch && seenSeq < completeSeq) {
+        removeCardFromDeckStats(card.id);
+        updateChrome();
+        if (state.view === "dashboard") render();
+        toast.show(`La tarjeta #${targetCardId} fue eliminada en otra sesión.`, { tone: "error" });
+        return;
+      }
     }
 
     // #116: If the card moved from another loaded deck, remove it from the old deck first.
@@ -2747,6 +2809,7 @@ export const __test = {
     pinnedRevalidateSeq,
     pinnedApplySeq,
     pinnedFocusedError,
+    deckCardsApplySeq,
     deletedErrorIds: Array.from(deletedErrorIds),
     beyondCapCardIds: Array.from(beyondCapCardIds),
   }),
@@ -2760,6 +2823,7 @@ export const __test = {
     resetLinkbackTracking();
     errorsListApplySeq = 0;
     lastCompleteErrorsApplySeq = 0;
+    deckCardsApplySeq = 0;
     modal.close({ immediate: true });
     state.demoMode = false;
     state.demoData = null;
