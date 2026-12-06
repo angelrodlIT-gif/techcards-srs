@@ -572,7 +572,17 @@ export function renderStudyView(ctx) {
               })
             : null,
           card.error_id
-            ? h("span", { className: "kind-chip kind-chip-warn", textContent: "Remediación" })
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  className: "kind-chip kind-chip-warn kind-chip-link mono",
+                  "aria-label": `Ver error ERR-${card.error_id} en el tablero`,
+                  title: `Abrir ERR-${card.error_id} en el tablero de errores`,
+                  onClick: () => actions.focusError(card.error_id),
+                },
+                `Remediación · ERR-${card.error_id}`
+              )
             : null
         ),
         h("span", {
@@ -1518,7 +1528,7 @@ export function renderErrorsView(ctx) {
     )
   );
 
-  if (state.errorsLoading) {
+  if (state.errorsLoading && state.errors.length === 0) {
     return h(
       "div",
       { className: "studio-stack", "aria-busy": "true" },
@@ -1533,7 +1543,7 @@ export function renderErrorsView(ctx) {
     );
   }
 
-  if (state.errorsError) {
+  if (state.errorsError && state.errors.length === 0) {
     return h(
       "div",
       { className: "studio-stack" },
@@ -1606,10 +1616,15 @@ export function renderErrorsView(ctx) {
           : h(
               "div",
               { className: "kanban-cards" },
-              ...col.items.map((err) =>
-                h(
+              ...col.items.map((err) => {
+                const isFocused = state.focusedErrorId === err.id;
+                return h(
                   "article",
-                  { className: "error-card" },
+                  {
+                    className: `error-card${isFocused ? " error-card-highlight" : ""}`,
+                    dataset: { errorId: err.id },
+                    "aria-current": isFocused ? "true" : null,
+                  },
                   h(
                     "div",
                     { className: "error-diff" },
@@ -1622,7 +1637,17 @@ export function renderErrorsView(ctx) {
                     { className: "error-card-meta" },
                     h("span", { className: "mono", textContent: `ERR-${err.id}` }),
                     err.card_id
-                      ? h("span", { className: "kind-chip kind-chip-success mono", textContent: `Tarjeta #${err.card_id}` })
+                      ? h(
+                          "button",
+                          {
+                            type: "button",
+                            className: "kind-chip kind-chip-success kind-chip-link mono",
+                            "aria-label": `Inspeccionar tarjeta #${err.card_id}`,
+                            title: `Abrir tarjeta #${err.card_id} en su mazo`,
+                            onClick: () => actions.inspectLinkedCard(err.card_id),
+                          },
+                          `Tarjeta #${err.card_id}`
+                        )
                       : null
                   ),
                   h(
@@ -1675,8 +1700,8 @@ export function renderErrorsView(ctx) {
                       "Eliminar"
                     )
                   )
-                )
-              )
+                );
+              })
             )
       )
     )
@@ -2003,15 +2028,20 @@ export function buildDeckInspectorContent({
   deck,
   cards,
   stats,
+  highlightedCardId = "",
   onStudy,
   onEditDeck,
   onDeleteDeck,
   onEditCard,
   onDeleteCard,
+  onFocusError = null,
   onClose,
 }) {
   const PAGE_SIZE = 40;
-  let visibleCount = PAGE_SIZE;
+  const highlightIdx = highlightedCardId
+    ? cards.findIndex((c) => c.id === highlightedCardId)
+    : -1;
+  let visibleCount = highlightIdx >= PAGE_SIZE ? highlightIdx + 1 : PAGE_SIZE;
 
   const listWrap = h("div", { className: "card-preview-list" });
   const loadMoreWrap = h("div", { className: "form-actions", style: "justify-content:center;margin-top:12px;" });
@@ -2032,10 +2062,15 @@ export function buildDeckInspectorContent({
 
     const slice = cards.slice(0, visibleCount);
     slice.forEach((card) => {
+      const isHighlighted = Boolean(highlightedCardId && card.id === highlightedCardId);
       listWrap.append(
         h(
           "article",
-          { className: "card-preview-item" },
+          {
+            className: `card-preview-item${isHighlighted ? " card-preview-item-highlight" : ""}`,
+            dataset: { cardId: card.id },
+            "aria-current": isHighlighted ? "true" : null,
+          },
           h(
             "div",
             { className: "card-preview-head" },
@@ -2043,6 +2078,21 @@ export function buildDeckInspectorContent({
               "div",
               { style: "display:flex;flex-wrap:wrap;gap:6px;align-items:center;" },
               h("span", { className: "kind-chip kind-chip-accent", textContent: kindLabel(card.kind) }),
+              card.error_id && onFocusError
+                ? h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "kind-chip kind-chip-warn kind-chip-link mono",
+                      "aria-label": `Ver error ERR-${card.error_id} en el tablero`,
+                      title: `Abrir ERR-${card.error_id} en el tablero de errores`,
+                      onClick: () => onFocusError(card.error_id),
+                    },
+                    `ERR-${card.error_id}`
+                  )
+                : card.error_id
+                  ? h("span", { className: "kind-chip kind-chip-warn mono", textContent: `ERR-${card.error_id}` })
+                  : null,
               h("span", {
                 className: "muted tabular",
                 style: "font-size:12px",
@@ -2474,7 +2524,7 @@ export function buildApproveSourceModalContent({ source, decks, selectedDeckId, 
 }
 
 
-export function buildEditCardModalContent({ card, decks, onSubmit, onCancel }) {
+export function buildEditCardModalContent({ card, decks, onSubmit, onCancel, onFocusError = null }) {
   const validationHint = h("p", { className: "field-error", hidden: true });
   const deckSelect = h(
     "select",
@@ -2579,11 +2629,27 @@ export function buildEditCardModalContent({ card, decks, onSubmit, onCancel }) {
         submitBtn.disabled = false;
       },
     },
-    h("p", {
-      className: "field-hint",
-      style: "margin:0;",
-      textContent: "Editar los campos conserva tu historial y calendario SM-2.",
-    }),
+    h(
+      "div",
+      { style: "display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;" },
+      h("p", {
+        className: "field-hint",
+        style: "margin:0;",
+        textContent: "Editar los campos conserva tu historial y calendario SM-2.",
+      }),
+      card.error_id && onFocusError
+        ? h(
+            "button",
+            {
+              type: "button",
+              className: "kind-chip kind-chip-warn kind-chip-link mono",
+              "aria-label": `Ver error ERR-${card.error_id} en el tablero`,
+              onClick: () => onFocusError(card.error_id),
+            },
+            `ERR-${card.error_id}`
+          )
+        : null
+    ),
     h(
       "div",
       { className: "form-row-2" },

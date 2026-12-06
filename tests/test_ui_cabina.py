@@ -96,7 +96,16 @@ def test_ui_has_no_external_cdns_and_preserves_mobile_and_id_safeguards(client):
     api_js = client.get("/ui/api.js").text
     assert "quoteLargeIdFields" in api_js
     assert "parseJsonPreservingIds" in api_js
-    for client_fn in ("updateDeck", "updateCard", "updateSource", "updateError", "studyAudio"):
+    for client_fn in (
+        "getDeck",
+        "updateDeck",
+        "getCard",
+        "updateCard",
+        "updateSource",
+        "getError",
+        "updateError",
+        "studyAudio",
+    ):
         assert client_fn in api_js
 
     app_js = client.get("/ui/app.js").text
@@ -105,11 +114,31 @@ def test_ui_has_no_external_cdns_and_preserves_mobile_and_id_safeguards(client):
         "openEditCardModal",
         "openEditSourceModal",
         "openEditErrorModal",
+        "focusError",
+        "inspectLinkedCard",
+        "modalActionSeq",
+        "errorsListApplySeq",
+        "lastCompleteErrorsApplySeq",
+        "pinnedApplySeq",
+        "pinnedRevalidateSeq",
+        "refreshDeckDueCount",
+        "beyondCapCardIds",
+        "deletedErrorIds",
         "dataModeEpoch",
         "studyRequestSeq",
         "study.reveal.card_id !== study.card.card_id",
     ):
         assert handler in app_js
+
+    views_js = client.get("/ui/views.js").text
+    for marker in (
+        "actions.focusError",
+        "actions.inspectLinkedCard",
+        "error-card-highlight",
+        "card-preview-item-highlight",
+        "kind-chip-link",
+    ):
+        assert marker in views_js
 
     fixtures_js = client.get("/ui/fixtures.js").text
     assert "9007199254740993123" in fixtures_js
@@ -251,7 +280,25 @@ def test_ui_real_api_study_workflow(client):
 
     approved = client.post(f"/errors/{err_id}/approve", json={"deck_id": deck_id})
     assert approved.status_code == 201
-    assert approved.json()["error"]["status"] == "approved"
+    approved_body = approved.json()
+    assert approved_body["error"]["status"] == "approved"
+    linked_card_id = approved_body["card"]["id"]
+    assert approved_body["error"]["card_id"] == linked_card_id
+    assert approved_body["card"]["error_id"] == err_id
+
+    # Verify direct GET endpoints used by bidirectional link-back fallbacks
+    fetched_err = client.get(f"/errors/{err_id}")
+    assert fetched_err.status_code == 200
+    assert fetched_err.json()["card_id"] == linked_card_id
+
+    fetched_card = client.get(f"/cards/{linked_card_id}")
+    assert fetched_card.status_code == 200
+    assert fetched_card.json()["error_id"] == err_id
+    assert fetched_card.json()["deck_id"] == deck_id
+
+    fetched_deck = client.get(f"/decks/{deck_id}")
+    assert fetched_deck.status_code == 200
+    assert fetched_deck.json()["id"] == deck_id
 
     exported = client.get("/errors/export")
     assert exported.status_code == 200

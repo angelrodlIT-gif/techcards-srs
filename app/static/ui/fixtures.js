@@ -369,7 +369,7 @@ export function buildWorstCaseDataset() {
         "Answer 4",
       ],
       explanation: "Prueba de tarjeta extensa con diacritics (Đặng Thị Ngọc Hân) y texto largo al 200% zoom.",
-      error_id: "9007199254740999001",
+      error_id: "9007199254740999002",
       repetitions: 1,
       interval_days: 1,
       ease_factor: 2.5000000001,
