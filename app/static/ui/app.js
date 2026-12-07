@@ -552,19 +552,33 @@ function ensureDeckStatsEntry(deckId) {
 
 function findCardInDeckStats(cardId) {
   const targetId = String(cardId);
+  let best = null;
   for (const [deckId, stats] of Object.entries(state.deckStats)) {
     const cards = Array.isArray(stats?.cards) ? stats.cards : [];
     const index = cards.findIndex((c) => c.id === targetId);
-    if (index >= 0) {
-      return {
+    if (index < 0) continue;
+    const applySeq = stats?.lastFullRefreshApplySeq || 0;
+    const isBeyondCap = Boolean(stats?.beyondCapCardIds?.has(targetId));
+    if (
+      !best ||
+      applySeq > best.applySeq ||
+      (applySeq === best.applySeq && best.isBeyondCap && !isBeyondCap)
+    ) {
+      best = {
         deckId,
         card: cards[index],
         index,
-        isBeyondCap: Boolean(stats?.beyondCapCardIds?.has(targetId)),
+        isBeyondCap,
+        applySeq,
       };
     }
   }
-  return null;
+  return best;
+}
+
+function markLocalDueMutation(deckId) {
+  const nextSeq = (deckDueRefreshSeq[deckId] = (deckDueRefreshSeq[deckId] || 0) + 1);
+  deckDueAppliedSeq[deckId] = nextSeq;
 }
 
 async function refreshDeckDueCount(deckId) {
@@ -589,7 +603,7 @@ async function refreshDeckDueCount(deckId) {
 function removeCardFromDueAcrossDecks(cardId, removedLoc = null) {
   const targetId = String(cardId);
   const refreshedDecks = new Set();
-  // #118 Scenario B & #114.3: Scan all loaded decks for dueIds containing targetId
+  // #118 Scenario B, #114.3 & #127.3: Scan all loaded decks for dueIds containing targetId
   for (const [dId, st] of Object.entries(state.deckStats)) {
     if (!st) continue;
     const inDueIds = st.dueIds instanceof Set && st.dueIds.has(targetId);
@@ -598,8 +612,10 @@ function removeCardFromDueAcrossDecks(cardId, removedLoc = null) {
       if (st.dueCapped) {
         refreshedDecks.add(dId);
         refreshDeckDueCount(dId);
-      } else if (st.due > 0) {
-        st.due -= 1;
+      } else {
+        if (st.due > 0) st.due -= 1;
+        // #127.3: Advance due seq so an older in-flight full refresh cannot undo this local correction
+        markLocalDueMutation(dId);
       }
     }
   }
@@ -613,26 +629,29 @@ function removeCardFromDueAcrossDecks(cardId, removedLoc = null) {
 }
 
 function upsertCardInDeckStats(card, { skipDueAdjustment = false, markBeyondCap = true } = {}) {
-  const prevLoc = findCardInDeckStats(card.id);
   const isDue = Boolean(card.due_date && card.due_date <= state.todayKey);
 
-  // #116.3: Handle cross-deck move between two loaded decks
-  if (prevLoc && prevLoc.deckId !== card.deck_id) {
-    const oldStats = ensureDeckStatsEntry(prevLoc.deckId);
-    oldStats.cards = oldStats.cards.filter((c) => c.id !== card.id);
+  // #116.3: Handle cross-deck move between loaded decks (remove any stale copy in other decks)
+  for (const [dId, oldStats] of Object.entries(state.deckStats)) {
+    if (dId === card.deck_id || !oldStats || !Array.isArray(oldStats.cards)) continue;
+    const prevIdx = oldStats.cards.findIndex((c) => c.id === card.id);
+    if (prevIdx < 0) continue;
+    const prevCard = oldStats.cards[prevIdx];
+    oldStats.cards = [...oldStats.cards.slice(0, prevIdx), ...oldStats.cards.slice(prevIdx + 1)];
     if (oldStats.total > 0) oldStats.total -= 1;
     oldStats.mastered = computeDeckMastery(oldStats.cards).mastered;
-    oldStats.beyondCapCardIds.delete(card.id);
+    oldStats.beyondCapCardIds?.delete(card.id);
 
     const wasDueInOld =
-      oldStats.dueIds.has(card.id) ||
-      Boolean(prevLoc.card?.due_date && prevLoc.card.due_date <= state.todayKey);
-    oldStats.dueIds.delete(card.id);
+      oldStats.dueIds?.has(card.id) ||
+      Boolean(prevCard?.due_date && prevCard.due_date <= state.todayKey);
+    oldStats.dueIds?.delete(card.id);
     if (wasDueInOld) {
       if (oldStats.dueCapped) {
-        refreshDeckDueCount(prevLoc.deckId);
-      } else if (oldStats.due > 0) {
-        oldStats.due -= 1;
+        refreshDeckDueCount(dId);
+      } else {
+        if (oldStats.due > 0) oldStats.due -= 1;
+        markLocalDueMutation(dId);
       }
     }
   }
@@ -652,8 +671,9 @@ function upsertCardInDeckStats(card, { skipDueAdjustment = false, markBeyondCap 
         stats.dueIds.delete(card.id);
         if (stats.dueCapped) {
           refreshDeckDueCount(card.deck_id);
-        } else if (stats.due > 0) {
-          stats.due -= 1;
+        } else {
+          if (stats.due > 0) stats.due -= 1;
+          markLocalDueMutation(card.deck_id);
         }
       } else if (!wasDue && isDue) {
         if (stats.dueCapped) {
@@ -661,6 +681,7 @@ function upsertCardInDeckStats(card, { skipDueAdjustment = false, markBeyondCap 
         } else {
           stats.dueIds.add(card.id);
           stats.due += 1;
+          markLocalDueMutation(card.deck_id);
         }
       }
     }
@@ -679,8 +700,9 @@ function upsertCardInDeckStats(card, { skipDueAdjustment = false, markBeyondCap 
           stats.dueIds.delete(card.id);
           if (stats.dueCapped) {
             refreshDeckDueCount(card.deck_id);
-          } else if (stats.due > 0) {
-            stats.due -= 1;
+          } else {
+            if (stats.due > 0) stats.due -= 1;
+            markLocalDueMutation(card.deck_id);
           }
         }
       } else if (isDue) {
@@ -689,6 +711,7 @@ function upsertCardInDeckStats(card, { skipDueAdjustment = false, markBeyondCap 
         } else {
           stats.dueIds.add(card.id);
           stats.due += 1;
+          markLocalDueMutation(card.deck_id);
         }
       }
     }
@@ -771,6 +794,20 @@ function applyErrorsList(items, { capped = false } = {}) {
   pinnedRevalidateSeq += 1; // #112.1: invalidate pending revalidatePinnedError lookups
   if (!capped) {
     lastCompleteErrorsApplySeq = errorsListApplySeq; // #120.1
+    // #127.1: Complete reload omitting previously known error IDs proves deletion on server;
+    // record them in deletedErrorIds so delayed mutations (e.g. discardError) cannot resurrect them.
+    const freshIds = new Set(freshList.map((e) => e.id));
+    for (const prev of state.errors) {
+      if (prev?.id && !freshIds.has(prev.id)) {
+        deletedErrorIds.add(prev.id);
+      }
+    }
+    if (pinnedFocusedError?.id && !freshIds.has(pinnedFocusedError.id)) {
+      deletedErrorIds.add(pinnedFocusedError.id);
+    }
+    if (state.focusedErrorId && !freshIds.has(state.focusedErrorId)) {
+      deletedErrorIds.add(state.focusedErrorId);
+    }
   }
 
   let nextErrors = freshList;
@@ -786,7 +823,7 @@ function applyErrorsList(items, { capped = false } = {}) {
   if (effectivePinned) {
     const pinnedId = effectivePinned.id;
     if (deletedErrorIds.has(pinnedId)) {
-      pinnedFocusedError = null;
+      clearFocusIf(pinnedId);
     } else {
       const inFresh = freshList.find((e) => e.id === pinnedId);
       if (inFresh) {
@@ -794,6 +831,7 @@ function applyErrorsList(items, { capped = false } = {}) {
         pinnedApplySeq += 1;
       } else if (!capped) {
         // Complete reload omitted the pinned error -> deleted on server
+        deletedErrorIds.add(pinnedId);
         clearFocusIf(pinnedId);
       } else {
         // #94 & #125.3: Capped reload omitted focused error -> preserve & revalidate
@@ -1436,6 +1474,7 @@ const actions = {
 
       // #120.1: A complete (uncapped) reload ran after applySeqAtFetch and omitted targetId -> deletion evidence
       if (lastCompleteErrorsApplySeq > applySeqAtFetch) {
+        deletedErrorIds.add(targetId);
         clearFocusIf(targetId);
         toast.show(`ERR-${targetId} ya no existe.`, { tone: "error" });
         renderIfView("errors");
@@ -1482,6 +1521,7 @@ const actions = {
           return;
         }
         if (lastCompleteErrorsApplySeq > applySeq2) {
+          deletedErrorIds.add(targetId);
           clearFocusIf(targetId);
           toast.show(`ERR-${targetId} ya no existe.`, { tone: "error" });
           renderIfView("errors");
@@ -1652,14 +1692,13 @@ const actions = {
         return;
       }
 
-      if (fetchedDeck && !state.decks.some((d) => d.id === fetchedDeck.id)) {
-        state.decks = [...state.decks, fetchedDeck];
-      }
-
       // #125.1: If a fresher full refresh applied for this deck while our card-list was in flight,
       // do NOT overwrite state.deckStats[card.deck_id] with the older link-back snapshot.
       const freshStats = state.deckStats[card.deck_id];
       if (freshStats && (freshStats.lastFullRefreshApplySeq || 0) > applySeqBeforeDeckLoad) {
+        if (fetchedDeck && !state.decks.some((d) => d.id === fetchedDeck.id)) {
+          state.decks = [...state.decks, fetchedDeck];
+        }
         if (freshStats.cards.some((c) => c.id === card.id)) {
           actions.openDeckInspector(card.deck_id, { focusedCardId: card.id });
           return;
@@ -1677,12 +1716,24 @@ const actions = {
         }
         skipDueAdjustment = true;
       } else {
-        // #120.2: A failed card-list request MUST NEVER produce cardsCapped === false
-        const cardsOk = Boolean(cardsRes.ok);
-        const fetchedCards = cardsOk && Array.isArray(cardsRes.data) ? cardsRes.data : [];
-        const cardsCapped = cardsOk ? isListCapped(cardsRes) : true;
-        const dueOk = Boolean(dueRes.ok);
-        const canApplyDue = dueOk && (deckDueAppliedSeq[card.deck_id] || 0) <= dueReqSeq;
+        // #127.4: Require BOTH card list and due list to succeed before registering a beyond-cap deck
+        // or publishing stats; otherwise abort without leaving a partial deck entry or 1-card inspector.
+        if (!cardsRes.ok || !dueRes.ok) {
+          toast.show(
+            (!cardsRes.ok ? cardsRes.error : dueRes.error) ||
+              "No se pudieron cargar las tarjetas del mazo.",
+            { tone: "error" }
+          );
+          return;
+        }
+
+        if (fetchedDeck && !state.decks.some((d) => d.id === fetchedDeck.id)) {
+          state.decks = [...state.decks, fetchedDeck];
+        }
+
+        const fetchedCards = Array.isArray(cardsRes.data) ? cardsRes.data : [];
+        const cardsCapped = isListCapped(cardsRes);
+        const canApplyDue = (deckDueAppliedSeq[card.deck_id] || 0) <= dueReqSeq;
         const existingDueStats = state.deckStats[card.deck_id];
         let due = existingDueStats ? existingDueStats.due : 0;
         let dueIds = existingDueStats ? new Set(existingDueStats.dueIds) : new Set();
@@ -1695,9 +1746,7 @@ const actions = {
           dueCapped = isListCapped(dueRes);
           deckDueAppliedSeq[card.deck_id] = dueReqSeq;
         }
-        if (cardsOk) {
-          deckStatsApplySeq += 1;
-        }
+        deckStatsApplySeq += 1;
 
         state.deckStats[card.deck_id] = {
           total: fetchedCards.length,
@@ -1708,13 +1757,13 @@ const actions = {
           cardsCapped,
           dueCapped,
           beyondCapCardIds: new Set(),
-          lastFullRefreshApplySeq: cardsOk ? deckStatsApplySeq : 0,
-          hasFullStats: Boolean(cardsOk && dueOk),
+          lastFullRefreshApplySeq: deckStatsApplySeq,
+          hasFullStats: true,
         };
 
         // #120.2 & #122.1: If uncapped fresh list omitted card.id, check other decks before treating as deleted
         const inFresh = fetchedCards.some((c) => c.id === card.id);
-        if (cardsOk && cardsCapped === false && !inFresh) {
+        if (cardsCapped === false && !inFresh) {
           const movedLoc = findCardInDeckStats(card.id);
           if (movedLoc && movedLoc.deckId !== card.deck_id) {
             actions.openDeckInspector(movedLoc.deckId, { focusedCardId: card.id });
@@ -2658,8 +2707,18 @@ const actions = {
             render();
             return;
           }
+          const completeSeqAtStart = lastCompleteErrorsApplySeq;
           const res = await apiClient.approveError(errorItem.id, payload);
           if (state.demoMode || openedEpoch !== dataModeEpoch) return;
+          if (
+            deletedErrorIds.has(errorItem.id) ||
+            (lastCompleteErrorsApplySeq > completeSeqAtStart &&
+              !state.errors.some((e) => e.id === errorItem.id))
+          ) {
+            deletedErrorIds.add(errorItem.id);
+            modal.close();
+            return;
+          }
           if (!res.ok) {
             toast.show(res.error, { tone: "error" });
             if (res.status === 409) await loadErrors();
@@ -2706,9 +2765,15 @@ const actions = {
             render();
             return;
           }
+          const completeSeqAtStart = lastCompleteErrorsApplySeq;
           const res = await apiClient.updateError(errorItem.id, payload);
           if (state.demoMode || openedEpoch !== dataModeEpoch) return;
-          if (deletedErrorIds.has(errorItem.id)) {
+          if (
+            deletedErrorIds.has(errorItem.id) ||
+            (lastCompleteErrorsApplySeq > completeSeqAtStart &&
+              !state.errors.some((e) => e.id === errorItem.id))
+          ) {
+            deletedErrorIds.add(errorItem.id);
             modal.close();
             return;
           }
@@ -2749,10 +2814,18 @@ const actions = {
       return;
     }
     const openedEpoch = dataModeEpoch;
+    const completeSeqAtStart = lastCompleteErrorsApplySeq;
     const res = await apiClient.discardError(errorId);
-    // #114.2 & #114.1: Abort on mode switch or if error was deleted while discard was in flight
+    // #114.2, #114.1 & #127.1: Abort on mode switch or if error was deleted while discard was in flight
     if (state.demoMode || openedEpoch !== dataModeEpoch) return;
-    if (deletedErrorIds.has(errorId)) return;
+    if (
+      deletedErrorIds.has(errorId) ||
+      (lastCompleteErrorsApplySeq > completeSeqAtStart &&
+        !state.errors.some((e) => e.id === errorId))
+    ) {
+      deletedErrorIds.add(errorId);
+      return;
+    }
     if (!res.ok) {
       toast.show(res.error, { tone: "error" });
       if (res.status === 409) await loadErrors();

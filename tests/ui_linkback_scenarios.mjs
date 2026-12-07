@@ -1565,6 +1565,285 @@ scenario("#126.2: Pending revalidatePinnedError never overwrites a successful di
   assert.equal(h.ctrl.getDebugState().pinnedFocusedError?.status, "discarded");
 });
 
+scenario("#127.1: Delayed discardError never resurrects an error omitted by a complete reload", async () => {
+  const slowDiscard = deferred();
+  const h = createHarness({
+    discardError: () => slowDiscard.promise,
+    listErrors: async () => ({
+      ok: true,
+      status: 200,
+      data: [makeError("1", { status: "draft" })],
+      hasMore: false,
+      error: "",
+    }),
+  });
+
+  h.state.view = "errors";
+  h.state.errors = [
+    makeError("1", { status: "draft" }),
+    makeError("42", { status: "draft", corrected: "TO_BE_DELETED_ELSEWHERE" }),
+  ];
+
+  // Focus error 42
+  await h.actions.focusError("42");
+  assert.equal(h.state.focusedErrorId, "42");
+
+  // Start discardError("42") whose response is delayed
+  const discardP = h.actions.discardError("42");
+
+  // Another session deletes 42 and a complete (!hasMore) reload lands omitting 42
+  h.ctrl.applyErrorsList([makeError("1", { status: "draft" })], { capped: false });
+  assert.equal(h.state.focusedErrorId, "");
+  assert.ok(!h.state.errors.some((e) => e.id === "42"));
+  assert.ok(
+    h.ctrl.getDebugState().deletedErrorIds.has("42"),
+    "Complete reload omitting previously known error 42 must record it in deletedErrorIds"
+  );
+
+  // Delayed discardError resolves successfully with discarded row
+  slowDiscard.resolve({
+    ok: true,
+    status: 200,
+    data: makeError("42", { status: "discarded", corrected: "RESURRECTED_DISCARD" }),
+    error: "",
+  });
+  await discardP;
+
+  assert.ok(
+    !h.state.errors.some((e) => e.id === "42"),
+    "Delayed discardError must NOT reinsert error 42 after complete reload omitted it"
+  );
+  assert.equal(h.state.focusedErrorId, "");
+  assert.equal(
+    h.ctrl.upsertErrorInState(makeError("42", { status: "discarded" })),
+    false,
+    "upsertErrorInState must reject error ID omitted by complete reload"
+  );
+});
+
+scenario("#127.2: Fresher Deck B wins over stale Deck A when both caches briefly contain a moved card", async () => {
+  const slowGetCard = deferred();
+  const slowDeckACards = deferred();
+  const slowDeckADue = deferred();
+
+  const h = createHarness({
+    getCard: () => slowGetCard.promise,
+    listCards: (deckId) => {
+      if (deckId === "A") return slowDeckACards.promise;
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        data: [makeCard("77", "B", { front: "MOVED_TO_B" })],
+        hasMore: false,
+        error: "",
+      });
+    },
+    listDueCards: (deckId) => {
+      if (deckId === "A") return slowDeckADue.promise;
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        data: [makeCard("77", "B", { front: "MOVED_TO_B" })],
+        hasMore: false,
+        error: "",
+      });
+    },
+  });
+
+  // Deck A is FIRST in state.decks and state.deckStats insertion order
+  h.state.decks = [
+    { id: "A", name: "Old Deck A", description: "" },
+    { id: "B", name: "New Deck B", description: "" },
+  ];
+  h.state.deckStats["A"] = {
+    total: 1001,
+    due: 1,
+    mastered: 0,
+    cards: [makeCard("77", "A", { front: "STALE_IN_A" })],
+    dueIds: new Set(["77"]),
+    cardsCapped: true,
+    dueCapped: false,
+    beyondCapCardIds: new Set(["77"]),
+    lastFullRefreshApplySeq: 0,
+    hasFullStats: true,
+  };
+  h.state.deckStats["B"] = {
+    total: 0,
+    due: 0,
+    mastered: 0,
+    cards: [],
+    dueIds: new Set(),
+    cardsCapped: false,
+    dueCapped: false,
+    beyondCapCardIds: new Set(),
+    lastFullRefreshApplySeq: 0,
+    hasFullStats: true,
+  };
+
+  // Start link-back lookup for beyond-cap card 77
+  const inspectP = h.actions.inspectLinkedCard("77");
+
+  // Concurrent refreshDeckStats: Deck B lands FIRST while Deck A is still pending
+  const refreshP = h.ctrl.refreshDeckStats(h.state.decks);
+  await flushMicrotasks();
+
+  // Both Deck A (stale, seq 0) and Deck B (fresh, seq 1) currently contain card 77
+  assert.ok(h.state.deckStats["A"].cards.some((c) => c.id === "77"));
+  assert.ok(h.state.deckStats["B"].cards.some((c) => c.id === "77"));
+
+  // Delayed getCard resolves with stale deck_id = "A"
+  slowGetCard.resolve({
+    ok: true,
+    status: 200,
+    data: makeCard("77", "A", { front: "STALE_GET_CARD" }),
+    error: "",
+  });
+  await inspectP;
+
+  assert.equal(h.modals.length, 1);
+  assert.equal(
+    h.modals[0].title,
+    "New Deck B",
+    "Cross-deck check must pick fresher Deck B over stale Deck A regardless of cache key order"
+  );
+
+  // Cleanly finish pending Deck A refresh
+  slowDeckADue.resolve({ ok: true, status: 200, data: [], hasMore: false, error: "" });
+  slowDeckACards.resolve({ ok: true, status: 200, data: [], hasMore: true, error: "" });
+  await refreshP;
+});
+
+scenario("#127.3: Older full refreshDeckStats never undoes a 404 uncapped due-count correction", async () => {
+  const slowCards = deferred();
+  const h = createHarness({
+    getCard: async () => ({ ok: false, status: 404, data: null, error: "Card deleted" }),
+    listDueCards: async () => ({
+      ok: true,
+      status: 200,
+      data: [makeCard("10", "1"), makeCard("20", "1")],
+      hasMore: false,
+      error: "",
+    }),
+    listCards: () => slowCards.promise,
+  });
+
+  h.state.decks = [{ id: "1", name: "Deck 1", description: "" }];
+  h.state.deckStats["1"] = {
+    total: 2,
+    due: 2,
+    mastered: 0,
+    cards: [makeCard("10", "1"), makeCard("20", "1")],
+    dueIds: new Set(["10", "20"]),
+    cardsCapped: false,
+    dueCapped: false,
+    beyondCapCardIds: new Set(["10"]),
+    lastFullRefreshApplySeq: 0,
+    hasFullStats: true,
+  };
+
+  // Start full refresh (due list resolves immediately with stale [10, 20], listCards stays pending)
+  const fullP = h.ctrl.refreshDeckStats(h.state.decks);
+  await flushMicrotasks();
+
+  // While full refresh is pending, linked-card lookup gets 404 and updates uncapped dueIds/due locally
+  await h.actions.inspectLinkedCard("10");
+  assert.equal(h.state.deckStats["1"].due, 1);
+  assert.deepEqual([...h.state.deckStats["1"].dueIds], ["20"]);
+
+  // Now older full refresh completes
+  slowCards.resolve({
+    ok: true,
+    status: 200,
+    data: [makeCard("20", "1")],
+    hasMore: false,
+    error: "",
+  });
+  await fullP;
+
+  assert.equal(
+    h.state.deckStats["1"].due,
+    1,
+    "Older full refresh must NOT restore deleted card's due count on uncapped deck"
+  );
+  assert.deepEqual(
+    [...h.state.deckStats["1"].dueIds],
+    ["20"],
+    "Older full refresh must NOT restore deleted card into dueIds"
+  );
+});
+
+scenario("#127.4: Beyond-cap deck is NOT registered and inspector does NOT open when listCards or listDueCards fails", async () => {
+  // Case A: listCards fails while listDueCards succeeds
+  const hA = createHarness({
+    getCard: async () => ({
+      ok: true,
+      status: 200,
+      data: makeCard("701", "1007"),
+      error: "",
+    }),
+    getDeck: async (id) => ({
+      ok: true,
+      status: 200,
+      data: { id: String(id), name: "Beyond-Cap Deck 1007", description: "" },
+      error: "",
+    }),
+    listCards: async () => ({ ok: false, status: 500, data: null, hasMore: false, error: "Cards load failed" }),
+    listDueCards: async () => ({ ok: true, status: 200, data: [makeCard("701", "1007")], hasMore: false, error: "" }),
+  });
+
+  await hA.actions.inspectLinkedCard("701");
+
+  assert.ok(
+    !hA.state.decks.some((d) => d.id === "1007"),
+    "Case A: Beyond-cap deck must NOT be appended to state.decks when listCards fails"
+  );
+  assert.equal(
+    hA.state.deckStats["1007"],
+    undefined,
+    "Case A: Partial deckStats must NOT be published when listCards fails"
+  );
+  assert.equal(hA.modals.length, 0, "Case A: Misleading 1-card inspector must NOT open");
+  assert.ok(hA.toasts.some((t) => t.tone === "error"), "Case A: Error toast must be shown");
+
+  // Case B: listDueCards fails while listCards succeeds
+  const hB = createHarness({
+    getCard: async () => ({
+      ok: true,
+      status: 200,
+      data: makeCard("801", "1008"),
+      error: "",
+    }),
+    getDeck: async (id) => ({
+      ok: true,
+      status: 200,
+      data: { id: String(id), name: "Beyond-Cap Deck 1008", description: "" },
+      error: "",
+    }),
+    listCards: async () => ({
+      ok: true,
+      status: 200,
+      data: [makeCard("801", "1008"), makeCard("802", "1008")],
+      hasMore: false,
+      error: "",
+    }),
+    listDueCards: async () => ({ ok: false, status: 500, data: null, hasMore: false, error: "Due load failed" }),
+  });
+
+  await hB.actions.inspectLinkedCard("801");
+
+  assert.ok(
+    !hB.state.decks.some((d) => d.id === "1008"),
+    "Case B: Beyond-cap deck must NOT be appended to state.decks when listDueCards fails"
+  );
+  assert.equal(
+    hB.state.deckStats["1008"],
+    undefined,
+    "Case B: Partial deckStats must NOT be published when listDueCards fails"
+  );
+  assert.equal(hB.modals.length, 0, "Case B: Inspector must NOT open when listDueCards fails");
+  assert.ok(hB.toasts.some((t) => t.tone === "error"), "Case B: Error toast must be shown");
+});
+
 /* ==========================================================================
    Runner
    ========================================================================== */
