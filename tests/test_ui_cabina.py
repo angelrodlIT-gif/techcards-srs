@@ -1,5 +1,7 @@
 """Tests for the main Cabina UI routes, static assets, security, and API study flow."""
 
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -92,11 +94,22 @@ def test_ui_has_no_external_cdns_and_preserves_mobile_and_id_safeguards(client):
     assert "prefers-reduced-motion" in css
     assert "@media (hover: hover) and (pointer: fine)" in css
     assert "transition: all" not in css
+    assert ".error-card-focused" in css
+    assert ".card-preview-item-focused" in css
 
     api_js = client.get("/ui/api.js").text
     assert "quoteLargeIdFields" in api_js
     assert "parseJsonPreservingIds" in api_js
-    for client_fn in ("updateDeck", "updateCard", "updateSource", "updateError", "studyAudio"):
+    for client_fn in (
+        "getDeck",
+        "getCard",
+        "getError",
+        "updateDeck",
+        "updateCard",
+        "updateSource",
+        "updateError",
+        "studyAudio",
+    ):
         assert client_fn in api_js
 
     app_js = client.get("/ui/app.js").text
@@ -105,7 +118,19 @@ def test_ui_has_no_external_cdns_and_preserves_mobile_and_id_safeguards(client):
         "openEditCardModal",
         "openEditSourceModal",
         "openEditErrorModal",
+        "focusError",
+        "inspectLinkedCard",
         "dataModeEpoch",
+        "modalActionSeq",
+        "inspectCardSeq",
+        "errorsListApplySeq",
+        "lastCompleteErrorsApplySeq",
+        "pinnedRevalidateSeq",
+        "pinnedApplySeq",
+        "pinnedApplySeqAtStart",
+        "hasFullStats",
+        "deletedErrorIds",
+        "deckDueRefreshSeq",
         "studyRequestSeq",
         "study.reveal.card_id !== study.card.card_id",
     ):
@@ -113,6 +138,32 @@ def test_ui_has_no_external_cdns_and_preserves_mobile_and_id_safeguards(client):
 
     fixtures_js = client.get("/ui/fixtures.js").text
     assert "9007199254740993123" in fixtures_js
+
+
+def test_ui_js_syntax_and_linkback_scenarios():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node executable not available")
+
+    for js_file in sorted(UI_DIR.glob("*.js")):
+        res = subprocess.run(
+            [node, "--check", str(js_file)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, f"node --check failed for {js_file.name}: {res.stderr}"
+
+    scenarios_script = REPO_ROOT / "tests" / "ui_linkback_scenarios.mjs"
+    assert scenarios_script.is_file()
+    res = subprocess.run(
+        [node, str(scenarios_script)],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"ui_linkback_scenarios.mjs failed:\n{res.stdout}\n{res.stderr}"
 
 
 def test_ui_real_api_study_workflow(client):
@@ -252,6 +303,20 @@ def test_ui_real_api_study_workflow(client):
     approved = client.post(f"/errors/{err_id}/approve", json={"deck_id": deck_id})
     assert approved.status_code == 201
     assert approved.json()["error"]["status"] == "approved"
+    linked_card_id = approved.json()["card"]["id"]
+
+    # Bidirectional single-resource link-back lookups used by /ui/
+    fetched_err = client.get(f"/errors/{err_id}")
+    assert fetched_err.status_code == 200
+    assert fetched_err.json()["card_id"] == linked_card_id
+
+    fetched_card = client.get(f"/cards/{linked_card_id}")
+    assert fetched_card.status_code == 200
+    assert fetched_card.json()["error_id"] == err_id
+
+    fetched_deck = client.get(f"/decks/{deck_id}")
+    assert fetched_deck.status_code == 200
+    assert fetched_deck.json()["id"] == deck_id
 
     exported = client.get("/errors/export")
     assert exported.status_code == 200

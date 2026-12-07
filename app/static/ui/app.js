@@ -38,6 +38,7 @@ import {
 } from "./views.js";
 
 const THEME_STORAGE_KEY = "techcards:ui:theme";
+const LIST_PAGE_CAP = 1000;
 const VIEW_TITLES = {
   dashboard: "Cabina",
   study: "Modo foco",
@@ -46,115 +47,195 @@ const VIEW_TITLES = {
   analytics: "Analítica",
 };
 
-const isMac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
+function isListCapped(res) {
+  return Boolean(res?.hasMore) || (Array.isArray(res?.data) && res.data.length >= LIST_PAGE_CAP);
+}
 
-const todayKey = toCancunDateKey();
-const initialDateKeys = getLastNDaysKeys(84, todayKey);
+export function createAppController(overrides = {}) {
+  const apiClient = overrides.api || api;
+  const headless = Boolean(overrides.headless) || typeof document === "undefined";
+  const isMac =
+    typeof navigator !== "undefined" &&
+    /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
 
-const state = {
-  isMac,
-  todayKey,
-  view: "dashboard",
-  createTab: "manual",
-  templateCategory: "all",
-  sourceFilter: "all",
-  errorsMobileCol: "draft",
+  const todayKey = overrides.todayKey || toCancunDateKey();
+  const initialDateKeys = getLastNDaysKeys(84, todayKey);
 
-  // Data mode: real API by default; demo/worst-case strictly opt-in & read-only to API
-  demoMode: false,
-  demoVariant: "demo", // "demo" | "worst"
-  demoData: null,
+  const state = {
+    isMac,
+    todayKey,
+    view: "dashboard",
+    createTab: "manual",
+    templateCategory: "all",
+    sourceFilter: "all",
+    errorsMobileCol: "draft",
 
-  apiStatus: "connecting", // "connecting" | "ok" | "demo" | "error"
-  loadingInitial: true,
-  loadError: "",
+    // Data mode: real API by default; demo/worst-case strictly opt-in & read-only to API
+    demoMode: false,
+    demoVariant: "demo", // "demo" | "worst"
+    demoData: null,
 
-  decks: [],
-  deckStats: {}, // { [deckId]: { total, due, mastered, cards } }
-  selectedDeckId: "",
-  lastGeneratedCards: [],
+    apiStatus: "connecting", // "connecting" | "ok" | "demo" | "error"
+    loadingInitial: true,
+    loadError: "",
 
-  templates: [],
-  templatesLoading: false,
-  templatesError: "",
-  addedTemplateIds: new Set(),
+    decks: [],
+    deckStats: {}, // { [deckId]: { total, due, mastered, cards, dueIds, cardsCapped, dueCapped, beyondCapCardIds, lastFullRefreshApplySeq } }
+    selectedDeckId: "",
+    lastGeneratedCards: [],
 
-  sources: [],
-  sourcesLoading: false,
-  sourcesError: "",
+    templates: [],
+    templatesLoading: false,
+    templatesError: "",
+    addedTemplateIds: new Set(),
 
-  errors: [],
-  errorsLoading: false,
-  errorsError: "",
+    sources: [],
+    sourcesLoading: false,
+    sourcesError: "",
 
-  heatmap: {
-    dateKeys: initialDateKeys,
-    counts: Object.fromEntries(initialDateKeys.map((k) => [k, 0])),
-    loading: true,
-    error: "",
-  },
-  sessionCompletedToday: 0,
+    errors: [],
+    errorsLoading: false,
+    errorsError: "",
+    focusedErrorId: "",
+    highlightedErrorId: "",
 
-  analytics: {
-    preset: "all",
-    start: "",
-    end: "",
-    data: null,
-    loading: false,
-    error: "",
-  },
+    heatmap: {
+      dateKeys: initialDateKeys,
+      counts: Object.fromEntries(initialDateKeys.map((k) => [k, 0])),
+      loading: true,
+      error: "",
+    },
+    sessionCompletedToday: 0,
 
-  study: {
-    deckId: "",
-    filterKind: "",
-    remediationOnly: false,
-    initialDueCount: 0,
-    card: null,
-    reveal: null,
-    loading: false,
-    revealing: false,
-    grading: false,
-    error: "",
-    sessionHistory: [],
-    audioLoading: false,
-    audioUrl: "",
-    audioError: "",
-  },
-};
+    analytics: {
+      preset: "all",
+      start: "",
+      end: "",
+      data: null,
+      loading: false,
+      error: "",
+    },
 
-/* ==========================================================================
-   DOM References & Core UI Services
-   ========================================================================== */
+    study: {
+      deckId: "",
+      filterKind: "",
+      remediationOnly: false,
+      initialDueCount: 0,
+      card: null,
+      reveal: null,
+      loading: false,
+      revealing: false,
+      grading: false,
+      error: "",
+      sessionHistory: [],
+      audioLoading: false,
+      audioUrl: "",
+      audioError: "",
+    },
+  };
 
-const shellEl = document.getElementById("app-shell");
-const mainEl = document.getElementById("main-content");
-const mobileTitleEl = document.getElementById("mobile-view-title");
-const apiStatusLabelEl = document.getElementById("api-status-label");
-const apiStatusDotEl = document.getElementById("api-status-dot");
-const mobileStatusDotEl = document.getElementById("mobile-status-dot");
-const navBadgeDueEl = document.getElementById("nav-badge-due");
-const navBadgeErrorsEl = document.getElementById("nav-badge-errors");
-const mobileBadgeDueEl = document.getElementById("mobile-badge-due");
-const demoToggleEl = document.getElementById("demo-mode-toggle");
-const demoVariantBarEl = document.getElementById("demo-variant-bar");
-const demoBannerEl = document.getElementById("demo-banner");
-const demoBannerTitleEl = document.getElementById("demo-banner-title");
-const demoBannerDescEl = document.getElementById("demo-banner-desc");
-const themeToggleBtn = document.getElementById("theme-toggle-btn");
-const themeToggleLabel = document.getElementById("theme-toggle-label");
-const themeToggleIcon = document.getElementById("theme-toggle-icon");
-const mobileThemeIcon = document.getElementById("mobile-theme-icon");
-const themeColorMeta = document.getElementById("theme-color-meta");
-const cmdShortcutHint = document.getElementById("cmd-shortcut-hint");
+  /* ==========================================================================
+     DOM References & Core UI Services
+     ========================================================================== */
 
-const toast = createToastManager(document.getElementById("toast-region"));
-const modal = createModalManager({
-  backdrop: document.getElementById("modal-backdrop"),
-  panel: document.getElementById("modal-panel"),
-  titleEl: document.getElementById("modal-title"),
-  bodyEl: document.getElementById("modal-body"),
-  closeBtn: document.getElementById("modal-close-btn"),
-});
+  const byId = (id) => (!headless && typeof document !== "undefined" ? document.getElementById(id) : null);
+
+  const shellEl = byId("app-shell");
+  const mainEl = byId("main-content");
+  const mobileTitleEl = byId("mobile-view-title");
+  const apiStatusLabelEl = byId("api-status-label");
+  const apiStatusDotEl = byId("api-status-dot");
+  const mobileStatusDotEl = byId("mobile-status-dot");
+  const navBadgeDueEl = byId("nav-badge-due");
+  const navBadgeErrorsEl = byId("nav-badge-errors");
+  const mobileBadgeDueEl = byId("mobile-badge-due");
+  const demoToggleEl = byId("demo-mode-toggle");
+  const demoVariantBarEl = byId("demo-variant-bar");
+  const demoBannerEl = byId("demo-banner");
+  const demoBannerTitleEl = byId("demo-banner-title");
+  const demoBannerDescEl = byId("demo-banner-desc");
+  const themeToggleBtn = byId("theme-toggle-btn");
+  const themeToggleLabel = byId("theme-toggle-label");
+  const themeToggleIcon = byId("theme-toggle-icon");
+  const mobileThemeIcon = byId("mobile-theme-icon");
+  const themeColorMeta = byId("theme-color-meta");
+  const cmdShortcutHint = byId("cmd-shortcut-hint");
+
+  const toast = overrides.toast || (
+    !headless
+      ? createToastManager(byId("toast-region"))
+      : { show: () => {} }
+  );
+
+  let modalActionSeq = 0;
+  let inspectCardSeq = 0;
+  let errorsRequestSeq = 0;
+  let errorsListApplySeq = 0;
+  let lastCompleteErrorsApplySeq = 0;
+  let focusErrorRequestSeq = 0;
+  let pinnedRevalidateSeq = 0;
+  let pinnedApplySeq = 0;
+  let pinnedFocusedError = null;
+  const deletedErrorIds = new Set();
+
+  let deckStatsApplySeq = 0;
+  const deckFullRefreshReqSeq = {};
+  const deckFullRefreshAppliedReqSeq = {};
+  const deckDueRefreshSeq = {};
+  const deckDueAppliedSeq = {};
+
+  const rawModal = overrides.modal || (
+    !headless
+      ? createModalManager({
+          backdrop: byId("modal-backdrop"),
+          panel: byId("modal-panel"),
+          titleEl: byId("modal-title"),
+          bodyEl: byId("modal-body"),
+          closeBtn: byId("modal-close-btn"),
+        })
+      : {
+          _open: false,
+          open() {
+            this._open = true;
+          },
+          close() {
+            this._open = false;
+          },
+          isOpen() {
+            return this._open;
+          },
+        }
+  );
+
+  const modal = {
+    open(opts) {
+      modalActionSeq += 1;
+      return rawModal.open(opts);
+    },
+    close(opts) {
+      modalActionSeq += 1;
+      return rawModal.close(opts);
+    },
+    isOpen() {
+      return rawModal.isOpen();
+    },
+  };
+
+  function scrollSelectorIntoView(selector) {
+    if (overrides.scrollSelectorIntoView) {
+      overrides.scrollSelectorIntoView(selector);
+      return;
+    }
+    if (headless || typeof document === "undefined") return;
+    const scroll = () => {
+      const target = document.querySelector(selector);
+      if (target && typeof target.scrollIntoView === "function") {
+        target.scrollIntoView({ block: "center", behavior: "smooth" });
+      }
+    };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(scroll);
+    else scroll();
+  }
 
 /* ==========================================================================
    Theme Management (Dark default, persisted in localStorage)
@@ -199,6 +280,12 @@ function toggleTheme() {
    ========================================================================== */
 
 function updateChrome() {
+  if (overrides.updateChrome) {
+    overrides.updateChrome(state);
+    return;
+  }
+  if (headless || !shellEl) return;
+
   const isFocus = state.view === "study";
   shellEl.classList.toggle("focus-active", isFocus);
   document.body.classList.toggle("focus-mode-body", isFocus);
@@ -232,7 +319,7 @@ function updateChrome() {
   if (demoToggleEl) demoToggleEl.checked = state.demoMode;
   if (demoVariantBarEl) demoVariantBarEl.hidden = !state.demoMode;
   if (demoBannerEl) demoBannerEl.hidden = !state.demoMode;
-  if (state.demoMode) {
+  if (state.demoMode && demoBannerTitleEl && demoBannerDescEl) {
     demoBannerTitleEl.textContent =
       state.demoVariant === "worst" ? "Modo Peor caso (break-ui)" : "Modo Datos demo";
     demoBannerDescEl.textContent =
@@ -270,6 +357,8 @@ function renderIfView(...views) {
 }
 
 function hasUnsavedMainFormInput() {
+  if (overrides.hasUnsavedMainFormInput) return overrides.hasUnsavedMainFormInput();
+  if (headless || !mainEl) return false;
   const active = document.activeElement;
   if (active && mainEl.contains(active) && /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName)) {
     return true;
@@ -282,6 +371,11 @@ function hasUnsavedMainFormInput() {
 
 function render() {
   updateChrome();
+  if (overrides.render) {
+    overrides.render({ state, actions });
+    return;
+  }
+  if (headless || !mainEl) return;
   const ctx = { state, actions };
   let content;
   switch (state.view) {
@@ -320,30 +414,58 @@ function computeDemoDeckStats(data) {
   const stats = {};
   for (const deck of data.decks) {
     const cards = data.cards.filter((c) => c.deck_id === deck.id);
+    const dueCards = cards.filter((c) => c.due_date <= state.todayKey);
+    const dueIds = new Set(dueCards.map((c) => c.id));
     if (deck._syntheticTotalCards !== undefined) {
       stats[deck.id] = {
         total: deck._syntheticTotalCards,
         due: deck._syntheticDueCards,
         mastered: deck._syntheticMasteredCards,
         cards,
+        dueIds,
+        cardsCapped: false,
+        dueCapped: false,
+        beyondCapCardIds: new Set(),
+        lastFullRefreshApplySeq: 0,
+        hasFullStats: true,
       };
     } else {
-      const due = cards.filter((c) => c.due_date <= state.todayKey).length;
       const mastery = computeDeckMastery(cards);
       stats[deck.id] = {
         total: cards.length,
-        due,
+        due: dueCards.length,
         mastered: mastery.mastered,
         cards,
+        dueIds,
+        cardsCapped: false,
+        dueCapped: false,
+        beyondCapCardIds: new Set(),
+        lastFullRefreshApplySeq: 0,
+        hasFullStats: true,
       };
     }
   }
   return stats;
 }
 
+function resetLinkbackTracking() {
+  inspectCardSeq += 1;
+  errorsRequestSeq += 1;
+  errorsListApplySeq += 1;
+  lastCompleteErrorsApplySeq = 0;
+  focusErrorRequestSeq += 1;
+  pinnedRevalidateSeq += 1;
+  pinnedApplySeq += 1;
+  pinnedFocusedError = null;
+  deletedErrorIds.clear();
+  state.focusedErrorId = "";
+  state.highlightedErrorId = "";
+}
+
 function loadDemoDataset(variant = "demo") {
   dataModeEpoch += 1;
   studyRequestSeq += 1;
+  resetLinkbackTracking();
   modal.close({ immediate: true });
   clearStudyAudio();
 
@@ -388,6 +510,7 @@ function loadDemoDataset(variant = "demo") {
 }
 
 function syncUrlDemoParam(mode) {
+  if (headless || typeof window === "undefined") return;
   try {
     const url = new URL(window.location.href);
     if (!mode) url.searchParams.delete("data");
@@ -399,33 +522,376 @@ function syncUrlDemoParam(mode) {
 }
 
 /* ==========================================================================
-   Real API Loaders
+   Real API Loaders & Link-Back Race-Safety Helpers
    ========================================================================== */
 
 let heatmapSeq = 0;
 let dataModeEpoch = 0;
 let studyRequestSeq = 0;
 
+function ensureDeckStatsEntry(deckId) {
+  if (!state.deckStats[deckId]) {
+    state.deckStats[deckId] = {
+      total: 0,
+      due: 0,
+      mastered: 0,
+      cards: [],
+      dueIds: new Set(),
+      cardsCapped: true,
+      dueCapped: false,
+      beyondCapCardIds: new Set(),
+      lastFullRefreshApplySeq: 0,
+      hasFullStats: false,
+    };
+  }
+  const st = state.deckStats[deckId];
+  if (!(st.dueIds instanceof Set)) st.dueIds = new Set();
+  if (!(st.beyondCapCardIds instanceof Set)) st.beyondCapCardIds = new Set();
+  return st;
+}
+
+function findCardInDeckStats(cardId) {
+  const targetId = String(cardId);
+  for (const [deckId, stats] of Object.entries(state.deckStats)) {
+    const cards = Array.isArray(stats?.cards) ? stats.cards : [];
+    const index = cards.findIndex((c) => c.id === targetId);
+    if (index >= 0) {
+      return {
+        deckId,
+        card: cards[index],
+        index,
+        isBeyondCap: Boolean(stats?.beyondCapCardIds?.has(targetId)),
+      };
+    }
+  }
+  return null;
+}
+
+async function refreshDeckDueCount(deckId) {
+  if (state.demoMode) return;
+  const openedEpoch = dataModeEpoch;
+  const seq = (deckDueRefreshSeq[deckId] = (deckDueRefreshSeq[deckId] || 0) + 1);
+  const dueRes = await apiClient.listDueCards(deckId);
+  if (state.demoMode || openedEpoch !== dataModeEpoch) return;
+  // #124.3 & #125.2: Abort if a newer due refresh OR newer full deck refresh already applied for this deck
+  if ((deckDueAppliedSeq[deckId] || 0) > seq) return;
+  if (!dueRes.ok) return;
+  const stats = state.deckStats[deckId];
+  if (!stats) return;
+  deckDueAppliedSeq[deckId] = seq;
+  const dueData = Array.isArray(dueRes.data) ? dueRes.data : [];
+  stats.due = dueData.length;
+  stats.dueIds = new Set(dueData.map((c) => c.id));
+  stats.dueCapped = isListCapped(dueRes);
+  updateChrome();
+}
+
+function removeCardFromDueAcrossDecks(cardId, removedLoc = null) {
+  const targetId = String(cardId);
+  const refreshedDecks = new Set();
+  // #118 Scenario B & #114.3: Scan all loaded decks for dueIds containing targetId
+  for (const [dId, st] of Object.entries(state.deckStats)) {
+    if (!st) continue;
+    const inDueIds = st.dueIds instanceof Set && st.dueIds.has(targetId);
+    if (inDueIds) {
+      st.dueIds.delete(targetId);
+      if (st.dueCapped) {
+        refreshedDecks.add(dId);
+        refreshDeckDueCount(dId);
+      } else if (st.due > 0) {
+        st.due -= 1;
+      }
+    }
+  }
+  if (removedLoc && !refreshedDecks.has(removedLoc.deckId)) {
+    const st = state.deckStats[removedLoc.deckId];
+    const wasDue = Boolean(removedLoc.card?.due_date && removedLoc.card.due_date <= state.todayKey);
+    if (st && wasDue && st.dueCapped) {
+      refreshDeckDueCount(removedLoc.deckId);
+    }
+  }
+}
+
+function upsertCardInDeckStats(card, { skipDueAdjustment = false, markBeyondCap = true } = {}) {
+  const prevLoc = findCardInDeckStats(card.id);
+  const isDue = Boolean(card.due_date && card.due_date <= state.todayKey);
+
+  // #116.3: Handle cross-deck move between two loaded decks
+  if (prevLoc && prevLoc.deckId !== card.deck_id) {
+    const oldStats = ensureDeckStatsEntry(prevLoc.deckId);
+    oldStats.cards = oldStats.cards.filter((c) => c.id !== card.id);
+    if (oldStats.total > 0) oldStats.total -= 1;
+    oldStats.mastered = computeDeckMastery(oldStats.cards).mastered;
+    oldStats.beyondCapCardIds.delete(card.id);
+
+    const wasDueInOld =
+      oldStats.dueIds.has(card.id) ||
+      Boolean(prevLoc.card?.due_date && prevLoc.card.due_date <= state.todayKey);
+    oldStats.dueIds.delete(card.id);
+    if (wasDueInOld) {
+      if (oldStats.dueCapped) {
+        refreshDeckDueCount(prevLoc.deckId);
+      } else if (oldStats.due > 0) {
+        oldStats.due -= 1;
+      }
+    }
+  }
+
+  const stats = ensureDeckStatsEntry(card.deck_id);
+  const idx = stats.cards.findIndex((c) => c.id === card.id);
+
+  if (idx >= 0) {
+    const prevCard = stats.cards[idx];
+    stats.cards = [...stats.cards.slice(0, idx), card, ...stats.cards.slice(idx + 1)];
+    stats.mastered = computeDeckMastery(stats.cards).mastered;
+    if (!skipDueAdjustment) {
+      const wasDue =
+        stats.dueIds.has(card.id) ||
+        Boolean(prevCard?.due_date && prevCard.due_date <= state.todayKey);
+      if (wasDue && !isDue) {
+        stats.dueIds.delete(card.id);
+        if (stats.dueCapped) {
+          refreshDeckDueCount(card.deck_id);
+        } else if (stats.due > 0) {
+          stats.due -= 1;
+        }
+      } else if (!wasDue && isDue) {
+        if (stats.dueCapped) {
+          refreshDeckDueCount(card.deck_id);
+        } else {
+          stats.dueIds.add(card.id);
+          stats.due += 1;
+        }
+      }
+    }
+  } else {
+    // Uncached card (e.g., beyond 1,000-card list cap or moved from another deck)
+    stats.cards = [...stats.cards, card];
+    stats.total = Math.max(stats.total + 1, stats.cards.length);
+    stats.mastered = computeDeckMastery(stats.cards).mastered;
+    if (markBeyondCap) {
+      stats.beyondCapCardIds.add(card.id);
+    }
+    if (!skipDueAdjustment) {
+      // #118 Scenario A: Card was in dueIds but has been reviewed elsewhere (!isDue)
+      if (stats.dueIds.has(card.id)) {
+        if (!isDue) {
+          stats.dueIds.delete(card.id);
+          if (stats.dueCapped) {
+            refreshDeckDueCount(card.deck_id);
+          } else if (stats.due > 0) {
+            stats.due -= 1;
+          }
+        }
+      } else if (isDue) {
+        if (stats.dueCapped) {
+          refreshDeckDueCount(card.deck_id);
+        } else {
+          stats.dueIds.add(card.id);
+          stats.due += 1;
+        }
+      }
+    }
+  }
+
+  updateChrome();
+}
+
+function upsertErrorInState(errorItem) {
+  if (!errorItem || !errorItem.id) return false;
+  if (deletedErrorIds.has(errorItem.id)) return false; // #114.1
+  if (pinnedFocusedError?.id === errorItem.id || state.focusedErrorId === errorItem.id) {
+    pinnedRevalidateSeq += 1; // #126: invalidate any in-flight revalidation for this focused/pinned error
+  }
+  const idx = state.errors.findIndex((e) => e.id === errorItem.id);
+  if (idx >= 0) {
+    state.errors = [
+      ...state.errors.slice(0, idx),
+      errorItem,
+      ...state.errors.slice(idx + 1),
+    ];
+  } else {
+    state.errors = [errorItem, ...state.errors];
+  }
+  // #122.2: Sync mobile column immediately on focused error status transition
+  if (state.focusedErrorId === errorItem.id && errorItem.status) {
+    state.errorsMobileCol = errorItem.status;
+  }
+  return true;
+}
+
+function clearFocusIf(errorId) {
+  if (state.focusedErrorId === errorId) state.focusedErrorId = "";
+  if (state.highlightedErrorId === errorId) state.highlightedErrorId = "";
+  if (pinnedFocusedError?.id === errorId) pinnedFocusedError = null;
+}
+
+async function revalidatePinnedError(errorId) {
+  if (state.demoMode) return;
+  const targetId = String(errorId);
+  if (deletedErrorIds.has(targetId)) return;
+  const openedEpoch = dataModeEpoch;
+  const revSeq = ++pinnedRevalidateSeq;
+  const applySeqAtStart = errorsListApplySeq;
+  const pinnedApplySeqAtStart = pinnedApplySeq;
+
+  const res = await apiClient.getError(targetId);
+  if (state.demoMode || openedEpoch !== dataModeEpoch) return; // #114.2
+  // #112.1 & #126: Invalidated by a newer board list application, newer revalidation, or newer local mutation
+  if (
+    revSeq !== pinnedRevalidateSeq ||
+    errorsListApplySeq !== applySeqAtStart ||
+    pinnedApplySeq !== pinnedApplySeqAtStart
+  ) {
+    return;
+  }
+  if (deletedErrorIds.has(targetId)) return; // #114.1
+  // #112.1: Never replace pinnedFocusedError if user focused a different error B
+  if (state.focusedErrorId && state.focusedErrorId !== targetId) return;
+  if (pinnedFocusedError && pinnedFocusedError.id !== targetId) return;
+
+  if (res.status === 404) {
+    deletedErrorIds.add(targetId);
+    state.errors = state.errors.filter((e) => e.id !== targetId);
+    clearFocusIf(targetId);
+    renderIfView("errors");
+    return;
+  }
+  if (!res.ok || !res.data) return;
+
+  pinnedApplySeq += 1; // #116.1
+  pinnedFocusedError = res.data;
+  upsertErrorInState(res.data);
+  renderIfView("errors");
+}
+
+function applyErrorsList(items, { capped = false } = {}) {
+  const freshList = (Array.isArray(items) ? items : []).filter((e) => !deletedErrorIds.has(e.id));
+  errorsListApplySeq += 1; // #96
+  pinnedRevalidateSeq += 1; // #112.1: invalidate pending revalidatePinnedError lookups
+  if (!capped) {
+    lastCompleteErrorsApplySeq = errorsListApplySeq; // #120.1
+  }
+
+  let nextErrors = freshList;
+  let needsRevalidateId = "";
+
+  // #125.3: Protect an actively focused row across capped reloads even if not yet pinned
+  const effectivePinned =
+    pinnedFocusedError ||
+    (state.focusedErrorId
+      ? state.errors.find((e) => e.id === state.focusedErrorId) || null
+      : null);
+
+  if (effectivePinned) {
+    const pinnedId = effectivePinned.id;
+    if (deletedErrorIds.has(pinnedId)) {
+      pinnedFocusedError = null;
+    } else {
+      const inFresh = freshList.find((e) => e.id === pinnedId);
+      if (inFresh) {
+        pinnedFocusedError = inFresh;
+        pinnedApplySeq += 1;
+      } else if (!capped) {
+        // Complete reload omitted the pinned error -> deleted on server
+        clearFocusIf(pinnedId);
+      } else {
+        // #94 & #125.3: Capped reload omitted focused error -> preserve & revalidate
+        pinnedFocusedError = effectivePinned;
+        nextErrors = [pinnedFocusedError, ...freshList];
+        needsRevalidateId = pinnedId;
+      }
+    }
+  }
+
+  state.errors = nextErrors;
+  state.errorsError = "";
+
+  if (state.focusedErrorId) {
+    const focused = state.errors.find((e) => e.id === state.focusedErrorId);
+    if (focused && focused.status) {
+      state.errorsMobileCol = focused.status;
+    }
+  }
+
+  if (needsRevalidateId) {
+    revalidatePinnedError(needsRevalidateId);
+  }
+}
+
 async function refreshDeckStats(decks) {
-  const stats = {};
+  if (state.demoMode) return;
+  const openedEpoch = dataModeEpoch;
+  const deckList = Array.isArray(decks) ? decks : [];
+  const validDeckIds = new Set(deckList.map((d) => d.id));
+
   await Promise.all(
-    decks.map(async (deck) => {
+    deckList.map(async (deck) => {
+      const reqSeq = (deckFullRefreshReqSeq[deck.id] = (deckFullRefreshReqSeq[deck.id] || 0) + 1);
+      const dueReqSeq = (deckDueRefreshSeq[deck.id] = (deckDueRefreshSeq[deck.id] || 0) + 1);
       const [dueRes, cardsRes] = await Promise.all([
-        api.listDueCards(deck.id),
-        api.listCards(deck.id),
+        apiClient.listDueCards(deck.id),
+        apiClient.listCards(deck.id),
       ]);
-      const cards = cardsRes.ok ? cardsRes.data : [];
-      const due = dueRes.ok ? dueRes.data.length : 0;
-      const mastery = computeDeckMastery(cards);
-      stats[deck.id] = {
-        total: cards.length,
+      if (state.demoMode || openedEpoch !== dataModeEpoch) return;
+      if ((deckFullRefreshAppliedReqSeq[deck.id] || 0) > reqSeq) return;
+      deckFullRefreshAppliedReqSeq[deck.id] = reqSeq;
+
+      const prev = ensureDeckStatsEntry(deck.id);
+
+      let cards = prev.cards;
+      let total = prev.total;
+      let mastered = prev.mastered;
+      let cardsCapped = prev.cardsCapped !== undefined ? prev.cardsCapped : true;
+      let beyondCapCardIds = new Set(prev.beyondCapCardIds);
+      let lastFullRefreshApplySeq = prev.lastFullRefreshApplySeq || 0;
+
+      if (cardsRes.ok) {
+        cards = Array.isArray(cardsRes.data) ? cardsRes.data : [];
+        total = cards.length;
+        mastered = computeDeckMastery(cards).mastered;
+        cardsCapped = isListCapped(cardsRes);
+        beyondCapCardIds = new Set();
+        deckStatsApplySeq += 1;
+        lastFullRefreshApplySeq = deckStatsApplySeq;
+      }
+      // #120.2: A failed card-list request must NEVER produce cardsCapped === false.
+
+      let due = prev.due;
+      let dueIds = new Set(prev.dueIds);
+      let dueCapped = Boolean(prev.dueCapped);
+
+      // #124.3 & #125.2: Preserve fresher due state if a newer refreshDeckDueCount already applied
+      if (dueRes.ok && (deckDueAppliedSeq[deck.id] || 0) <= dueReqSeq) {
+        const dueData = Array.isArray(dueRes.data) ? dueRes.data : [];
+        due = dueData.length;
+        dueIds = new Set(dueData.map((c) => c.id));
+        dueCapped = isListCapped(dueRes);
+        deckDueAppliedSeq[deck.id] = dueReqSeq;
+      }
+
+      state.deckStats[deck.id] = {
+        total,
         due,
-        mastered: mastery.mastered,
+        mastered,
         cards,
+        dueIds,
+        cardsCapped,
+        dueCapped,
+        beyondCapCardIds,
+        lastFullRefreshApplySeq,
+        hasFullStats: Boolean(prev.hasFullStats || (cardsRes.ok && dueRes.ok)),
       };
     })
   );
-  state.deckStats = stats;
+
+  if (state.demoMode || openedEpoch !== dataModeEpoch) return;
+  const liveDeckIds = new Set(state.decks.map((d) => d.id));
+  for (const id of Object.keys(state.deckStats)) {
+    if (!liveDeckIds.has(id) && !validDeckIds.has(id)) {
+      delete state.deckStats[id];
+    }
+  }
 }
 
 async function refreshHeatmap() {
@@ -453,7 +919,7 @@ async function loadTemplates() {
   state.templatesError = "";
   if (state.view === "create" && state.createTab === "templates") render();
   else updateChrome();
-  const res = await api.listTemplates();
+  const res = await apiClient.listTemplates();
   if (state.demoMode) return;
   state.templatesLoading = false;
   if (res.ok) {
@@ -471,7 +937,7 @@ async function loadSources() {
   state.sourcesError = "";
   if (state.view === "create" && state.createTab === "sources" && !hasUnsavedMainFormInput()) render();
   else updateChrome();
-  const res = await api.listSources();
+  const res = await apiClient.listSources();
   if (state.demoMode) return;
   state.sourcesLoading = false;
   if (res.ok) {
@@ -485,14 +951,16 @@ async function loadSources() {
 
 async function loadErrors() {
   if (state.demoMode) return;
-  state.errorsLoading = true;
+  const openedEpoch = dataModeEpoch;
+  const reqSeq = ++errorsRequestSeq;
+  state.errorsLoading = state.errors.length === 0;
   state.errorsError = "";
   renderIfView("errors");
-  const res = await api.listErrors();
-  if (state.demoMode) return;
+  const res = await apiClient.listErrors();
+  if (state.demoMode || openedEpoch !== dataModeEpoch || reqSeq !== errorsRequestSeq) return;
   state.errorsLoading = false;
   if (res.ok) {
-    state.errors = res.data;
+    applyErrorsList(res.data, { capped: isListCapped(res) });
   } else {
     state.errorsError = res.error;
   }
@@ -507,7 +975,7 @@ async function loadAnalytics() {
   state.analytics.loading = true;
   state.analytics.error = "";
   renderIfView("analytics");
-  const res = await api.learningSummary({
+  const res = await apiClient.learningSummary({
     start: state.analytics.start,
     end: state.analytics.end,
   });
@@ -528,13 +996,14 @@ async function refreshAll() {
   }
 
   const refreshEpoch = dataModeEpoch;
+  const errReqSeq = ++errorsRequestSeq;
   state.loadError = "";
   const [healthRes, decksRes, errorsRes, templatesRes, sourcesRes] = await Promise.all([
-    api.health(),
-    api.listDecks(),
-    api.listErrors(),
-    api.listTemplates(),
-    api.listSources(),
+    apiClient.health(),
+    apiClient.listDecks(),
+    apiClient.listErrors(),
+    apiClient.listTemplates(),
+    apiClient.listSources(),
   ]);
 
   if (state.demoMode || refreshEpoch !== dataModeEpoch) return;
@@ -565,7 +1034,9 @@ async function refreshAll() {
     state.loadError = decksRes.error;
   }
 
-  if (errorsRes.ok) state.errors = errorsRes.data;
+  if (errorsRes.ok && errReqSeq === errorsRequestSeq) {
+    applyErrorsList(errorsRes.data, { capped: isListCapped(errorsRes) });
+  }
   if (templatesRes.ok) state.templates = Array.isArray(templatesRes.data) ? templatesRes.data : [];
   if (sourcesRes.ok) state.sources = sourcesRes.data;
 
@@ -645,7 +1116,7 @@ async function loadNextStudyCard() {
 
   study.loading = true;
   render();
-  const res = await api.studyNext(study.deckId, {
+  const res = await apiClient.studyNext(study.deckId, {
     kind: study.filterKind,
     remediationOnly: study.remediationOnly,
   });
@@ -666,9 +1137,9 @@ async function loadNextStudyCard() {
    Command Palette (Instant — 0ms, Keyboard-First)
    ========================================================================== */
 
-const cmdBackdrop = document.getElementById("command-palette-backdrop");
-const cmdInput = document.getElementById("cmd-input");
-const cmdResults = document.getElementById("cmd-results");
+const cmdBackdrop = byId("command-palette-backdrop");
+const cmdInput = byId("cmd-input");
+const cmdResults = byId("cmd-results");
 
 let cmdItems = [];
 let cmdActiveIdx = 0;
@@ -787,36 +1258,38 @@ function executeCommand(idx) {
   if (item) item.run();
 }
 
-cmdInput.addEventListener("input", () => {
-  cmdActiveIdx = 0;
-  renderCommandResults();
-});
+if (!headless && cmdInput && cmdBackdrop) {
+  cmdInput.addEventListener("input", () => {
+    cmdActiveIdx = 0;
+    renderCommandResults();
+  });
 
-cmdInput.addEventListener("keydown", (e) => {
-  if (e.key === "ArrowDown") {
-    e.preventDefault();
-    if (cmdItems.length) {
-      cmdActiveIdx = (cmdActiveIdx + 1) % cmdItems.length;
-      updateCmdSelection();
+  cmdInput.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (cmdItems.length) {
+        cmdActiveIdx = (cmdActiveIdx + 1) % cmdItems.length;
+        updateCmdSelection();
+      }
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (cmdItems.length) {
+        cmdActiveIdx = (cmdActiveIdx - 1 + cmdItems.length) % cmdItems.length;
+        updateCmdSelection();
+      }
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      executeCommand(cmdActiveIdx);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      closeCommandPalette();
     }
-  } else if (e.key === "ArrowUp") {
-    e.preventDefault();
-    if (cmdItems.length) {
-      cmdActiveIdx = (cmdActiveIdx - 1 + cmdItems.length) % cmdItems.length;
-      updateCmdSelection();
-    }
-  } else if (e.key === "Enter") {
-    e.preventDefault();
-    executeCommand(cmdActiveIdx);
-  } else if (e.key === "Escape") {
-    e.preventDefault();
-    closeCommandPalette();
-  }
-});
+  });
 
-cmdBackdrop.addEventListener("click", (e) => {
-  if (e.target === cmdBackdrop) closeCommandPalette();
-});
+  cmdBackdrop.addEventListener("click", (e) => {
+    if (e.target === cmdBackdrop) closeCommandPalette();
+  });
+}
 
 /* ==========================================================================
    Application Actions
@@ -833,6 +1306,7 @@ const actions = {
   openCommandPalette,
 
   navigate(view, opts = {}) {
+    modalActionSeq += 1;
     if (state.view === "study" && view !== "study") {
       clearStudyAudio();
     }
@@ -848,6 +1322,473 @@ const actions = {
     } else if (view === "errors" && state.errors.length === 0 && !state.demoMode) {
       loadErrors();
     }
+  },
+
+  async focusError(errorId) {
+    const targetId = String(errorId || "").trim();
+    if (!targetId) return;
+
+    modal.close({ immediate: true });
+    if (state.view === "study") {
+      clearStudyAudio();
+    }
+    state.view = "errors";
+
+    if (state.demoMode) {
+      const found = state.errors.find((e) => e.id === targetId);
+      if (!found) {
+        toast.show(`No se encontró ERR-${targetId}.`, { tone: "error" });
+        render();
+        return;
+      }
+      state.focusedErrorId = found.id;
+      state.highlightedErrorId = found.id;
+      state.errorsMobileCol = found.status || "draft";
+      render();
+      scrollSelectorIntoView(`[data-error-id="${found.id}"]`);
+      return;
+    }
+
+    const openedEpoch = dataModeEpoch;
+    const cached = state.errors.find((e) => e.id === targetId);
+
+    // #92: Cached-error focus MUST NEVER bump errorsRequestSeq or invalidate an in-flight loadErrors()
+    if (cached) {
+      focusErrorRequestSeq += 1;
+      pinnedRevalidateSeq += 1; // #112.1: cancel any pending revalidation for a previous error
+      // #125.3: Pin the focused cached error so an in-flight or subsequent capped reload cannot drop it
+      pinnedApplySeq += 1;
+      pinnedFocusedError = cached;
+      state.focusedErrorId = cached.id;
+      state.highlightedErrorId = cached.id;
+      state.errorsMobileCol = cached.status || "draft";
+      render();
+      scrollSelectorIntoView(`[data-error-id="${cached.id}"]`);
+      return;
+    }
+
+    if (deletedErrorIds.has(targetId)) {
+      toast.show(`ERR-${targetId} fue eliminado.`, { tone: "error" });
+      render();
+      return;
+    }
+
+    const fSeq = ++focusErrorRequestSeq;
+    pinnedRevalidateSeq += 1; // #112.1: switching focus cancels older revalidation
+    if (pinnedFocusedError && pinnedFocusedError.id !== targetId) {
+      pinnedFocusedError = null;
+    }
+    state.focusedErrorId = targetId;
+    state.highlightedErrorId = targetId;
+    const applySeqAtFetch = errorsListApplySeq;
+    const pinnedApplySeqAtFetch = pinnedApplySeq;
+    render();
+
+    const res = await apiClient.getError(targetId);
+    // #114.2 & #116.1
+    if (state.demoMode || openedEpoch !== dataModeEpoch) return;
+    if (fSeq !== focusErrorRequestSeq) return;
+    if (deletedErrorIds.has(targetId)) {
+      clearFocusIf(targetId);
+      renderIfView("errors");
+      return;
+    }
+
+    if (!res.ok || !res.data) {
+      if (res.status === 404) {
+        deletedErrorIds.add(targetId);
+      }
+      clearFocusIf(targetId);
+      toast.show(res.error || `No se encontró ERR-${targetId}.`, { tone: "error" });
+      renderIfView("errors");
+      return;
+    }
+
+    // #116.1: Do not overwrite a newer revalidatePinnedError result applied to pinnedFocusedError
+    if (pinnedApplySeq > pinnedApplySeqAtFetch && pinnedFocusedError?.id === targetId) {
+      state.errorsError = "";
+      state.focusedErrorId = targetId;
+      state.highlightedErrorId = targetId;
+      if (pinnedFocusedError.status) state.errorsMobileCol = pinnedFocusedError.status;
+      renderIfView("errors");
+      scrollSelectorIntoView(`[data-error-id="${targetId}"]`);
+      return;
+    }
+
+    let errorData = res.data;
+    let needsPostPinRevalidate = false;
+
+    // #96 & #120.1: Any board list application completed while GET /errors/{id} was in flight
+    if (errorsListApplySeq > applySeqAtFetch) {
+      const inList = state.errors.find((e) => e.id === targetId);
+      if (inList) {
+        // #96: Fresh board list already has newer data for targetId; never overwrite with stale getError
+        state.errorsError = "";
+        pinnedApplySeq += 1;
+        pinnedFocusedError = inList;
+        state.focusedErrorId = inList.id;
+        state.highlightedErrorId = inList.id;
+        state.errorsMobileCol = inList.status || "draft";
+        renderIfView("errors");
+        scrollSelectorIntoView(`[data-error-id="${inList.id}"]`);
+        return;
+      }
+
+      // #120.1: A complete (uncapped) reload ran after applySeqAtFetch and omitted targetId -> deletion evidence
+      if (lastCompleteErrorsApplySeq > applySeqAtFetch) {
+        clearFocusIf(targetId);
+        toast.show(`ERR-${targetId} ya no existe.`, { tone: "error" });
+        renderIfView("errors");
+        return;
+      }
+
+      // Only capped reload(s) ran while getError was in flight: re-fetch fresh instead of pinning stale text (#96)
+      const applySeq2 = errorsListApplySeq;
+      const pinnedApplySeq2 = pinnedApplySeq;
+      const freshRes = await apiClient.getError(targetId);
+      if (state.demoMode || openedEpoch !== dataModeEpoch) return;
+      if (fSeq !== focusErrorRequestSeq) return;
+      if (deletedErrorIds.has(targetId)) {
+        clearFocusIf(targetId);
+        renderIfView("errors");
+        return;
+      }
+      if (!freshRes.ok || !freshRes.data) {
+        if (freshRes.status === 404) deletedErrorIds.add(targetId);
+        clearFocusIf(targetId);
+        toast.show(freshRes.error || `No se encontró ERR-${targetId}.`, { tone: "error" });
+        renderIfView("errors");
+        return;
+      }
+      if (pinnedApplySeq > pinnedApplySeq2 && pinnedFocusedError?.id === targetId) {
+        state.errorsError = "";
+        state.focusedErrorId = targetId;
+        state.highlightedErrorId = targetId;
+        if (pinnedFocusedError.status) state.errorsMobileCol = pinnedFocusedError.status;
+        renderIfView("errors");
+        return;
+      }
+      if (errorsListApplySeq > applySeq2) {
+        const inList2 = state.errors.find((e) => e.id === targetId);
+        if (inList2) {
+          state.errorsError = "";
+          pinnedApplySeq += 1;
+          pinnedFocusedError = inList2;
+          state.focusedErrorId = inList2.id;
+          state.highlightedErrorId = inList2.id;
+          state.errorsMobileCol = inList2.status || "draft";
+          renderIfView("errors");
+          scrollSelectorIntoView(`[data-error-id="${inList2.id}"]`);
+          return;
+        }
+        if (lastCompleteErrorsApplySeq > applySeq2) {
+          clearFocusIf(targetId);
+          toast.show(`ERR-${targetId} ya no existe.`, { tone: "error" });
+          renderIfView("errors");
+          return;
+        }
+        // #125.3: Only capped reload(s) landed during lookup #2 -> pin & upsert freshRes.data
+        // instead of leaving focusedErrorId pointing to a missing row, then revalidate.
+        needsPostPinRevalidate = true;
+      }
+      errorData = freshRes.data;
+    }
+
+    // #90.3: Clear stale errorsError on successful GET /errors/{id}
+    state.errorsError = "";
+    pinnedApplySeq += 1;
+    pinnedFocusedError = errorData;
+    upsertErrorInState(errorData);
+    state.focusedErrorId = errorData.id;
+    state.highlightedErrorId = errorData.id;
+    state.errorsMobileCol = errorData.status || "draft";
+    renderIfView("errors");
+    scrollSelectorIntoView(`[data-error-id="${errorData.id}"]`);
+    if (needsPostPinRevalidate) {
+      revalidatePinnedError(errorData.id);
+    }
+  },
+
+  async inspectLinkedCard(cardId) {
+    const targetCardId = String(cardId || "").trim();
+    if (!targetCardId) return;
+
+    if (state.demoMode) {
+      const loc = findCardInDeckStats(targetCardId);
+      if (!loc) {
+        toast.show("La tarjeta vinculada ya no existe.", { tone: "error" });
+        return;
+      }
+      actions.openDeckInspector(loc.deckId, { focusedCardId: targetCardId });
+      return;
+    }
+
+    // #90.1, #114.2, #124.1: Capture guards before any async lookup
+    const openedEpoch = dataModeEpoch;
+    const seq = ++inspectCardSeq;
+    const startModalSeq = modalActionSeq;
+    const startView = state.view;
+    const applySeqBeforeFetch = deckStatsApplySeq;
+
+    // #112.2: Only use fast cached path if card is NOT a previously inspected beyond-cap card
+    const cachedLoc = findCardInDeckStats(targetCardId);
+    if (cachedLoc && !cachedLoc.isBeyondCap) {
+      actions.openDeckInspector(cachedLoc.deckId, { focusedCardId: targetCardId });
+      return;
+    }
+
+    const cardRes = await apiClient.getCard(targetCardId);
+
+    // #114.2 & #124.1: Check guards BEFORE writing anything into state.deckStats!
+    if (
+      state.demoMode ||
+      openedEpoch !== dataModeEpoch ||
+      seq !== inspectCardSeq ||
+      modalActionSeq !== startModalSeq ||
+      state.view !== startView
+    ) {
+      return;
+    }
+
+    if (cardRes.status === 404) {
+      // #112.2, #114.3, #118 Scenario B: Remove deleted beyond-cap card and reconcile dueIds/due across decks
+      const prevLoc = findCardInDeckStats(targetCardId);
+      if (prevLoc) {
+        const prevStats = state.deckStats[prevLoc.deckId];
+        if (prevStats) {
+          prevStats.cards = prevStats.cards.filter((c) => c.id !== targetCardId);
+          if (prevStats.total > 0) prevStats.total -= 1;
+          prevStats.mastered = computeDeckMastery(prevStats.cards).mastered;
+          prevStats.beyondCapCardIds?.delete(targetCardId);
+        }
+      }
+      removeCardFromDueAcrossDecks(targetCardId, prevLoc);
+      updateChrome();
+      toast.show(cardRes.error || "La tarjeta vinculada ya no existe.", { tone: "error" });
+      return;
+    }
+
+    if (!cardRes.ok || !cardRes.data) {
+      toast.show(cardRes.error || "No se pudo cargar la tarjeta vinculada.", { tone: "error" });
+      return;
+    }
+
+    const card = cardRes.data;
+
+    // #122.1 & #124.2: Check whether a newer deck refresh already placed this card in ANOTHER loaded deck
+    // (NEVER skip this check when card.deck_id is capped!)
+    const currentLoc = findCardInDeckStats(card.id);
+    if (currentLoc && currentLoc.deckId !== card.deck_id) {
+      const otherDeckStats = state.deckStats[currentLoc.deckId];
+      if ((otherDeckStats?.lastFullRefreshApplySeq || 0) > applySeqBeforeFetch) {
+        actions.openDeckInspector(currentLoc.deckId, { focusedCardId: card.id });
+        return;
+      }
+    }
+
+    // #124.1 & #120.2: Check if card.deck_id received a newer full refresh while getCard was in flight
+    const existingTargetStats = state.deckStats[card.deck_id];
+    const targetRefreshedWhileInFlight =
+      Boolean(existingTargetStats) &&
+      (existingTargetStats.lastFullRefreshApplySeq || 0) > applySeqBeforeFetch;
+
+    if (targetRefreshedWhileInFlight) {
+      const inFresh = existingTargetStats.cards.some((c) => c.id === card.id);
+      if (inFresh) {
+        // Newer refresh already has fresher card & due state; do not overwrite (#124.1)
+        actions.openDeckInspector(card.deck_id, { focusedCardId: card.id });
+        return;
+      }
+      if (existingTargetStats.cardsCapped === false) {
+        // #120.2: Uncapped newer list omitted card.id (and no other loaded deck has it) -> deleted in another session
+        removeCardFromDueAcrossDecks(card.id, null);
+        updateChrome();
+        toast.show("La tarjeta vinculada ya no existe.", { tone: "error" });
+        return;
+      }
+    }
+
+    // #90.2 & #126: Deck pagination cap — fetch GET /decks/{deck_id} and full card/due stats
+    // without registering the deck in state.decks / state.deckStats until both list requests
+    // complete and all view/modal/epoch guards still match.
+    let skipDueAdjustment = targetRefreshedWhileInFlight;
+    let fetchedDeck = null;
+    if (!state.decks.some((d) => d.id === card.deck_id)) {
+      const deckRes = await apiClient.getDeck(card.deck_id);
+      if (
+        state.demoMode ||
+        openedEpoch !== dataModeEpoch ||
+        seq !== inspectCardSeq ||
+        modalActionSeq !== startModalSeq ||
+        state.view !== startView
+      ) {
+        return;
+      }
+      if (!deckRes.ok || !deckRes.data) {
+        toast.show(deckRes.error || "No se pudo cargar el mazo de la tarjeta.", { tone: "error" });
+        return;
+      }
+      fetchedDeck = deckRes.data;
+    }
+
+    const statsBeforeDeckLoad = state.deckStats[card.deck_id];
+    const needsDeckStatsLoad =
+      !statsBeforeDeckLoad || statsBeforeDeckLoad.hasFullStats === false;
+
+    if (needsDeckStatsLoad) {
+      const applySeqBeforeDeckLoad = statsBeforeDeckLoad?.lastFullRefreshApplySeq || 0;
+      const dueReqSeq = (deckDueRefreshSeq[card.deck_id] = (deckDueRefreshSeq[card.deck_id] || 0) + 1);
+      const [dueRes, cardsRes] = await Promise.all([
+        apiClient.listDueCards(card.deck_id),
+        apiClient.listCards(card.deck_id),
+      ]);
+      if (
+        state.demoMode ||
+        openedEpoch !== dataModeEpoch ||
+        seq !== inspectCardSeq ||
+        modalActionSeq !== startModalSeq ||
+        state.view !== startView
+      ) {
+        return;
+      }
+
+      if (fetchedDeck && !state.decks.some((d) => d.id === fetchedDeck.id)) {
+        state.decks = [...state.decks, fetchedDeck];
+      }
+
+      // #125.1: If a fresher full refresh applied for this deck while our card-list was in flight,
+      // do NOT overwrite state.deckStats[card.deck_id] with the older link-back snapshot.
+      const freshStats = state.deckStats[card.deck_id];
+      if (freshStats && (freshStats.lastFullRefreshApplySeq || 0) > applySeqBeforeDeckLoad) {
+        if (freshStats.cards.some((c) => c.id === card.id)) {
+          actions.openDeckInspector(card.deck_id, { focusedCardId: card.id });
+          return;
+        }
+        if (freshStats.cardsCapped === false) {
+          const movedLoc = findCardInDeckStats(card.id);
+          if (movedLoc && movedLoc.deckId !== card.deck_id) {
+            actions.openDeckInspector(movedLoc.deckId, { focusedCardId: card.id });
+            return;
+          }
+          removeCardFromDueAcrossDecks(card.id, null);
+          updateChrome();
+          toast.show("La tarjeta vinculada ya no existe.", { tone: "error" });
+          return;
+        }
+        skipDueAdjustment = true;
+      } else {
+        // #120.2: A failed card-list request MUST NEVER produce cardsCapped === false
+        const cardsOk = Boolean(cardsRes.ok);
+        const fetchedCards = cardsOk && Array.isArray(cardsRes.data) ? cardsRes.data : [];
+        const cardsCapped = cardsOk ? isListCapped(cardsRes) : true;
+        const dueOk = Boolean(dueRes.ok);
+        const canApplyDue = dueOk && (deckDueAppliedSeq[card.deck_id] || 0) <= dueReqSeq;
+        const existingDueStats = state.deckStats[card.deck_id];
+        let due = existingDueStats ? existingDueStats.due : 0;
+        let dueIds = existingDueStats ? new Set(existingDueStats.dueIds) : new Set();
+        let dueCapped = existingDueStats ? Boolean(existingDueStats.dueCapped) : false;
+
+        if (canApplyDue) {
+          const dueData = Array.isArray(dueRes.data) ? dueRes.data : [];
+          due = dueData.length;
+          dueIds = new Set(dueData.map((c) => c.id));
+          dueCapped = isListCapped(dueRes);
+          deckDueAppliedSeq[card.deck_id] = dueReqSeq;
+        }
+        if (cardsOk) {
+          deckStatsApplySeq += 1;
+        }
+
+        state.deckStats[card.deck_id] = {
+          total: fetchedCards.length,
+          due,
+          mastered: computeDeckMastery(fetchedCards).mastered,
+          cards: fetchedCards,
+          dueIds,
+          cardsCapped,
+          dueCapped,
+          beyondCapCardIds: new Set(),
+          lastFullRefreshApplySeq: cardsOk ? deckStatsApplySeq : 0,
+          hasFullStats: Boolean(cardsOk && dueOk),
+        };
+
+        // #120.2 & #122.1: If uncapped fresh list omitted card.id, check other decks before treating as deleted
+        const inFresh = fetchedCards.some((c) => c.id === card.id);
+        if (cardsOk && cardsCapped === false && !inFresh) {
+          const movedLoc = findCardInDeckStats(card.id);
+          if (movedLoc && movedLoc.deckId !== card.deck_id) {
+            actions.openDeckInspector(movedLoc.deckId, { focusedCardId: card.id });
+            return;
+          }
+          removeCardFromDueAcrossDecks(card.id, null);
+          updateChrome();
+          toast.show("La tarjeta vinculada ya no existe.", { tone: "error" });
+          return;
+        }
+
+        if (inFresh) {
+          updateChrome();
+          actions.openDeckInspector(card.deck_id, { focusedCardId: card.id });
+          return;
+        }
+        if (canApplyDue || (deckDueAppliedSeq[card.deck_id] || 0) > dueReqSeq) {
+          skipDueAdjustment = true;
+        }
+      }
+    } else if (fetchedDeck) {
+      if (!state.decks.some((d) => d.id === fetchedDeck.id)) {
+        state.decks = [...state.decks, fetchedDeck];
+      }
+      // #125.1: Deck stats were populated by a fresher full refresh while getDeck was in flight
+      const freshStats = state.deckStats[card.deck_id];
+      if (freshStats && (freshStats.lastFullRefreshApplySeq || 0) > applySeqBeforeFetch) {
+        if (freshStats.cards.some((c) => c.id === card.id)) {
+          actions.openDeckInspector(card.deck_id, { focusedCardId: card.id });
+          return;
+        }
+        if (freshStats.cardsCapped === false) {
+          const movedLoc = findCardInDeckStats(card.id);
+          if (movedLoc && movedLoc.deckId !== card.deck_id) {
+            actions.openDeckInspector(movedLoc.deckId, { focusedCardId: card.id });
+            return;
+          }
+          removeCardFromDueAcrossDecks(card.id, null);
+          updateChrome();
+          toast.show("La tarjeta vinculada ya no existe.", { tone: "error" });
+          return;
+        }
+        skipDueAdjustment = true;
+      }
+    }
+
+    // Re-check cross-deck move after any deck fetch (#122.1 & #124.2)
+    const locAfterDeckFetch = findCardInDeckStats(card.id);
+    if (locAfterDeckFetch && locAfterDeckFetch.deckId !== card.deck_id) {
+      const otherStats = state.deckStats[locAfterDeckFetch.deckId];
+      if ((otherStats?.lastFullRefreshApplySeq || 0) > applySeqBeforeFetch) {
+        actions.openDeckInspector(locAfterDeckFetch.deckId, { focusedCardId: card.id });
+        return;
+      }
+    }
+
+    // Upsert beyond-cap card into deckStats (#90.2, #112.2, #116.3, #118 Scenario A)
+    upsertCardInDeckStats(card, {
+      skipDueAdjustment,
+      markBeyondCap: true,
+    });
+
+    // #90.1: Final modal/view guard before opening Deck Inspector
+    if (
+      state.demoMode ||
+      openedEpoch !== dataModeEpoch ||
+      seq !== inspectCardSeq ||
+      modalActionSeq !== startModalSeq ||
+      state.view !== startView
+    ) {
+      return;
+    }
+
+    actions.openDeckInspector(card.deck_id, { focusedCardId: card.id });
   },
 
   setCreateTab(tab) {
@@ -888,6 +1829,7 @@ const actions = {
     } else {
       dataModeEpoch += 1;
       studyRequestSeq += 1;
+      resetLinkbackTracking();
       modal.close({ immediate: true });
       clearStudyAudio();
       state.demoMode = false;
@@ -949,6 +1891,7 @@ const actions = {
   },
 
   async startStudy(deckId, { keepFilters = false } = {}) {
+    modalActionSeq += 1;
     const resolvedDeckId = deckId || state.decks[0]?.id || "";
     state.view = "study";
     state.selectedDeckId = resolvedDeckId;
@@ -1200,7 +2143,7 @@ const actions = {
     });
   },
 
-  openDeckInspector(deckId) {
+  openDeckInspector(deckId, { focusedCardId = "" } = {}) {
     const openedEpoch = dataModeEpoch;
     const deck = state.decks.find((d) => d.id === deckId);
     if (!deck) return;
@@ -1213,6 +2156,11 @@ const actions = {
         deck,
         cards: stats.cards || [],
         stats,
+        focusedCardId,
+        onFocusError: (errorId) => {
+          if (openedEpoch !== dataModeEpoch) return;
+          actions.focusError(errorId);
+        },
         onStudy: (id) => {
           if (openedEpoch !== dataModeEpoch) return;
           actions.startStudy(id);
@@ -1285,20 +2233,23 @@ const actions = {
             render();
             return;
           }
-          const res = await api.deleteCard(cardId);
-          if (openedEpoch !== dataModeEpoch) return;
+          const res = await apiClient.deleteCard(cardId);
+          if (state.demoMode || openedEpoch !== dataModeEpoch) return;
           if (!res.ok) {
             toast.show(res.error, { tone: "error" });
             return;
           }
           toast.show("Tarjeta eliminada.", { tone: "success" });
           await refreshDeckStats(state.decks);
-          if (openedEpoch !== dataModeEpoch) return;
+          if (state.demoMode || openedEpoch !== dataModeEpoch) return;
           actions.openDeckInspector(deckId);
           render();
         },
       }),
     });
+    if (focusedCardId) {
+      scrollSelectorIntoView(`[data-card-id="${focusedCardId}"]`);
+    }
   },
 
   openEditCardModal(returnDeckId, card) {
@@ -1323,15 +2274,15 @@ const actions = {
             render();
             return;
           }
-          const res = await api.updateCard(card.id, payload);
-          if (openedEpoch !== dataModeEpoch) return;
+          const res = await apiClient.updateCard(card.id, payload);
+          if (state.demoMode || openedEpoch !== dataModeEpoch) return;
           if (!res.ok) {
             toast.show(res.error, { tone: "error" });
             return;
           }
           toast.show("Tarjeta actualizada.", { tone: "success" });
           await refreshDeckStats(state.decks);
-          if (openedEpoch !== dataModeEpoch) return;
+          if (state.demoMode || openedEpoch !== dataModeEpoch) return;
           actions.openDeckInspector(res.data.deck_id || returnDeckId);
           render();
         },
@@ -1367,7 +2318,9 @@ const actions = {
       return true;
     }
 
-    const res = await api.generateCards(payload);
+    const openedEpoch = dataModeEpoch;
+    const res = await apiClient.generateCards(payload);
+    if (state.demoMode || openedEpoch !== dataModeEpoch) return false;
     if (!res.ok) {
       toast.show(res.error, { tone: "error" });
       return false;
@@ -1382,7 +2335,7 @@ const actions = {
       tone: "success",
     });
     await refreshDeckStats(state.decks);
-    if (state.demoMode) return false;
+    if (state.demoMode || openedEpoch !== dataModeEpoch) return false;
     render();
     return true;
   },
@@ -1405,14 +2358,16 @@ const actions = {
       return true;
     }
 
-    const res = await api.createCard(payload);
+    const openedEpoch = dataModeEpoch;
+    const res = await apiClient.createCard(payload);
+    if (state.demoMode || openedEpoch !== dataModeEpoch) return false;
     if (!res.ok) {
       toast.show(res.error, { tone: "error" });
       return false;
     }
     toast.show("Tarjeta creada y programada para hoy.", { tone: "success" });
     await refreshDeckStats(state.decks);
-    if (state.demoMode) return false;
+    if (state.demoMode || openedEpoch !== dataModeEpoch) return false;
     render();
     return true;
   },
@@ -1448,7 +2403,9 @@ const actions = {
       return;
     }
 
-    const res = await api.createCardFromTemplate(templateId, deckId);
+    const openedEpoch = dataModeEpoch;
+    const res = await apiClient.createCardFromTemplate(templateId, deckId);
+    if (state.demoMode || openedEpoch !== dataModeEpoch) return;
     if (!res.ok) {
       toast.show(res.error, { tone: "error" });
       return;
@@ -1456,7 +2413,7 @@ const actions = {
     state.addedTemplateIds.add(templateId);
     toast.show("Plantilla añadida al mazo.", { tone: "success" });
     await refreshDeckStats(state.decks);
-    if (state.demoMode) return;
+    if (state.demoMode || openedEpoch !== dataModeEpoch) return;
     render();
   },
 
@@ -1701,16 +2658,30 @@ const actions = {
             render();
             return;
           }
-          const res = await api.approveError(errorItem.id, payload);
-          if (openedEpoch !== dataModeEpoch) return;
+          const res = await apiClient.approveError(errorItem.id, payload);
+          if (state.demoMode || openedEpoch !== dataModeEpoch) return;
           if (!res.ok) {
             toast.show(res.error, { tone: "error" });
             if (res.status === 409) await loadErrors();
             return;
           }
+          // #114.1, #122.2, #126: Upsert approved error, invalidate pending revalidation, and sync errorsMobileCol immediately
+          if (res.data?.error && !deletedErrorIds.has(res.data.error.id)) {
+            upsertErrorInState(res.data.error);
+            if (
+              pinnedFocusedError?.id === res.data.error.id ||
+              state.focusedErrorId === res.data.error.id
+            ) {
+              pinnedFocusedError = res.data.error;
+              pinnedApplySeq += 1;
+              pinnedRevalidateSeq += 1;
+            }
+          }
           modal.close();
           toast.show(`Error aprobado → Tarjeta #${res.data.card.id} creada.`, { tone: "success" });
+          render();
           await Promise.all([loadErrors(), refreshDeckStats(state.decks)]);
+          if (state.demoMode || openedEpoch !== dataModeEpoch) return;
           render();
         },
       }),
@@ -1735,15 +2706,31 @@ const actions = {
             render();
             return;
           }
-          const res = await api.updateError(errorItem.id, payload);
-          if (openedEpoch !== dataModeEpoch) return;
+          const res = await apiClient.updateError(errorItem.id, payload);
+          if (state.demoMode || openedEpoch !== dataModeEpoch) return;
+          if (deletedErrorIds.has(errorItem.id)) {
+            modal.close();
+            return;
+          }
           if (!res.ok) {
             toast.show(res.error, { tone: "error" });
             if (res.status === 409) await loadErrors();
             return;
           }
+          if (res.data && !deletedErrorIds.has(res.data.id)) {
+            upsertErrorInState(res.data);
+            if (
+              pinnedFocusedError?.id === res.data.id ||
+              state.focusedErrorId === res.data.id
+            ) {
+              pinnedFocusedError = res.data;
+              pinnedApplySeq += 1;
+              pinnedRevalidateSeq += 1;
+            }
+          }
           modal.close();
           toast.show("Error actualizado.", { tone: "success" });
+          renderIfView("errors");
           await loadErrors();
         },
       }),
@@ -1753,18 +2740,37 @@ const actions = {
   async discardError(errorId) {
     if (state.demoMode) {
       const err = state.demoData.errors.find((e) => e.id === errorId);
-      if (err) err.status = "discarded";
+      if (err) {
+        err.status = "discarded";
+        if (state.focusedErrorId === err.id) state.errorsMobileCol = "discarded";
+      }
       toast.show("Error movido a Descartado (Datos demo).");
       render();
       return;
     }
-    const res = await api.discardError(errorId);
+    const openedEpoch = dataModeEpoch;
+    const res = await apiClient.discardError(errorId);
+    // #114.2 & #114.1: Abort on mode switch or if error was deleted while discard was in flight
+    if (state.demoMode || openedEpoch !== dataModeEpoch) return;
+    if (deletedErrorIds.has(errorId)) return;
     if (!res.ok) {
       toast.show(res.error, { tone: "error" });
       if (res.status === 409) await loadErrors();
       return;
     }
+    if (res.data && !deletedErrorIds.has(res.data.id)) {
+      upsertErrorInState(res.data);
+      if (
+        pinnedFocusedError?.id === res.data.id ||
+        state.focusedErrorId === res.data.id
+      ) {
+        pinnedFocusedError = res.data;
+        pinnedApplySeq += 1;
+        pinnedRevalidateSeq += 1;
+      }
+    }
     toast.show("Error descartado.");
+    renderIfView("errors");
     await loadErrors();
   },
 
@@ -1807,20 +2813,31 @@ const actions = {
                   }
                   state.errors = state.demoData.errors;
                   state.deckStats = computeDemoDeckStats(state.demoData);
+                  clearFocusIf(err.id);
                   modal.close();
                   toast.show("Error eliminado en memoria (Datos demo).");
                   render();
                   return;
                 }
-                const res = await api.deleteError(err.id, delCard);
-                if (openedEpoch !== dataModeEpoch) return;
+                const res = await apiClient.deleteError(err.id, delCard);
+                if (state.demoMode || openedEpoch !== dataModeEpoch) return;
                 if (!res.ok) {
                   toast.show(res.error, { tone: "error" });
                   return;
                 }
+                // #94, #114.1, #126: Record deletion immediately so late mutations/reloads/revalidations never resurrect it
+                deletedErrorIds.add(err.id);
+                if (pinnedFocusedError?.id === err.id || state.focusedErrorId === err.id) {
+                  pinnedApplySeq += 1;
+                  pinnedRevalidateSeq += 1;
+                }
+                state.errors = state.errors.filter((e) => e.id !== err.id);
+                clearFocusIf(err.id);
                 modal.close();
                 toast.show("Error eliminado.", { tone: "success" });
+                render();
                 await Promise.all([loadErrors(), refreshDeckStats(state.decks)]);
+                if (state.demoMode || openedEpoch !== dataModeEpoch) return;
                 render();
               },
             },
@@ -1891,107 +2908,145 @@ function downloadJson(data, filename) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-/* ==========================================================================
-   Global Event Listeners & Keyboard Shortcuts
-   ========================================================================== */
+  /* ==========================================================================
+     Global Event Listeners & Keyboard Shortcuts
+     ========================================================================== */
 
-document.querySelectorAll("[data-view]").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    const view = btn.dataset.view;
-    if (view === "study") {
-      actions.startStudy(state.selectedDeckId || state.decks[0]?.id || "");
-    } else {
-      actions.navigate(view);
+  function bindGlobalListeners() {
+    if (headless || typeof document === "undefined") return;
+
+    document.querySelectorAll("[data-view]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const view = btn.dataset.view;
+        if (view === "study") {
+          actions.startStudy(state.selectedDeckId || state.decks[0]?.id || "");
+        } else {
+          actions.navigate(view);
+        }
+      });
+    });
+
+    document.getElementById("sidebar-cmd-btn")?.addEventListener("click", openCommandPalette);
+    document.getElementById("mobile-cmd-btn")?.addEventListener("click", openCommandPalette);
+    themeToggleBtn?.addEventListener("click", toggleTheme);
+    document.getElementById("mobile-theme-btn")?.addEventListener("click", toggleTheme);
+    document.getElementById("mobile-demo-btn")?.addEventListener("click", () => {
+      actions.setDemoMode(!state.demoMode);
+    });
+    document.getElementById("exit-demo-btn")?.addEventListener("click", () => {
+      actions.setDemoMode(false);
+    });
+    demoToggleEl?.addEventListener("change", (e) => {
+      actions.setDemoMode(e.target.checked);
+    });
+    document.querySelectorAll("[data-demo-variant]").forEach((btn) => {
+      btn.addEventListener("click", () => actions.setDemoVariant(btn.dataset.demoVariant));
+    });
+
+    document.addEventListener("keydown", (e) => {
+      // Ctrl/Cmd + K opens Command Palette everywhere
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        if (cmdBackdrop && cmdBackdrop.hidden) openCommandPalette();
+        else if (cmdBackdrop) closeCommandPalette();
+        return;
+      }
+
+      // Ignore shortcuts when palette or modal is open, or user is typing in a field
+      if ((cmdBackdrop && !cmdBackdrop.hidden) || modal.isOpen()) return;
+      const tag = document.activeElement?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || document.activeElement?.isContentEditable) {
+        return;
+      }
+
+      if (state.view === "study") {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          actions.navigate("dashboard");
+          return;
+        }
+        if (
+          e.code === "Space" &&
+          state.study.card &&
+          !state.study.reveal &&
+          !state.study.loading &&
+          !state.study.revealing &&
+          !state.study.grading
+        ) {
+          e.preventDefault();
+          actions.revealStudyCard();
+          return;
+        }
+        if (
+          /^[0-5]$/.test(e.key) &&
+          state.study.card &&
+          state.study.reveal &&
+          state.study.reveal.card_id === state.study.card.card_id &&
+          !state.study.grading &&
+          !state.study.loading &&
+          !state.study.revealing
+        ) {
+          e.preventDefault();
+          actions.gradeStudyCard(Number(e.key));
+        }
+      }
+    });
+  }
+
+  /* ==========================================================================
+     Bootstrap
+     ========================================================================== */
+
+  function init() {
+    bindGlobalListeners();
+    if (!headless && typeof document !== "undefined") {
+      hydrateIcons();
+      if (cmdShortcutHint) {
+        cmdShortcutHint.textContent = isMac ? "⌘K" : "Ctrl K";
+      }
+      initTheme();
+
+      const params = new URLSearchParams(window.location.search);
+      const dataParam = params.get("data");
+      if (dataParam === "demo" || dataParam === "worst") {
+        loadDemoDataset(dataParam);
+        return;
+      }
     }
-  });
-});
 
-document.getElementById("sidebar-cmd-btn")?.addEventListener("click", openCommandPalette);
-document.getElementById("mobile-cmd-btn")?.addEventListener("click", openCommandPalette);
-themeToggleBtn?.addEventListener("click", toggleTheme);
-document.getElementById("mobile-theme-btn")?.addEventListener("click", toggleTheme);
-document.getElementById("mobile-demo-btn")?.addEventListener("click", () => {
-  actions.setDemoMode(!state.demoMode);
-});
-document.getElementById("exit-demo-btn")?.addEventListener("click", () => {
-  actions.setDemoMode(false);
-});
-demoToggleEl?.addEventListener("change", (e) => {
-  actions.setDemoMode(e.target.checked);
-});
-document.querySelectorAll("[data-demo-variant]").forEach((btn) => {
-  btn.addEventListener("click", () => actions.setDemoVariant(btn.dataset.demoVariant));
-});
-
-document.addEventListener("keydown", (e) => {
-  // Ctrl/Cmd + K opens Command Palette everywhere
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-    e.preventDefault();
-    if (cmdBackdrop.hidden) openCommandPalette();
-    else closeCommandPalette();
-    return;
+    render();
+    refreshAll();
   }
 
-  // Ignore shortcuts when palette or modal is open, or user is typing in a field
-  if (!cmdBackdrop.hidden || modal.isOpen()) return;
-  const tag = document.activeElement?.tagName;
-  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || document.activeElement?.isContentEditable) {
-    return;
-  }
-
-  if (state.view === "study") {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      actions.navigate("dashboard");
-      return;
-    }
-    if (
-      e.code === "Space" &&
-      state.study.card &&
-      !state.study.reveal &&
-      !state.study.loading &&
-      !state.study.revealing &&
-      !state.study.grading
-    ) {
-      e.preventDefault();
-      actions.revealStudyCard();
-      return;
-    }
-    if (
-      /^[0-5]$/.test(e.key) &&
-      state.study.card &&
-      state.study.reveal &&
-      state.study.reveal.card_id === state.study.card.card_id &&
-      !state.study.grading &&
-      !state.study.loading &&
-      !state.study.revealing
-    ) {
-      e.preventDefault();
-      actions.gradeStudyCard(Number(e.key));
-    }
-  }
-});
-
-/* ==========================================================================
-   Bootstrap
-   ========================================================================== */
-
-function init() {
-  hydrateIcons();
-  if (cmdShortcutHint) {
-    cmdShortcutHint.textContent = isMac ? "⌘K" : "Ctrl K";
-  }
-  initTheme();
-
-  const params = new URLSearchParams(window.location.search);
-  const dataParam = params.get("data");
-  if (dataParam === "demo" || dataParam === "worst") {
-    loadDemoDataset(dataParam);
-    return;
-  }
-
-  render();
-  refreshAll();
+  return {
+    state,
+    actions,
+    init,
+    refreshDeckStats,
+    refreshDeckDueCount,
+    applyErrorsList,
+    revalidatePinnedError,
+    upsertErrorInState,
+    upsertCardInDeckStats,
+    getDebugState: () => ({
+      dataModeEpoch,
+      modalActionSeq,
+      inspectCardSeq,
+      errorsRequestSeq,
+      errorsListApplySeq,
+      lastCompleteErrorsApplySeq,
+      focusErrorRequestSeq,
+      pinnedRevalidateSeq,
+      pinnedApplySeq,
+      pinnedFocusedError,
+      deletedErrorIds: new Set(deletedErrorIds),
+      deckStatsApplySeq,
+      deckDueRefreshSeq: { ...deckDueRefreshSeq },
+    }),
+  };
 }
 
-init();
+if (typeof document !== "undefined" && !globalThis.__TECHCARDS_NO_AUTO_INIT__) {
+  const app = createAppController();
+  app.init();
+}
