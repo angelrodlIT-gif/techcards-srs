@@ -1155,6 +1155,250 @@ scenario("#124.3: Delayed refreshDeckDueCount never overwrites newer full refres
   assert.deepEqual([...h.state.deckStats["1"].dueIds], ["2"]);
 });
 
+scenario("#125.1: Delayed beyond-cap link-back deck load never overwrites fresher full refreshDeckStats", async () => {
+  const slowLinkbackCards = deferred();
+  const slowLinkbackDue = deferred();
+  let listCardsCalls = 0;
+  let listDueCalls = 0;
+
+  const h = createHarness({
+    getCard: async () => ({
+      ok: true,
+      status: 200,
+      data: makeCard("500", "1005", { front: "OLD_CARD_TEXT", due_date: "2026-12-06" }),
+      error: "",
+    }),
+    getDeck: async (id) => ({
+      ok: true,
+      status: 200,
+      data: { id: String(id), name: "Beyond-Cap Deck 1005", description: "" },
+      error: "",
+    }),
+    listCards: (deckId) => {
+      listCardsCalls += 1;
+      if (listCardsCalls === 1) return slowLinkbackCards.promise;
+      // Newer full refreshDeckStats returns fresher card text
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        data: [makeCard("500", deckId, { front: "FRESH_FROM_REFRESH", due_date: "2026-12-30" })],
+        hasMore: false,
+        error: "",
+      });
+    },
+    listDueCards: () => {
+      listDueCalls += 1;
+      if (listDueCalls === 1) return slowLinkbackDue.promise;
+      return Promise.resolve({ ok: true, status: 200, data: [], hasMore: false, error: "" });
+    },
+  });
+
+  // Deck 1005 is NOT in state.decks initially (beyond pagination cap)
+  const inspectP = h.actions.inspectLinkedCard("500");
+  await flushMicrotasks();
+
+  // Deck 1005 is now in state.decks while link-back listCards/listDueCards is still pending
+  assert.ok(h.state.decks.some((d) => d.id === "1005"));
+
+  // A fresher full refreshDeckStats runs and finishes first
+  await h.ctrl.refreshDeckStats(h.state.decks);
+  assert.equal(h.state.deckStats["1005"].cards[0].front, "FRESH_FROM_REFRESH");
+  assert.equal(h.state.deckStats["1005"].due, 0);
+
+  // Now the delayed link-back deck load resolves with stale card text & due list
+  slowLinkbackDue.resolve({
+    ok: true,
+    status: 200,
+    data: [makeCard("500", "1005", { front: "OLD_CARD_TEXT", due_date: "2026-12-06" })],
+    hasMore: false,
+    error: "",
+  });
+  slowLinkbackCards.resolve({
+    ok: true,
+    status: 200,
+    data: [makeCard("500", "1005", { front: "OLD_CARD_TEXT", due_date: "2026-12-06" })],
+    hasMore: false,
+    error: "",
+  });
+  await inspectP;
+
+  assert.equal(
+    h.state.deckStats["1005"].cards[0].front,
+    "FRESH_FROM_REFRESH",
+    "Delayed link-back deck load must NOT overwrite fresher deckStats"
+  );
+  assert.equal(h.state.deckStats["1005"].due, 0, "Fresher due count must be preserved");
+  assert.equal(h.modals[0]?.title, "Beyond-Cap Deck 1005");
+});
+
+scenario("#125.2: Older full refreshDeckStats never undoes a newer refreshDeckDueCount correction", async () => {
+  const slowCards = deferred();
+  let dueCalls = 0;
+
+  const h = createHarness({
+    listDueCards: () => {
+      dueCalls += 1;
+      if (dueCalls === 1) {
+        // Older full refresh's due list resolves immediately with stale [1, 2]
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          data: [makeCard("1", "1"), makeCard("2", "1")],
+          hasMore: false,
+          error: "",
+        });
+      }
+      // Newer refreshDeckDueCount returns corrected [2] (card 1 was removed/reviewed)
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        data: [makeCard("2", "1")],
+        hasMore: false,
+        error: "",
+      });
+    },
+    listCards: () => slowCards.promise,
+  });
+
+  h.state.decks = [{ id: "1", name: "Deck 1", description: "" }];
+  h.state.deckStats["1"] = {
+    total: 2,
+    due: 2,
+    mastered: 0,
+    cards: [makeCard("1", "1"), makeCard("2", "1")],
+    dueIds: new Set(["1", "2"]),
+    cardsCapped: false,
+    dueCapped: false,
+    beyondCapCardIds: new Set(),
+    lastFullRefreshApplySeq: 0,
+  };
+
+  // Start full refresh (due resolves immediately, listCards stays pending)
+  const fullP = h.ctrl.refreshDeckStats(h.state.decks);
+  await flushMicrotasks();
+
+  // Newer due-only refresh completes while full refresh is still awaiting listCards
+  await h.ctrl.refreshDeckDueCount("1");
+  assert.equal(h.state.deckStats["1"].due, 1);
+  assert.deepEqual([...h.state.deckStats["1"].dueIds], ["2"]);
+
+  // Now older full refresh's listCards finishes
+  slowCards.resolve({
+    ok: true,
+    status: 200,
+    data: [makeCard("1", "1"), makeCard("2", "1")],
+    hasMore: false,
+    error: "",
+  });
+  await fullP;
+
+  assert.equal(
+    h.state.deckStats["1"].due,
+    1,
+    "Older full refresh must NOT restore stale due count over newer refreshDeckDueCount"
+  );
+  assert.deepEqual([...h.state.deckStats["1"].dueIds], ["2"]);
+});
+
+scenario("#125.3: Capped board reloads never leave a valid focused error missing (cached & uncached)", async () => {
+  // Case A: Focusing a cached error pins it so an in-flight capped reload omitting it preserves the row
+  const reloadDef = deferred();
+  const hA = createHarness({
+    listErrors: () => reloadDef.promise,
+    getError: async (id) => ({
+      ok: true,
+      status: 200,
+      data: makeError(id, { status: "approved", corrected: "REVALIDATED_17" }),
+      error: "",
+    }),
+  });
+  hA.state.view = "errors";
+  hA.state.errors = [
+    makeError("1", { status: "draft" }),
+    makeError("17", { status: "approved", corrected: "CACHED_17" }),
+  ];
+
+  const loadP = hA.actions.loadErrors();
+  const seqBeforeFocus = hA.ctrl.getDebugState().errorsRequestSeq;
+
+  // Focus cached error 17 while capped reload is in flight (#92: must NOT bump errorsRequestSeq)
+  await hA.actions.focusError("17");
+  assert.equal(hA.ctrl.getDebugState().errorsRequestSeq, seqBeforeFocus);
+
+  // In-flight capped reload resolves omitting error 17
+  reloadDef.resolve({
+    ok: true,
+    status: 200,
+    data: [makeError("1", { status: "draft" })],
+    hasMore: true,
+    error: "",
+  });
+  await loadP;
+  await flushMicrotasks();
+
+  assert.equal(hA.state.focusedErrorId, "17");
+  assert.ok(
+    hA.state.errors.some((e) => e.id === "17"),
+    "Case A: Cached focused error 17 must remain on the board after capped reload"
+  );
+  assert.equal(hA.state.errors.find((e) => e.id === "17")?.corrected, "REVALIDATED_17");
+
+  // Complete (uncapped) reload omitting 17 must still clear focus and never resurrect it (#94/#120.1)
+  hA.ctrl.applyErrorsList([makeError("1")], { capped: false });
+  assert.equal(hA.state.focusedErrorId, "");
+  assert.ok(!hA.state.errors.some((e) => e.id === "17"));
+
+  // Case B: Focusing an uncached error survives TWO capped reloads during its two lookups
+  const lookup1 = deferred();
+  const lookup2 = deferred();
+  let getCalls = 0;
+  const hB = createHarness({
+    getError: (id) => {
+      getCalls += 1;
+      if (getCalls === 1) return lookup1.promise;
+      if (getCalls === 2) return lookup2.promise;
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        data: makeError(id, { status: "approved", corrected: "REVALIDATED_V3" }),
+        error: "",
+      });
+    },
+  });
+  hB.state.view = "errors";
+  hB.state.errors = [makeError("1")];
+
+  const focusP = hB.actions.focusError("17");
+  // Capped reload #1 lands during lookup #1
+  hB.ctrl.applyErrorsList([makeError("1"), makeError("2")], { capped: true });
+  lookup1.resolve({
+    ok: true,
+    status: 200,
+    data: makeError("17", { status: "approved", corrected: "V1" }),
+    error: "",
+  });
+  await flushMicrotasks();
+
+  // Capped reload #2 lands during lookup #2
+  hB.ctrl.applyErrorsList([makeError("1"), makeError("3")], { capped: true });
+  lookup2.resolve({
+    ok: true,
+    status: 200,
+    data: makeError("17", { status: "approved", corrected: "V2" }),
+    error: "",
+  });
+  await focusP;
+  await flushMicrotasks();
+
+  assert.equal(hB.state.focusedErrorId, "17");
+  assert.ok(
+    hB.state.errors.some((e) => e.id === "17"),
+    "Case B: Uncached focused error 17 must remain on the board after two capped reloads"
+  );
+  assert.equal(hB.state.errors.find((e) => e.id === "17")?.corrected, "REVALIDATED_V3");
+  assert.equal(hB.ctrl.getDebugState().pinnedFocusedError?.id, "17");
+});
+
 /* ==========================================================================
    Runner
    ========================================================================== */

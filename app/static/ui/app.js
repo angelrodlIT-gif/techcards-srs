@@ -182,6 +182,7 @@ export function createAppController(overrides = {}) {
   const deckFullRefreshReqSeq = {};
   const deckFullRefreshAppliedReqSeq = {};
   const deckDueRefreshSeq = {};
+  const deckDueAppliedSeq = {};
 
   const rawModal = overrides.modal || (
     !headless
@@ -569,11 +570,12 @@ async function refreshDeckDueCount(deckId) {
   const seq = (deckDueRefreshSeq[deckId] = (deckDueRefreshSeq[deckId] || 0) + 1);
   const dueRes = await apiClient.listDueCards(deckId);
   if (state.demoMode || openedEpoch !== dataModeEpoch) return;
-  // #124.3: Abort if a newer due refresh OR newer full deck refresh applied for this deck
-  if (deckDueRefreshSeq[deckId] !== seq) return;
+  // #124.3 & #125.2: Abort if a newer due refresh OR newer full deck refresh already applied for this deck
+  if ((deckDueAppliedSeq[deckId] || 0) > seq) return;
   if (!dueRes.ok) return;
   const stats = state.deckStats[deckId];
   if (!stats) return;
+  deckDueAppliedSeq[deckId] = seq;
   const dueData = Array.isArray(dueRes.data) ? dueRes.data : [];
   stats.due = dueData.length;
   stats.dueIds = new Set(dueData.map((c) => c.id));
@@ -761,8 +763,15 @@ function applyErrorsList(items, { capped = false } = {}) {
   let nextErrors = freshList;
   let needsRevalidateId = "";
 
-  if (pinnedFocusedError) {
-    const pinnedId = pinnedFocusedError.id;
+  // #125.3: Protect an actively focused row across capped reloads even if not yet pinned
+  const effectivePinned =
+    pinnedFocusedError ||
+    (state.focusedErrorId
+      ? state.errors.find((e) => e.id === state.focusedErrorId) || null
+      : null);
+
+  if (effectivePinned) {
+    const pinnedId = effectivePinned.id;
     if (deletedErrorIds.has(pinnedId)) {
       pinnedFocusedError = null;
     } else {
@@ -774,7 +783,8 @@ function applyErrorsList(items, { capped = false } = {}) {
         // Complete reload omitted the pinned error -> deleted on server
         clearFocusIf(pinnedId);
       } else {
-        // #94: Capped reload omitted beyond-cap focused error -> preserve & revalidate
+        // #94 & #125.3: Capped reload omitted focused error -> preserve & revalidate
+        pinnedFocusedError = effectivePinned;
         nextErrors = [pinnedFocusedError, ...freshList];
         needsRevalidateId = pinnedId;
       }
@@ -805,6 +815,7 @@ async function refreshDeckStats(decks) {
   await Promise.all(
     deckList.map(async (deck) => {
       const reqSeq = (deckFullRefreshReqSeq[deck.id] = (deckFullRefreshReqSeq[deck.id] || 0) + 1);
+      const dueReqSeq = (deckDueRefreshSeq[deck.id] = (deckDueRefreshSeq[deck.id] || 0) + 1);
       const [dueRes, cardsRes] = await Promise.all([
         apiClient.listDueCards(deck.id),
         apiClient.listCards(deck.id),
@@ -837,13 +848,13 @@ async function refreshDeckStats(decks) {
       let dueIds = new Set(prev.dueIds);
       let dueCapped = Boolean(prev.dueCapped);
 
-      if (dueRes.ok) {
+      // #124.3 & #125.2: Preserve fresher due state if a newer refreshDeckDueCount already applied
+      if (dueRes.ok && (deckDueAppliedSeq[deck.id] || 0) <= dueReqSeq) {
         const dueData = Array.isArray(dueRes.data) ? dueRes.data : [];
         due = dueData.length;
         dueIds = new Set(dueData.map((c) => c.id));
         dueCapped = isListCapped(dueRes);
-        // #124.3: Share sequence tracking so an older refreshDeckDueCount cannot overwrite this
-        deckDueRefreshSeq[deck.id] = (deckDueRefreshSeq[deck.id] || 0) + 1;
+        deckDueAppliedSeq[deck.id] = dueReqSeq;
       }
 
       state.deckStats[deck.id] = {
@@ -1331,9 +1342,9 @@ const actions = {
     if (cached) {
       focusErrorRequestSeq += 1;
       pinnedRevalidateSeq += 1; // #112.1: cancel any pending revalidation for a previous error
-      if (pinnedFocusedError && pinnedFocusedError.id !== cached.id) {
-        pinnedFocusedError = null;
-      }
+      // #125.3: Pin the focused cached error so an in-flight or subsequent capped reload cannot drop it
+      pinnedApplySeq += 1;
+      pinnedFocusedError = cached;
       state.focusedErrorId = cached.id;
       state.highlightedErrorId = cached.id;
       state.errorsMobileCol = cached.status || "draft";
@@ -1391,6 +1402,7 @@ const actions = {
     }
 
     let errorData = res.data;
+    let needsPostPinRevalidate = false;
 
     // #96 & #120.1: Any board list application completed while GET /errors/{id} was in flight
     if (errorsListApplySeq > applySeqAtFetch) {
@@ -1398,6 +1410,8 @@ const actions = {
       if (inList) {
         // #96: Fresh board list already has newer data for targetId; never overwrite with stale getError
         state.errorsError = "";
+        pinnedApplySeq += 1;
+        pinnedFocusedError = inList;
         state.focusedErrorId = inList.id;
         state.highlightedErrorId = inList.id;
         state.errorsMobileCol = inList.status || "draft";
@@ -1444,10 +1458,13 @@ const actions = {
         const inList2 = state.errors.find((e) => e.id === targetId);
         if (inList2) {
           state.errorsError = "";
+          pinnedApplySeq += 1;
+          pinnedFocusedError = inList2;
           state.focusedErrorId = inList2.id;
           state.highlightedErrorId = inList2.id;
           state.errorsMobileCol = inList2.status || "draft";
           renderIfView("errors");
+          scrollSelectorIntoView(`[data-error-id="${inList2.id}"]`);
           return;
         }
         if (lastCompleteErrorsApplySeq > applySeq2) {
@@ -1456,7 +1473,9 @@ const actions = {
           renderIfView("errors");
           return;
         }
-        return;
+        // #125.3: Only capped reload(s) landed during lookup #2 -> pin & upsert freshRes.data
+        // instead of leaving focusedErrorId pointing to a missing row, then revalidate.
+        needsPostPinRevalidate = true;
       }
       errorData = freshRes.data;
     }
@@ -1471,6 +1490,9 @@ const actions = {
     state.errorsMobileCol = errorData.status || "draft";
     renderIfView("errors");
     scrollSelectorIntoView(`[data-error-id="${errorData.id}"]`);
+    if (needsPostPinRevalidate) {
+      revalidatePinnedError(errorData.id);
+    }
   },
 
   async inspectLinkedCard(cardId) {
@@ -1594,6 +1616,8 @@ const actions = {
       }
 
       if (!state.deckStats[card.deck_id]) {
+        const applySeqBeforeDeckLoad = state.deckStats[card.deck_id]?.lastFullRefreshApplySeq || 0;
+        const dueReqSeq = (deckDueRefreshSeq[card.deck_id] = (deckDueRefreshSeq[card.deck_id] || 0) + 1);
         const [dueRes, cardsRes] = await Promise.all([
           apiClient.listDueCards(card.deck_id),
           apiClient.listCards(card.deck_id),
@@ -1608,54 +1632,103 @@ const actions = {
           return;
         }
 
-        // #120.2: A failed card-list request MUST NEVER produce cardsCapped === false
-        const cardsOk = Boolean(cardsRes.ok);
-        const fetchedCards = cardsOk && Array.isArray(cardsRes.data) ? cardsRes.data : [];
-        const cardsCapped = cardsOk ? isListCapped(cardsRes) : true;
-        const dueOk = Boolean(dueRes.ok);
-        const dueData = dueOk && Array.isArray(dueRes.data) ? dueRes.data : [];
-        const dueIds = new Set(dueData.map((c) => c.id));
-        const dueCapped = dueOk ? isListCapped(dueRes) : false;
-
-        if (dueOk) {
-          deckDueRefreshSeq[card.deck_id] = (deckDueRefreshSeq[card.deck_id] || 0) + 1;
-        }
-        if (cardsOk) {
-          deckStatsApplySeq += 1;
-        }
-
-        state.deckStats[card.deck_id] = {
-          total: fetchedCards.length,
-          due: dueData.length,
-          mastered: computeDeckMastery(fetchedCards).mastered,
-          cards: fetchedCards,
-          dueIds,
-          cardsCapped,
-          dueCapped,
-          beyondCapCardIds: new Set(),
-          lastFullRefreshApplySeq: cardsOk ? deckStatsApplySeq : 0,
-        };
-
-        // #120.2 & #122.1: If uncapped fresh list omitted card.id, check other decks before treating as deleted
-        const inFresh = fetchedCards.some((c) => c.id === card.id);
-        if (cardsOk && cardsCapped === false && !inFresh) {
-          const movedLoc = findCardInDeckStats(card.id);
-          if (movedLoc && movedLoc.deckId !== card.deck_id) {
-            actions.openDeckInspector(movedLoc.deckId, { focusedCardId: card.id });
+        // #125.1: If a fresher full refresh applied for this deck while our card-list was in flight,
+        // do NOT overwrite state.deckStats[card.deck_id] with the older link-back snapshot.
+        const freshStats = state.deckStats[card.deck_id];
+        if (freshStats && (freshStats.lastFullRefreshApplySeq || 0) > applySeqBeforeDeckLoad) {
+          if (freshStats.cards.some((c) => c.id === card.id)) {
+            actions.openDeckInspector(card.deck_id, { focusedCardId: card.id });
             return;
           }
-          removeCardFromDueAcrossDecks(card.id, null);
-          updateChrome();
-          toast.show("La tarjeta vinculada ya no existe.", { tone: "error" });
-          return;
-        }
+          if (freshStats.cardsCapped === false) {
+            const movedLoc = findCardInDeckStats(card.id);
+            if (movedLoc && movedLoc.deckId !== card.deck_id) {
+              actions.openDeckInspector(movedLoc.deckId, { focusedCardId: card.id });
+              return;
+            }
+            removeCardFromDueAcrossDecks(card.id, null);
+            updateChrome();
+            toast.show("La tarjeta vinculada ya no existe.", { tone: "error" });
+            return;
+          }
+          skipDueAdjustment = true;
+        } else {
+          // #120.2: A failed card-list request MUST NEVER produce cardsCapped === false
+          const cardsOk = Boolean(cardsRes.ok);
+          const fetchedCards = cardsOk && Array.isArray(cardsRes.data) ? cardsRes.data : [];
+          const cardsCapped = cardsOk ? isListCapped(cardsRes) : true;
+          const dueOk = Boolean(dueRes.ok);
+          const canApplyDue = dueOk && (deckDueAppliedSeq[card.deck_id] || 0) <= dueReqSeq;
+          const existingDueStats = state.deckStats[card.deck_id];
+          let due = existingDueStats ? existingDueStats.due : 0;
+          let dueIds = existingDueStats ? new Set(existingDueStats.dueIds) : new Set();
+          let dueCapped = existingDueStats ? Boolean(existingDueStats.dueCapped) : false;
 
-        if (inFresh) {
-          updateChrome();
-          actions.openDeckInspector(card.deck_id, { focusedCardId: card.id });
-          return;
+          if (canApplyDue) {
+            const dueData = Array.isArray(dueRes.data) ? dueRes.data : [];
+            due = dueData.length;
+            dueIds = new Set(dueData.map((c) => c.id));
+            dueCapped = isListCapped(dueRes);
+            deckDueAppliedSeq[card.deck_id] = dueReqSeq;
+          }
+          if (cardsOk) {
+            deckStatsApplySeq += 1;
+          }
+
+          state.deckStats[card.deck_id] = {
+            total: fetchedCards.length,
+            due,
+            mastered: computeDeckMastery(fetchedCards).mastered,
+            cards: fetchedCards,
+            dueIds,
+            cardsCapped,
+            dueCapped,
+            beyondCapCardIds: new Set(),
+            lastFullRefreshApplySeq: cardsOk ? deckStatsApplySeq : 0,
+          };
+
+          // #120.2 & #122.1: If uncapped fresh list omitted card.id, check other decks before treating as deleted
+          const inFresh = fetchedCards.some((c) => c.id === card.id);
+          if (cardsOk && cardsCapped === false && !inFresh) {
+            const movedLoc = findCardInDeckStats(card.id);
+            if (movedLoc && movedLoc.deckId !== card.deck_id) {
+              actions.openDeckInspector(movedLoc.deckId, { focusedCardId: card.id });
+              return;
+            }
+            removeCardFromDueAcrossDecks(card.id, null);
+            updateChrome();
+            toast.show("La tarjeta vinculada ya no existe.", { tone: "error" });
+            return;
+          }
+
+          if (inFresh) {
+            updateChrome();
+            actions.openDeckInspector(card.deck_id, { focusedCardId: card.id });
+            return;
+          }
+          if (canApplyDue || (deckDueAppliedSeq[card.deck_id] || 0) > dueReqSeq) {
+            skipDueAdjustment = true;
+          }
         }
-        if (dueOk) {
+      } else {
+        // #125.1: Deck stats were populated by a fresher full refresh while getDeck was in flight
+        const freshStats = state.deckStats[card.deck_id];
+        if (freshStats && (freshStats.lastFullRefreshApplySeq || 0) > applySeqBeforeFetch) {
+          if (freshStats.cards.some((c) => c.id === card.id)) {
+            actions.openDeckInspector(card.deck_id, { focusedCardId: card.id });
+            return;
+          }
+          if (freshStats.cardsCapped === false) {
+            const movedLoc = findCardInDeckStats(card.id);
+            if (movedLoc && movedLoc.deckId !== card.deck_id) {
+              actions.openDeckInspector(movedLoc.deckId, { focusedCardId: card.id });
+              return;
+            }
+            removeCardFromDueAcrossDecks(card.id, null);
+            updateChrome();
+            toast.show("La tarjeta vinculada ya no existe.", { tone: "error" });
+            return;
+          }
           skipDueAdjustment = true;
         }
       }
