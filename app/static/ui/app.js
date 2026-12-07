@@ -70,7 +70,7 @@ const state = {
   loadError: "",
 
   decks: [],
-  deckStats: {}, // { [deckId]: { total, due, mastered, cards, cardsCapped, dueCapped, dueIds } }
+  deckStats: {}, // { [deckId]: { total, due, mastered, cards, cardsCapped, cardsLoadFailed, dueCapped, dueIds } }
   selectedDeckId: "",
   lastGeneratedCards: [],
 
@@ -689,28 +689,32 @@ async function revalidatePinnedError(errorId, listApplySeqAtStart) {
   if (state.demoMode || !errorId || deletedErrorIds.has(errorId)) return;
   const openedEpoch = dataModeEpoch;
   const seq = ++pinnedRevalidateSeq;
+  const targetId = String(errorId);
+  const pinnedSeqAtStart = pinnedApplySeq;
 
-  const res = await api.getError(errorId);
-  // #112.1 & #114.2: Abort if a newer applyErrorsList ran or mode changed
+  const res = await api.getError(targetId);
+  // #112.1, #114.2 & #123.1: Abort if a newer applyErrorsList ran, mode changed, or pin moved/changed
   if (
     state.demoMode ||
     openedEpoch !== dataModeEpoch ||
     seq !== pinnedRevalidateSeq ||
     errorsListApplySeq !== listApplySeqAtStart ||
-    deletedErrorIds.has(errorId)
+    pinnedApplySeq !== pinnedSeqAtStart ||
+    (pinnedFocusedError && pinnedFocusedError.id !== targetId) ||
+    deletedErrorIds.has(targetId)
   ) {
     return;
   }
 
   if (res.status === 404) {
-    deletedErrorIds.add(errorId);
-    beyondCapErrorIds.delete(errorId);
-    if (pinnedFocusedError?.id === errorId) {
+    deletedErrorIds.add(targetId);
+    beyondCapErrorIds.delete(targetId);
+    if (pinnedFocusedError?.id === targetId) {
       pinnedFocusedError = null;
       pinnedApplySeq += 1;
     }
-    state.errors = state.errors.filter((e) => e.id !== errorId);
-    if (state.focusedErrorId === errorId) {
+    state.errors = state.errors.filter((e) => e.id !== targetId);
+    if (state.focusedErrorId === targetId) {
       setFocusedErrorId("");
     }
     renderIfView("errors");
@@ -796,17 +800,17 @@ function applyErrorsList(rawList, { hasMore = false } = {}) {
 async function refreshDeckStats(decks) {
   const openedEpoch = dataModeEpoch;
   const stats = {};
-  const nextApplySeq = ++deckStatsGlobalApplySeq;
   await Promise.all(
     decks.map(async (deck) => {
       const [dueRes, cardsRes] = await Promise.all([
         api.listDueCards(deck.id),
         api.listCards(deck.id),
       ]);
-      const cards = cardsRes.ok && Array.isArray(cardsRes.data) ? cardsRes.data : [];
+      const cardsLoadFailed = !(cardsRes.ok && Array.isArray(cardsRes.data));
+      const cards = cardsLoadFailed ? [] : cardsRes.data;
       const dueList = dueRes.ok && Array.isArray(dueRes.data) ? dueRes.data : [];
       const mastery = computeDeckMastery(cards);
-      const cardsCapped = Boolean(cardsRes.hasMore || cards.length >= 1000);
+      const cardsCapped = cardsLoadFailed || Boolean(cardsRes.hasMore || cards.length >= 1000);
       const dueCapped = Boolean(dueRes.hasMore || dueList.length >= 1000);
       stats[deck.id] = {
         total: cards.length,
@@ -814,15 +818,19 @@ async function refreshDeckStats(decks) {
         mastered: mastery.mastered,
         cards,
         cardsCapped,
+        cardsLoadFailed,
         dueCapped,
         dueIds: new Set(dueList.map((c) => c.id)),
       };
     })
   );
   if (state.demoMode || openedEpoch !== dataModeEpoch) return;
+  const nextApplySeq = ++deckStatsGlobalApplySeq;
   for (const deck of decks) {
-    deckStatsApplySeq.set(deck.id, nextApplySeq);
-    if (!stats[deck.id]?.cardsCapped) {
+    if (!stats[deck.id]?.cardsLoadFailed) {
+      deckStatsApplySeq.set(deck.id, nextApplySeq);
+    }
+    if (!stats[deck.id]?.cardsCapped && !stats[deck.id]?.cardsLoadFailed) {
       for (const card of stats[deck.id]?.cards || []) {
         beyondCapCardIds.delete(card.id);
       }
@@ -1865,11 +1873,12 @@ const actions = {
       return;
     }
 
-    // #112.2: Always revalidate beyond-cap inspected cards or cards in capped decks via GET /cards/{id}
+    // #112.2: Always revalidate beyond-cap inspected cards or cards in capped/failed decks via GET /cards/{id}
     const needsRevalidate =
       !cachedLoc ||
       beyondCapCardIds.has(targetCardId) ||
-      Boolean(cachedLoc.stats?.cardsCapped);
+      Boolean(cachedLoc.stats?.cardsCapped) ||
+      Boolean(cachedLoc.stats?.cardsLoadFailed);
 
     if (!needsRevalidate) {
       actions.openDeckInspector(cachedLoc.deckId, { highlightCardId: targetCardId });
@@ -1956,9 +1965,10 @@ const actions = {
         api.listCards(deckId),
       ]);
       if (state.demoMode || openedEpoch !== dataModeEpoch) return;
-      const freshCards = cardsRes.ok && Array.isArray(cardsRes.data) ? cardsRes.data : [];
+      const cardsLoadFailed = !(cardsRes.ok && Array.isArray(cardsRes.data));
+      const freshCards = cardsLoadFailed ? [] : cardsRes.data;
       const freshDue = dueRes.ok && Array.isArray(dueRes.data) ? dueRes.data : [];
-      const cardsCapped = Boolean(cardsRes.hasMore || freshCards.length >= 1000);
+      const cardsCapped = cardsLoadFailed || Boolean(cardsRes.hasMore || freshCards.length >= 1000);
       const dueCapped = Boolean(dueRes.hasMore || freshDue.length >= 1000);
       freshDeckStats = {
         total: freshCards.length,
@@ -1966,22 +1976,31 @@ const actions = {
         mastered: computeDeckMastery(freshCards).mastered,
         cards: freshCards,
         cardsCapped,
+        cardsLoadFailed,
         dueCapped,
         dueIds: new Set(freshDue.map((c) => c.id)),
       };
       state.deckStats[deckId] = freshDeckStats;
-      deckStatsApplySeq.set(deckId, ++deckStatsGlobalApplySeq);
-      fetchedFreshDeckCards = cardsRes.ok;
+      if (!cardsLoadFailed) {
+        deckStatsApplySeq.set(deckId, ++deckStatsGlobalApplySeq);
+      }
+      fetchedFreshDeckCards = !cardsLoadFailed;
     }
 
-    const inFresh = (freshDeckStats.cards || []).some((c) => c.id === card.id);
+    const freshCard = (freshDeckStats.cards || []).find((c) => c.id === card.id) || null;
+    const inFresh = Boolean(freshCard);
     const deckRefreshedAfterFetch =
       fetchedFreshDeckCards ||
       (deckStatsApplySeq.get(deckId) || 0) > (statsApplySeqSnapshot.get(deckId) || 0);
 
     let targetDeckIdToOpen = deckId;
 
-    if (deckRefreshedAfterFetch && freshDeckStats.cardsCapped === false && !inFresh) {
+    if (
+      deckRefreshedAfterFetch &&
+      freshDeckStats.cardsCapped === false &&
+      !freshDeckStats.cardsLoadFailed &&
+      !inFresh
+    ) {
       // #122.1: Check if ANY other loaded deck now contains card.id (moved from deck A to deck B while in flight)
       const movedEntry = Object.entries(state.deckStats).find(
         ([otherDeckId, otherStats]) =>
@@ -2008,9 +2027,15 @@ const actions = {
         renderIfView("dashboard", "errors");
         return;
       }
+    } else if (deckRefreshedAfterFetch && freshCard) {
+      // #123.2: Newer deck refresh for deckId already applied and contains card.id -> keep fresher deck record
+      upsertCardIntoDeckStats(freshCard, {
+        beyondCap: false,
+        skipDueAdjustment: true,
+      });
     } else {
       upsertCardIntoDeckStats(card, {
-        beyondCap: Boolean(freshDeckStats.cardsCapped && !inFresh),
+        beyondCap: Boolean((freshDeckStats.cardsCapped || freshDeckStats.cardsLoadFailed) && !inFresh),
         skipDueAdjustment: fetchedFreshDeckCards,
       });
     }

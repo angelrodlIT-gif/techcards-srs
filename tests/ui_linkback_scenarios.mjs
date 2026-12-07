@@ -1131,6 +1131,174 @@ test("#122.2b immediate errorsMobileCol sync when focused error is approved even
   );
 });
 
+// 19. #123.1: Delayed revalidatePinnedError for error A must not replace pin after user focuses error B
+test("#123.1 delayed revalidatePinnedError for error A does not overwrite pin moved to error B", async () => {
+  const revalADef = createDeferred();
+  const revalBDef = createDeferred();
+
+  const { app, state, actions } = await createHarness((url) => {
+    if (url === "/errors/6001") return revalADef.promise;
+    if (url === "/errors/6002") return revalBDef.promise;
+    return jsonResponse(404, {});
+  });
+
+  const errA = makeError("6001", { status: "draft", raw_input: "Error A" });
+  const errB = makeError("6002", { status: "approved", raw_input: "Error B" });
+
+  // Focus error A first -> pinnedFocusedError = A
+  state.errors = [errA, errB];
+  await actions.focusError("6001");
+  assert.equal(state.focusedErrorId, "6001");
+  assert.equal(app.getInternals().pinnedFocusedError?.id, "6001");
+
+  // First capped reload omits A (keeps B) -> triggers background revalidatePinnedError("6001")
+  app.applyErrorsList([errB], { hasMore: true });
+  await flushMicrotasks();
+
+  // While revalidatePinnedError("6001") is in flight, user focuses error B
+  await actions.focusError("6002");
+  assert.equal(state.focusedErrorId, "6002");
+  assert.equal(app.getInternals().pinnedFocusedError?.id, "6002");
+
+  // Delayed revalidatePinnedError("6001") resolves with 200 OK -> must NOT overwrite pin B!
+  revalADef.resolve(jsonResponse(200, makeError("6001", { status: "draft", raw_input: "Error A updated" })));
+  await flushMicrotasks(8);
+  assert.equal(
+    app.getInternals().pinnedFocusedError?.id,
+    "6002",
+    "Delayed revalidation for A must not overwrite pin that moved to B"
+  );
+
+  // Next capped reload omits BOTH A and B -> board must retain B (still focused) and drop A
+  app.applyErrorsList([makeError("6003", { status: "draft" })], { hasMore: true });
+  await flushMicrotasks();
+
+  assert.equal(state.focusedErrorId, "6002");
+  assert.equal(state.errors.some((e) => e.id === "6002"), true, "Board must retain focused error B");
+  assert.equal(state.errors.some((e) => e.id === "6001"), false, "Board must drop unfocused error A");
+
+  // Resolve B's revalidation cleanly
+  revalBDef.resolve(jsonResponse(200, errB));
+  await flushMicrotasks();
+});
+
+// 20. #123.2: Delayed GET /cards/{id} in inspectLinkedCard must not overwrite newer deck refresh
+test("#123.2 delayed inspectLinkedCard GET does not overwrite fresher deck refresh", async () => {
+  const cardGetDef = createDeferred();
+
+  const { app, state, actions, modal } = await createHarness((url) => {
+    if (url === "/cards/8001") return cardGetDef.promise;
+    if (url.startsWith("/decks/10/due")) {
+      // Card 8001 was reviewed -> no longer due
+      return jsonResponse(200, []);
+    }
+    if (url.startsWith("/cards?deck_id=10")) {
+      // Card 8001 was edited and reviewed
+      return jsonResponse(200, [
+        makeCard("8001", "10", {
+          front: "Updated card prompt",
+          back: "Updated answer",
+          due_date: "2099-12-31",
+        }),
+      ]);
+    }
+    return jsonResponse(404, {});
+  });
+
+  state.view = "errors";
+  state.decks = [makeDeck("10", "Backend Deck")];
+  state.deckStats["10"] = {
+    total: 1000,
+    due: 1,
+    mastered: 0,
+    cards: [makeCard("8001", "10", { front: "Old prompt", due_date: state.todayKey })],
+    cardsCapped: true,
+    dueCapped: false,
+    dueIds: new Set(["8001"]),
+  };
+
+  // Start slow inspectLinkedCard("8001") (captured before edit & review)
+  const pendingInspect = actions.inspectLinkedCard("8001");
+  await flushMicrotasks();
+
+  // Meanwhile, a newer deck refresh lands with the edited, reviewed card (due = 0)
+  await app.refreshDeckStats(state.decks);
+  assert.equal(state.deckStats["10"].due, 0);
+  assert.equal(state.deckStats["10"].cards.find((c) => c.id === "8001")?.front, "Updated card prompt");
+
+  // Delayed GET /cards/8001 resolves with stale pre-edit, pre-review snapshot
+  cardGetDef.resolve(
+    jsonResponse(200, makeCard("8001", "10", { front: "Old prompt", due_date: state.todayKey }))
+  );
+  await pendingInspect;
+
+  assert.equal(
+    state.deckStats["10"].cards.find((c) => c.id === "8001")?.front,
+    "Updated card prompt",
+    "Stale GET /cards/8001 must not restore old card text over newer deck refresh"
+  );
+  assert.equal(
+    state.deckStats["10"].due,
+    0,
+    "Stale GET /cards/8001 must not raise due count from 0 back to 1"
+  );
+  assert.equal(state.deckStats["10"].dueIds.has("8001"), false);
+  assert.equal(modal.isOpen(), true, "Inspector modal must still open for the refreshed card");
+});
+
+// 21. #123.3: Failed GET /cards?deck_id=... must not be treated as empty uncapped deletion proof
+test("#123.3 failed deck card-list refresh during inspectLinkedCard does not report card deleted or drop due count", async () => {
+  const cardGetDef = createDeferred();
+
+  const { app, state, actions, modal, elements } = await createHarness((url) => {
+    if (url === "/cards/8002") return cardGetDef.promise;
+    if (url.startsWith("/decks/10/due")) {
+      // Due endpoint confirms card 8002 exists and is due
+      return jsonResponse(200, [makeCard("8002", "10", { due_date: state.todayKey })]);
+    }
+    if (url.startsWith("/cards?deck_id=10")) {
+      // Card list endpoint fails with 500
+      return jsonResponse(500, { detail: "Temporary database error" });
+    }
+    return jsonResponse(404, {});
+  });
+
+  state.view = "errors";
+  state.decks = [makeDeck("10", "Reliability Deck")];
+  state.deckStats["10"] = {
+    total: 1000,
+    due: 1,
+    mastered: 0,
+    cards: [],
+    cardsCapped: true,
+    dueCapped: false,
+    dueIds: new Set(["8002"]),
+  };
+
+  // Start linked-card inspection
+  const pendingInspect = actions.inspectLinkedCard("8002");
+  await flushMicrotasks();
+
+  // Deck refresh lands while GET /cards/8002 is in flight: /due succeeds, /cards fails
+  await app.refreshDeckStats(state.decks);
+  assert.equal(state.deckStats["10"].cardsLoadFailed, true);
+  assert.equal(state.deckStats["10"].cardsCapped, true);
+  assert.equal(state.deckStats["10"].due, 1);
+  assert.equal(state.deckStats["10"].dueIds.has("8002"), true);
+
+  // GET /cards/8002 succeeds
+  cardGetDef.resolve(
+    jsonResponse(200, makeCard("8002", "10", { front: "Existing card", due_date: state.todayKey }))
+  );
+  await pendingInspect;
+
+  assert.equal(modal.isOpen(), true, "Inspector must open when card-list fetch failed instead of reporting deleted");
+  assert.equal(elements.get("modal-title").textContent, "Reliability Deck");
+  assert.equal(state.deckStats["10"].due, 1, "Due count must remain 1 when both GET /cards/{id} and /due confirm card exists");
+  assert.equal(state.deckStats["10"].dueIds.has("8002"), true);
+  assert.equal(state.deckStats["10"].cards.some((c) => c.id === "8002"), true);
+});
+
 /* ==========================================================================
    Execute All Scenarios
    ========================================================================== */
