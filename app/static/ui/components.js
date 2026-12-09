@@ -638,12 +638,13 @@ export function createToastManager(container) {
 /**
  * Accessible modal/sheet manager with focus trap & focus restoration.
  */
-export function createModalManager({ backdrop, panel, titleEl, bodyEl, closeBtn }) {
+export function createModalManager({ backdrop, panel, titleEl, bodyEl, closeBtn, onAnyClose = null }) {
   let lastFocused = null;
   let onCloseCallback = null;
   let closeTimer = null;
 
   function close({ immediate = false } = {}) {
+    if (onAnyClose) onAnyClose();
     if (closeTimer !== null) {
       window.clearTimeout(closeTimer);
       closeTimer = null;
