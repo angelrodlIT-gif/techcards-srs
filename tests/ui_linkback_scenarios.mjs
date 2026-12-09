@@ -1310,4 +1310,150 @@ await runCleanLiveTest("#130-3 applyDeckDueResponse filters dueIds against fresh
   assert.equal(state.deckStats["A"].due, 0, "Deck A due count must exclude moved card (#130-3)");
 });
 
+// 16. PR #131 Sol round-1 blocking findings
+await runCleanLiveTest("#131-1 delayed focusError aborts after later navigation", async () => {
+  const errDef = deferred();
+  fetchHandler = async (url) => {
+    if (url === "/errors/77") return errDef.promise;
+    return jsonRes([]);
+  };
+
+  state.view = "study";
+  const focusP = actions.focusError("77");
+  // User navigates to dashboard while GET /errors/77 is still in flight
+  actions.navigate("dashboard");
+  assert.equal(state.view, "dashboard");
+
+  errDef.resolve(jsonRes(makeError("77", { status: "approved" })));
+  await focusP;
+
+  assert.equal(state.view, "dashboard", "Stale focusError must not override later navigation");
+  assert.equal(state.focusedErrorId, "", "Stale focusError must not set focusedErrorId");
+  assert.equal(state.errors.some((e) => e.id === "77"), false, "Stale focusError must not mutate state.errors");
+});
+
+await runCleanLiveTest("#131-2 cached-focused error survives capped reload and drops on uncapped omission", async () => {
+  const cappedPage = Array.from({ length: 100 }, (_, i) => makeError(String(i + 1)));
+  let mode = "capped";
+  let revalidatedCount = 0;
+
+  fetchHandler = async (url) => {
+    if (url.startsWith("/errors?")) {
+      if (mode === "capped") return jsonRes(cappedPage);
+      return jsonRes([makeError("1")]); // uncapped (!hasMore), omits ERR-900
+    }
+    if (url === "/errors/900") {
+      revalidatedCount += 1;
+      return jsonRes(makeError("900", { status: "approved", corrected: "Revalidated 900" }));
+    }
+    return jsonRes([]);
+  };
+
+  // Pre-cache ERR-900 and focus it via the cached branch
+  state.errors = [makeError("900", { status: "draft", corrected: "Cached 900" })];
+  await actions.focusError("900");
+  assert.equal(state.focusedErrorId, "900");
+  assert.equal(state.view, "errors");
+
+  // Subsequent capped loadErrors omits ERR-900 (fell past 1,000-item cap) -> preserved & revalidated
+  await loadErrors();
+  await flushMicrotasks();
+  assert.equal(state.focusedErrorId, "900", "Cached-focused error must stay focused across capped reload");
+  assert.equal(state.errors.some((e) => e.id === "900"), true, "Cached-focused error must stay in state.errors");
+  assert.equal(revalidatedCount, 1, "Capped reload omitting pinned cached error must trigger revalidation");
+  assert.equal(
+    state.errors.find((e) => e.id === "900")?.corrected,
+    "Revalidated 900",
+    "Revalidation must update pinned error data"
+  );
+
+  // Subsequent uncapped loadErrors (!hasMore) omits ERR-900 -> drops pin & clears focus without blacklisting
+  mode = "uncapped";
+  await loadErrors();
+  await flushMicrotasks();
+  assert.equal(state.focusedErrorId, "", "Uncapped omission must clear focusedErrorId");
+  assert.equal(state.errors.some((e) => e.id === "900"), false, "Uncapped omission must drop pinned error");
+
+  // Not blacklisted: focusing ERR-900 again fetches and displays it cleanly
+  await actions.focusError("900");
+  assert.equal(state.focusedErrorId, "900");
+  assert.equal(state.errors.some((e) => e.id === "900"), true);
+});
+
+await runCleanLiveTest("#131-3 inspectLinkedCard re-checks fresher deck after needsFullStats resolves", async () => {
+  const deckA = makeDeck("A");
+  const deckB = makeDeck("B");
+  const deckACardsDef = deferred();
+  const deckADueDef = deferred();
+  const cappedACards = Array.from({ length: 100 }, (_, i) => makeCard(`A${i}`, "A", { due_date: "2099-01-01" }));
+
+  fetchHandler = async (url) => {
+    if (url === "/cards/42") return jsonRes(makeCard("42", "A"));
+    if (url.startsWith("/cards?deck_id=A")) return deckACardsDef.promise;
+    if (url.startsWith("/decks/A/due")) return deckADueDef.promise;
+    if (url.startsWith("/cards?deck_id=B")) return jsonRes([makeCard("42", "B")]);
+    if (url.startsWith("/decks/B/due")) return jsonRes([makeCard("42", "B")]);
+    return jsonRes([]);
+  };
+
+  state.decks = [deckA, deckB];
+  // Deck A has no full stats yet, so inspectLinkedCard fetches GET /cards/42 then awaits Deck A stats
+  const inspectP = actions.inspectLinkedCard("42");
+  await flushMicrotasks();
+
+  // While Deck A's needsFullStats is in flight, card 42 moves to Deck B and Deck B finishes refreshing
+  await refreshDeckStats([deckB]);
+  assert.equal(state.deckStats["B"].hasFullStats, true);
+  assert.equal(state.deckStats["B"].cards.some((c) => c.id === "42"), true);
+
+  // Now Deck A's capped listCards/listDueCards finally resolve
+  deckACardsDef.resolve(jsonRes(cappedACards));
+  deckADueDef.resolve(jsonRes([]));
+  await inspectP;
+
+  assert.equal(state.deckStats["B"].cards.some((c) => c.id === "42"), true, "Card 42 must remain in Deck B");
+  assert.equal(state.deckStats["A"].cards.some((c) => c.id === "42"), false, "Card 42 must NOT be duplicated in Deck A");
+  assert.equal(modal.isOpen(), true);
+  assert.equal(byId.get("modal-title").textContent, "Deck B", "Inspector must open fresher Deck B, not stale Deck A");
+});
+
+await runCleanLiveTest("#131-4 delayed GET /cards/{id} does not overwrite fresher same-deck data", async () => {
+  const deckA = makeDeck("A");
+  const getCardDef = deferred();
+
+  fetchHandler = async (url) => {
+    if (url === "/cards/42") return getCardDef.promise;
+    if (url.startsWith("/cards?deck_id=A")) {
+      return jsonRes([makeCard("42", "A", { front: "Fresh front", due_date: "2099-01-01" })]);
+    }
+    if (url.startsWith("/decks/A/due")) return jsonRes([]);
+    return jsonRes([]);
+  };
+
+  state.decks = [deckA];
+  // Deck A is not yet loaded, so inspectLinkedCard issues GET /cards/42
+  const inspectP = actions.inspectLinkedCard("42");
+  await flushMicrotasks();
+
+  // While GET /cards/42 is in flight, a fresher refreshDeckStats([deckA]) finishes with updated text and due=0
+  await refreshDeckStats([deckA]);
+  assert.equal(state.deckStats["A"].cards.find((c) => c.id === "42")?.front, "Fresh front");
+  assert.equal(state.deckStats["A"].due, 0);
+  assert.equal(state.deckStats["A"].dueIds.has("42"), false);
+
+  // Now the delayed GET /cards/42 resolves with stale text and stale due_date = today
+  getCardDef.resolve(jsonRes(makeCard("42", "A", { front: "Stale front", due_date: state.todayKey })));
+  await inspectP;
+
+  assert.equal(
+    state.deckStats["A"].cards.find((c) => c.id === "42")?.front,
+    "Fresh front",
+    "Stale GET /cards/{id} must not overwrite fresher card text"
+  );
+  assert.equal(state.deckStats["A"].due, 0, "Stale GET /cards/{id} must not revert due count");
+  assert.equal(state.deckStats["A"].dueIds.has("42"), false, "Stale GET /cards/{id} must not re-add to dueIds");
+  assert.equal(modal.isOpen(), true);
+  assert.equal(byId.get("modal-title").textContent, "Deck A");
+});
+
 console.log("ALL UI LINKBACK SCENARIOS PASSED");

@@ -1807,10 +1807,15 @@ const actions = {
 
     const openedEpoch = dataModeEpoch;
     const reqFocusSeq = ++focusErrorSeq;
+    const openedModalSeq = modalActionSeq;
 
     // #92: Focusing a cached error must NOT bump errorsRequestSeq or invalidate an in-flight loadErrors().
     const cached = state.errors.find((e) => e.id === errorId);
     if (cached) {
+      pinnedFocusedError = cached;
+      pinnedErrorOpSeq = ++errorOpSeq;
+      pinnedApplySeq += 1;
+      pinnedRevalidateSeq += 1;
       state.focusedErrorId = cached.id;
       state.errorsMobileCol = cached.status || "draft";
       state.errorsError = "";
@@ -1826,7 +1831,14 @@ const actions = {
     const opSeq = ++errorOpSeq;
 
     const res = await api.getError(errorId);
-    if (state.demoMode || openedEpoch !== dataModeEpoch || reqFocusSeq !== focusErrorSeq) return;
+    if (
+      state.demoMode ||
+      openedEpoch !== dataModeEpoch ||
+      reqFocusSeq !== focusErrorSeq ||
+      openedModalSeq !== modalActionSeq
+    ) {
+      return;
+    }
 
     if (!res.ok) {
       if (res.status === 404) {
@@ -2011,6 +2023,24 @@ const actions = {
 
     if (isStale()) return;
 
+    // Re-check fresher deck ownership after needsFullStats resolves so a card moved
+    // while targetDeckId was loading is never duplicated in both decks or opened in Deck 1.
+    const fresherDeckAfterLoad = findFresherDeckForCard(card.id, targetDeckId, getCardReqSeq);
+    if (fresherDeckAfterLoad && state.deckStats[fresherDeckAfterLoad]?.hasFullStats) {
+      removeCardFromDeck(targetDeckId, card.id, { triggerDueRefresh: true });
+      if (isStale()) return;
+      actions.openDeckInspector(fresherDeckAfterLoad, { focusedCardId: card.id });
+      updateChrome();
+      return;
+    }
+    const ownerAfterLoad = cardOwnerSeq.get(card.id);
+    if (ownerAfterLoad && ownerAfterLoad.deckId !== targetDeckId && ownerAfterLoad.seq > getCardReqSeq) {
+      removeCardFromDeck(targetDeckId, card.id, { triggerDueRefresh: true });
+      toast.show(`La tarjeta #${card.id} ya no se encuentra en este mazo.`, { tone: "error" });
+      updateChrome();
+      return;
+    }
+
     const freshStat = ensureDeckStat(targetDeckId);
     const inFresh = freshStat.cards.some((c) => c.id === card.id);
 
@@ -2029,13 +2059,17 @@ const actions = {
       return;
     }
 
-    cardOwnerSeq.set(card.id, { deckId: targetDeckId, seq: getCardReqSeq });
+    if (getCardReqSeq >= (cardOwnerSeq.get(card.id)?.seq || 0)) {
+      cardOwnerSeq.set(card.id, { deckId: targetDeckId, seq: getCardReqSeq });
+    }
     removeCardFromOtherDecks(card.id, targetDeckId, getCardReqSeq);
 
     if (!inFresh && freshStat.cardsCapped) {
       beyondCapCardIds.add(card.id);
     }
-    upsertCardIntoDeckStats(targetDeckId, card);
+    if (!inFresh || (freshStat.cardsRequestSeq || 0) <= getCardReqSeq) {
+      upsertCardIntoDeckStats(targetDeckId, card);
+    }
 
     if (isStale()) return;
     actions.openDeckInspector(targetDeckId, { focusedCardId: card.id });
