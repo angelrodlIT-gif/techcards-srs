@@ -311,6 +311,23 @@ function flushMicrotasks(n = 6) {
   return p;
 }
 
+async function until(pred, turns = 400) {
+  for (let i = 0; i < turns; i += 1) {
+    if (pred()) return true;
+    await flushMicrotasks(1);
+  }
+  return false;
+}
+
+function selectPendienteTab() {
+  const el = renderErrorsView({ state, actions });
+  const tab = [...el.querySelectorAll("[role='tab']")].find((btn) =>
+    btn.textContent.startsWith("Pendiente")
+  );
+  assert.ok(tab, "Pendiente tab must be rendered");
+  tab.click();
+}
+
 globalThis.__TECHCARDS_SKIP_AUTO_INIT__ = true;
 
 const { actions, loadErrors, modal, refreshAll, refreshDeckDueCount, refreshDeckStats, state } =
@@ -1443,6 +1460,264 @@ await runCleanLiveTest("D1 late lookup respects newer due queue membership", asy
   await inspect;
   assert.equal(state.deckStats["1"].due, 0);
   assert.ok(modal.isOpen());
+});
+
+await runCleanLiveTest("A4/A10 pre-commit board read cannot veto a confirmed discard", async () => {
+  const draft = makeError("20", { status: "draft" });
+  state.errors = [draft];
+  state.focusedErrorId = "20";
+  state.errorsMobileCol = "draft";
+  const board = deferred();
+  const discardReq = deferred();
+  let lists = 0;
+  fetchHandler = async (url) => {
+    if (url === "/errors/20/discard") return discardReq.promise;
+    if (url.startsWith("/errors?")) {
+      lists += 1;
+      if (lists === 1) return board.promise;
+      return jsonRes({ detail: "offline" }, 500);
+    }
+    return jsonRes([]);
+  };
+
+  const discardP = actions.discardError("20");
+  const boardP = loadErrors();
+  board.resolve(jsonRes([draft]));
+  await boardP;
+  discardReq.resolve(jsonRes(makeError("20", { status: "discarded" })));
+  await discardP;
+
+  assert.equal(state.errors.find((row) => row.id === "20").status, "discarded");
+  assert.equal(state.errorsMobileCol, "discarded");
+  assert.equal(state.focusedErrorId, "20");
+});
+
+await runCleanLiveTest("A4/A10 pre-commit board read cannot veto a confirmed delete", async () => {
+  const draft = makeError("20", { status: "draft" });
+  state.errors = [draft];
+  state.focusedErrorId = "20";
+  state.errorsMobileCol = "draft";
+  const board = deferred();
+  const deleteReq = deferred();
+  let lists = 0;
+  fetchHandler = async (url, init = {}) => {
+    if (url === "/errors/20" && init.method === "DELETE") return deleteReq.promise;
+    if (url.startsWith("/errors?")) {
+      lists += 1;
+      if (lists === 1) return board.promise;
+      return jsonRes({ detail: "offline" }, 500);
+    }
+    return jsonRes([]);
+  };
+
+  actions.openDeleteErrorModal(draft);
+  const deleteP = byId.get("modal-body").querySelector(".btn-danger").listeners.get("click")[0]();
+  const boardP = loadErrors();
+  board.resolve(jsonRes([draft]));
+  await boardP;
+  deleteReq.resolve(jsonRes(null, 204));
+  await deleteP;
+
+  assert.equal(state.errors.some((row) => row.id === "20"), false);
+  assert.equal(state.focusedErrorId, "");
+});
+
+await runCleanLiveTest("A4/A10 pin read started before discard settles cannot restore the draft", async () => {
+  const draft = makeError("20", { status: "draft" });
+  const others = Array.from({ length: 100 }, (_, i) => makeError(String(i + 101), { status: "approved" }));
+  state.errors = [draft];
+  state.focusedErrorId = "20";
+  state.errorsMobileCol = "draft";
+  const lookup = deferred();
+  const discardReq = deferred();
+  let pages = 0;
+  let gets = 0;
+  fetchHandler = async (url, init = {}) => {
+    if (url === "/errors/20/discard") return discardReq.promise;
+    if (url === "/errors/20" && (init.method || "GET") === "GET") {
+      gets += 1;
+      return lookup.promise;
+    }
+    if (url.startsWith("/errors?")) {
+      pages += 1;
+      if (pages <= 10) return jsonRes(others);
+      return jsonRes({ detail: "offline" }, 500);
+    }
+    return jsonRes([]);
+  };
+
+  const discardP = actions.discardError("20");
+  const boardP = loadErrors();
+  await boardP;
+  assert.equal(gets, 1, "capped board must start a pin read of the old draft");
+  discardReq.resolve(jsonRes(makeError("20", { status: "discarded" })));
+  await discardP;
+  lookup.resolve(jsonRes(draft));
+  await flushMicrotasks(20);
+
+  assert.equal(state.errors.find((row) => row.id === "20").status, "discarded");
+  assert.equal(state.errorsMobileCol, "discarded");
+});
+
+await runCleanLiveTest("A4/A10 in-flight discard cannot resurrect a confirmed delete", async () => {
+  const draft = makeError("20", { status: "draft" });
+  state.errors = [draft];
+  state.focusedErrorId = "20";
+  const deleteReq = deferred();
+  const discardReq = deferred();
+  fetchHandler = async (url, init = {}) => {
+    if (url === "/errors/20" && init.method === "DELETE") return deleteReq.promise;
+    if (url === "/errors/20/discard") return discardReq.promise;
+    if (url.startsWith("/errors?")) return jsonRes({ detail: "offline" }, 500);
+    return jsonRes([]);
+  };
+
+  actions.openDeleteErrorModal(draft);
+  const deleteP = byId.get("modal-body").querySelector(".btn-danger").listeners.get("click")[0]();
+  const discardP = actions.discardError("20");
+  deleteReq.resolve(jsonRes(null, 204));
+  await deleteP;
+  assert.equal(state.errors.some((row) => row.id === "20"), false);
+  discardReq.resolve(jsonRes(makeError("20", { status: "discarded" })));
+  await discardP;
+  await flushMicrotasks(12);
+
+  assert.equal(state.errors.some((row) => row.id === "20"), false);
+  assert.equal(state.focusedErrorId, "");
+});
+
+await runCleanLiveTest("A6 manual Pendiente selection survives a pending pin lookup", async () => {
+  const approved = makeError("20", { status: "approved" });
+  const others = Array.from({ length: 100 }, (_, i) => makeError(String(i + 101)));
+  const lookup = deferred();
+  let gets = 0;
+  let pages = 0;
+  fetchHandler = async (url) => {
+    if (url === "/errors/20") {
+      gets += 1;
+      if (gets === 1) return jsonRes(approved);
+      return lookup.promise;
+    }
+    if (url.startsWith("/errors?")) {
+      pages += 1;
+      if (pages <= 10) return jsonRes(others);
+      return jsonRes({ detail: "offline" }, 500);
+    }
+    return jsonRes([]);
+  };
+
+  await actions.focusError("20");
+  assert.equal(state.errorsMobileCol, "approved");
+  const boardP = loadErrors();
+  await boardP;
+  assert.equal(gets, 2, "capped reload must be waiting on the pin lookup");
+  selectPendienteTab();
+  assert.equal(state.errorsMobileCol, "draft");
+  lookup.resolve(jsonRes(approved));
+  await flushMicrotasks(20);
+
+  assert.equal(state.errorsMobileCol, "draft");
+  assert.equal(state.errors.find((row) => row.id === "20").status, "approved");
+  assert.equal(state.focusedErrorId, "20");
+});
+
+await runCleanLiveTest("A6 manual Pendiente selection survives the board list apply", async () => {
+  const approved = makeError("20", { status: "approved" });
+  state.errors = [approved];
+  state.focusedErrorId = "20";
+  state.errorsMobileCol = "approved";
+  const board = deferred();
+  fetchHandler = async (url) => {
+    if (url.startsWith("/errors?")) return board.promise;
+    return jsonRes([]);
+  };
+
+  const boardP = loadErrors();
+  await flushMicrotasks(8);
+  selectPendienteTab();
+  assert.equal(state.errorsMobileCol, "draft");
+  board.resolve(jsonRes([approved, makeError("21", { status: "draft" })]));
+  await boardP;
+  await flushMicrotasks(8);
+
+  assert.equal(state.errorsMobileCol, "draft");
+  assert.equal(state.focusedErrorId, "20");
+  assert.equal(state.errors.find((row) => row.id === "20").status, "approved");
+});
+
+await runCleanLiveTest("C6 same-refresh due row cannot skip point confirmation of an uncapped omission", async () => {
+  const live = makeCard("88", "D1");
+  const cardsPage = deferred();
+  let gets = 0;
+  let cardsRequested = false;
+  fetchHandler = async (url) => {
+    if (url === "/cards/88") {
+      gets += 1;
+      if (gets === 1) return jsonRes(live);
+      return jsonRes({ detail: "gone" }, 404);
+    }
+    if (url === "/decks/D1") return jsonRes(makeDeck("D1"));
+    if (url.startsWith("/decks/D1/due")) return jsonRes([live]);
+    if (url.startsWith("/cards?deck_id=D1")) {
+      cardsRequested = true;
+      return cardsPage.promise;
+    }
+    return jsonRes([]);
+  };
+
+  const inspectP = actions.inspectLinkedCard("88");
+  assert.equal(await until(() => cardsRequested), true, "card page must be in flight");
+  cardsPage.resolve(jsonRes([makeCard("1", "D1")]));
+  await inspectP;
+
+  assert.equal(gets, 2, "uncapped omission must be confirmed with a second GET");
+  assert.equal(modal.isOpen(), false);
+  assert.equal(state.deckStats.D1.cards.some((card) => card.id === "88"), false);
+  assert.equal(state.deckStats.D1.dueIds.has("88"), false);
+});
+
+await runCleanLiveTest("D5 capped due snapshot refetches after reconciliation drops a moved card", async () => {
+  const deckA = makeDeck("A");
+  const deckB = makeDeck("B");
+  const fillers = Array.from({ length: 999 }, (_, i) => makeCard(`a${i}`, "A"));
+  const stale = [...fillers, makeCard("42", "A")];
+  const fresh = fillers;
+  const lastPage = deferred();
+  let heldLastPage = false;
+  let staleReleased = false;
+  fetchHandler = async (url) => {
+    if (url.startsWith("/decks/A/due")) {
+      const offset = Number(new URL(url, "http://127.0.0.1").searchParams.get("offset"));
+      if (!staleReleased && offset === 900) {
+        heldLastPage = true;
+        return lastPage.promise;
+      }
+      const source = staleReleased ? fresh : stale;
+      return jsonRes(source.slice(offset, offset + 100));
+    }
+    if (url.startsWith("/decks/B/due")) return jsonRes([makeCard("42", "B")]);
+    if (url.startsWith("/cards?deck_id=B")) return jsonRes([makeCard("42", "B")]);
+    if (url.startsWith("/cards?deck_id=A")) return jsonRes([]);
+    return jsonRes([]);
+  };
+
+  state.decks = [deckA, deckB];
+  const pendingA = refreshDeckStats([deckA]);
+  assert.equal(await until(() => heldLastPage), true, "last page of the pre-move due snapshot must be held");
+  await refreshDeckStats([deckB]);
+  assert.equal(state.deckStats.B.due, 1);
+  assert.equal(state.deckStats.B.dueIds.has("42"), true);
+  staleReleased = true;
+  lastPage.resolve(jsonRes(stale.slice(900, 1000)));
+  await pendingA;
+  assert.equal(await until(() => state.deckStats.A.due === 999), true);
+
+  assert.equal(state.deckStats.A.dueIds.has("42"), false);
+  assert.equal(state.deckStats.A.dueIds.size, 999);
+  assert.equal(state.deckStats.A.due, 999);
+  assert.equal(state.deckStats.A.dueCapped, false);
+  assert.equal(state.deckStats.B.due, 1);
+  assert.equal(state.deckStats.A.due + state.deckStats.B.due, 1000);
 });
 
 console.log("ALL UI LINKBACK SCENARIOS PASSED");

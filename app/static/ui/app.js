@@ -440,12 +440,19 @@ let studyRequestSeq = 0;
 let records = createReconciliation();
 let boardRequest = 0;
 let lastCompleteBoard = 0;
+let explicitMobileColAt = 0;
 
 function resetLiveTrackingState() {
   state.focusedErrorId = "";
   records = createReconciliation();
   boardRequest = 0;
   lastCompleteBoard = 0;
+  explicitMobileColAt = 0;
+}
+
+function selectMobileColumn(col) {
+  explicitMobileColAt = records.issued();
+  state.errorsMobileCol = col;
 }
 
 function ensureDeckStat(deckId) {
@@ -542,24 +549,33 @@ function applyDeckPage(deckId, res, started, kind) {
   const version = isDue ? "dueRequestSeq" : "cardsRequestSeq";
   if (started < stat[version]) return false;
   const previous = isDue ? stat.dueIds : new Set(stat.cards.map(card => card.id));
+  const capped = res.hasMore || res.data.length >= LIST_CAP;
   const next = new Map();
+  let droppedCappedDue = false;
   for (const card of res.data) {
     const record = observeCard(card.id, card, started, kind);
-    if (record.value?.deck_id !== deckId) continue;
-    if (isDue && record.started > started && !isCardDueToday(record.value)) continue;
+    const kept =
+      record.value?.deck_id === deckId &&
+      !(isDue && record.started > started && !isCardDueToday(record.value));
+    if (!kept) {
+      if (isDue && capped) droppedCappedDue = true;
+      continue;
+    }
     next.set(card.id, record.value);
   }
   for (const id of previous) {
     const record = records.cards.get(id);
     if (record?.started > started && record.value?.deck_id === deckId) next.set(id, record.value);
   }
-  const capped = res.hasMore || res.data.length >= LIST_CAP;
   if (isDue) setDue(stat, new Set(next.keys()), capped);
   else {
     stat.cardsCapped = capped;
     setCards(stat, [...next.values()]);
   }
   stat[version] = started;
+  // A capped page publishes LIST_CAP even after a newer observation removes a
+  // row. Refetch so the next queue can show the real remainder or stay capped.
+  if (droppedCappedDue) void refreshDeckDueCount(deckId);
   return true;
 }
 
@@ -632,12 +648,12 @@ async function refreshDeckStats(decks) {
   );
 }
 
-function projectError(id, value) {
+function projectError(id, value, adoptColumn = true) {
   state.errors = state.errors.filter(row => row.id !== id);
   if (value) state.errors.unshift(value);
   if (state.focusedErrorId !== id) return;
   if (!value) state.focusedErrorId = "";
-  else state.errorsMobileCol = value.status;
+  else if (adoptColumn) state.errorsMobileCol = value.status;
 }
 
 function upsertErrorInState(error, opSeq) {
@@ -655,7 +671,7 @@ async function lookupError(id, active, confirmOmission = false) {
     return lookupError(id, active);
   }
   const record = records.errors.apply(id, res.ok ? res.data : null, started, "point");
-  if (record.started === started) projectError(id, record.value);
+  if (record.started === started) projectError(id, record.value, started > explicitMobileColAt);
   return record.value;
 }
 
@@ -676,7 +692,7 @@ function applyErrorsList(res, { reqSeq, openedEpoch }) {
   }
   state.errors = [...rows.values()];
   state.errorsError = "";
-  if (rows.has(pin)) state.errorsMobileCol = rows.get(pin).status;
+  if (rows.has(pin) && reqSeq > explicitMobileColAt) state.errorsMobileCol = rows.get(pin).status;
   if (omitted) {
     void lookupError(pin, () => openedEpoch === dataModeEpoch && state.focusedErrorId === pin)
       .then(() => renderIfView("errors"));
@@ -1138,7 +1154,7 @@ const actions = {
   },
 
   setErrorsMobileCol(col) {
-    state.errorsMobileCol = col;
+    selectMobileColumn(col);
     render();
   },
 
@@ -1593,7 +1609,7 @@ const actions = {
         return;
       }
       state.focusedErrorId = found.id;
-      state.errorsMobileCol = found.status || "draft";
+      selectMobileColumn(found.status || "draft");
       state.view = "errors";
       render();
       return;
@@ -1614,7 +1630,7 @@ const actions = {
     }
     if (!state.errors.some(error => error.id === errorId)) projectError(errorId, row);
     state.focusedErrorId = errorId;
-    state.errorsMobileCol = row.status;
+    selectMobileColumn(row.status);
     state.errorsError = "";
     state.view = "errors";
     render();
@@ -1663,7 +1679,15 @@ const actions = {
       if (!deck?.hasFullStats || !state.decks.some(row => row.id === winner.deck_id)) continue;
       const omitted = !deck.cards.some(row => row.id === cardId);
       const omittedByLaterPage = omitted && !deck.cardsCapped && deck.cardsRequestSeq > started;
-      if (omittedByLaterPage && (newer?.started ?? 0) < deck.cardsRequestSeq) continue;
+      // A due row from this same refresh shares the page clock, so it is not
+      // an independent point confirmation of a card the uncapped page omitted.
+      const sameRefreshDue = newer?.kind === "due" && newer.started === deck.cardsRequestSeq;
+      if (
+        omittedByLaterPage &&
+        ((newer?.started ?? 0) < deck.cardsRequestSeq || sameRefreshDue)
+      ) {
+        continue;
+      }
 
       applyCardDetail(winner, started, "point");
       actions.openDeckInspector(winner.deck_id, { focusedCardId: cardId });
