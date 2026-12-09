@@ -1,5 +1,7 @@
 """Tests for the main Cabina UI routes, static assets, security, and API study flow."""
 
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -265,3 +267,68 @@ def test_ui_real_api_study_workflow(client):
 
     # Delete deck cleans up cleanly
     assert client.delete(f"/decks/{deck_id}").status_code == 204
+
+
+def test_ui_bidirectional_linkback_assets_and_api_lookups(client):
+    api_js = client.get("/ui/api.js").text
+    for fn_name in ("getDeck", "getCard", "getError"):
+        assert fn_name in api_js
+
+    views_js = client.get("/ui/views.js").text
+    assert "actions.focusError(card.error_id)" in views_js
+    assert "actions.inspectLinkedCard(err.card_id)" in views_js
+    assert "focusedCardId" in views_js
+    assert "onFocusError" in views_js
+
+    app_js = client.get("/ui/app.js").text
+    for symbol in (
+        "inspectLinkedCard",
+        "focusError",
+        "revalidatePinnedError",
+        "deletedErrorIds",
+        "deletedCardIds",
+        "hasFullStats",
+        "errorsListApplySeq",
+        "lastCompleteErrorsApplySeq",
+        "globalDeckCardsRequestSeq",
+        "globalDeckDueRequestSeq",
+    ):
+        assert symbol in app_js
+
+    # Verify real point-lookup API endpoints used by bidirectional link-back
+    deck = client.post("/decks", json={"name": "Linkback Deck", "description": "Testing"}).json()
+    err = client.post(
+        "/errors",
+        json={
+            "attempted": "It depends of the route table.",
+            "corrected": "It depends on the route table.",
+            "rationale": "Use 'depends on'.",
+        },
+    ).json()
+    approved = client.post(f"/errors/{err['id']}/approve", json={"deck_id": deck["id"]}).json()
+    card_id = approved["card"]["id"]
+
+    assert client.get(f"/decks/{deck['id']}").status_code == 200
+    card_res = client.get(f"/cards/{card_id}")
+    assert card_res.status_code == 200
+    assert card_res.json()["error_id"] == err["id"]
+    err_res = client.get(f"/errors/{err['id']}")
+    assert err_res.status_code == 200
+    assert err_res.json()["card_id"] == card_id
+
+
+def test_ui_linkback_node_scenarios():
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        pytest.skip("node is not installed in this environment")
+    script = REPO_ROOT / "tests" / "ui_linkback_scenarios.mjs"
+    assert script.is_file()
+    result = subprocess.run(
+        [node_bin, str(script)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, f"Node UI scenarios failed:\n{result.stdout}\n{result.stderr}"
+    assert "0 failed" in result.stdout
