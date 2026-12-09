@@ -26,6 +26,7 @@ def test_ui_and_legacy_alias_redirect_to_ui_slash(client, path):
         "fixtures.js",
         "components.js",
         "views.js",
+        "pronunciation.js",
     ],
 )
 def test_ui_serves_all_static_modules(client, asset):
@@ -96,7 +97,18 @@ def test_ui_has_no_external_cdns_and_preserves_mobile_and_id_safeguards(client):
     api_js = client.get("/ui/api.js").text
     assert "quoteLargeIdFields" in api_js
     assert "parseJsonPreservingIds" in api_js
-    for client_fn in ("updateDeck", "updateCard", "updateSource", "updateError", "studyAudio"):
+    for client_fn in (
+        "updateDeck",
+        "updateCard",
+        "updateSource",
+        "updateError",
+        "studyAudio",
+        "pronunciationAudio",
+        "uploadPronunciationRecording",
+        "getPronunciationRecording",
+        "deletePronunciationRecording",
+        "comparePronunciation",
+    ):
         assert client_fn in api_js
 
     app_js = client.get("/ui/app.js").text
@@ -107,9 +119,16 @@ def test_ui_has_no_external_cdns_and_preserves_mobile_and_id_safeguards(client):
         "openEditErrorModal",
         "dataModeEpoch",
         "studyRequestSeq",
+        "pronunciationRequestSeq",
+        "stopActiveMicrophone",
+        "clearStudyPronunciation",
+        "isPronunciationStillCurrent",
         "study.reveal.card_id !== study.card.card_id",
     ):
         assert handler in app_js
+
+    format_js = client.get("/ui/format.js").text
+    assert "pronunciation:" in format_js
 
     fixtures_js = client.get("/ui/fixtures.js").text
     assert "9007199254740993123" in fixtures_js
@@ -265,3 +284,68 @@ def test_ui_real_api_study_workflow(client):
 
     # Delete deck cleans up cleanly
     assert client.delete(f"/decks/{deck_id}").status_code == 204
+
+
+def test_ui_real_api_pronunciation_workflow(client):
+    deck = client.post("/decks", json={"name": "Pronunciation lab"}).json()
+    card = client.post(
+        "/cards",
+        json={
+            "deck_id": deck["id"],
+            "front": "Shadow this deployment update aloud.",
+            "back": "We drained the node and verified steady latency.",
+            "kind": "pronunciation",
+            "explanation": "Stress 'drained', 'verified', and 'steady'.",
+        },
+    ).json()
+    card_id = card["id"]
+    base = f"/study/{card_id}/pronunciation"
+    loopback = {"Host": "localhost"}
+
+    # Reference audio returns honest 503 when Polly is disabled by default
+    audio_res = client.post(f"{base}/audio", headers={**loopback, "Polly-Opt-In": "true"})
+    assert audio_res.status_code == 503
+
+    # Upload with explicit consent, replay, compare, and delete
+    upload_res = client.post(
+        f"{base}/recording",
+        content=b"fake-webm-bytes",
+        headers={**loopback, "Recording-Consent": "true", "Content-Type": "audio/webm"},
+    )
+    assert upload_res.status_code == 201
+    assert upload_res.json()["size_bytes"] == len(b"fake-webm-bytes")
+
+    replay_res = client.get(f"{base}/recording", headers=loopback)
+    assert replay_res.status_code == 200
+    assert replay_res.content == b"fake-webm-bytes"
+
+    compare_recorded = client.post(
+        f"{base}/compare",
+        headers=loopback,
+        json={"microphone_available": True, "learner_notes": "Keep pauses natural."},
+    )
+    assert compare_recorded.status_code == 200
+    recorded_body = compare_recorded.json()
+    assert recorded_body["has_recording"] is True
+    assert recorded_body["recording_status"] == "recorded"
+    assert "score" not in recorded_body
+    assert "Keep pauses natural." in recorded_body["pronunciation_notes"]
+
+    assert client.delete(f"{base}/recording", headers=loopback).status_code == 204
+    assert client.get(f"{base}/recording", headers=loopback).status_code == 404
+
+    # Microphone-denied fallback compare with spoken transcript
+    fallback_res = client.post(
+        f"{base}/compare",
+        headers=loopback,
+        json={
+            "microphone_available": False,
+            "spoken_transcript": "We drained the node",
+        },
+    )
+    assert fallback_res.status_code == 200
+    fallback_body = fallback_res.json()
+    assert fallback_body["has_recording"] is False
+    assert fallback_body["recording_status"] == "microphone_denied_fallback"
+    assert fallback_body["matched_terms"] == ["we", "drained", "the", "node"]
+    assert fallback_body["missing_terms"] == ["and", "verified", "steady", "latency"]

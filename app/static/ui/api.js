@@ -138,6 +138,10 @@ export function formatApiError(status, data) {
       return detailText
         ? `Conflicto de estado (409): ${detailText}`
         : "Conflicto: este elemento ya cambió de estado o está duplicado (409).";
+    case 413:
+      return detailText || "La grabación supera el límite de 512 KiB (413).";
+    case 415:
+      return detailText || "Formato de audio no compatible (415).";
     case 422:
       return detailText
         ? `Datos inválidos (422): ${detailText}`
@@ -274,6 +278,87 @@ export const api = {
       return { ok: false, status: 0, blob: null, error: formatApiError(0, null) };
     }
   },
+  async pronunciationAudio(cardId) {
+    try {
+      const res = await fetch(`/study/${encodeURIComponent(cardId)}/pronunciation/audio`, {
+        method: "POST",
+        headers: { "polly-opt-in": "true" },
+      });
+      if (!res.ok) {
+        const raw = await res.text();
+        let data = null;
+        try {
+          data = raw ? parseJsonPreservingIds(raw) : null;
+        } catch {
+          data = { detail: raw };
+        }
+        return { ok: false, status: res.status, blob: null, error: formatApiError(res.status, data) };
+      }
+      const blob = await res.blob();
+      return { ok: true, status: 200, blob, error: "" };
+    } catch {
+      return { ok: false, status: 0, blob: null, error: formatApiError(0, null) };
+    }
+  },
+  async uploadPronunciationRecording(cardId, blob, mediaType) {
+    try {
+      const res = await fetch(`/study/${encodeURIComponent(cardId)}/pronunciation/recording`, {
+        method: "POST",
+        headers: {
+          "recording-consent": "true",
+          "Content-Type": mediaType,
+        },
+        body: blob,
+      });
+      const raw = await res.text();
+      let data = null;
+      if (raw) {
+        try {
+          data = parseJsonPreservingIds(raw);
+        } catch {
+          data = { detail: raw };
+        }
+      }
+      return {
+        ok: res.ok,
+        status: res.status,
+        data,
+        error: res.ok ? "" : formatApiError(res.status, data),
+      };
+    } catch {
+      return { ok: false, status: 0, data: null, error: formatApiError(0, null) };
+    }
+  },
+  async getPronunciationRecording(cardId) {
+    try {
+      const res = await fetch(`/study/${encodeURIComponent(cardId)}/pronunciation/recording`, {
+        method: "GET",
+      });
+      if (!res.ok) {
+        const raw = await res.text();
+        let data = null;
+        try {
+          data = raw ? parseJsonPreservingIds(raw) : null;
+        } catch {
+          data = { detail: raw };
+        }
+        return { ok: false, status: res.status, blob: null, error: formatApiError(res.status, data) };
+      }
+      const blob = await res.blob();
+      return { ok: true, status: 200, blob, error: "" };
+    } catch {
+      return { ok: false, status: 0, blob: null, error: formatApiError(0, null) };
+    }
+  },
+  deletePronunciationRecording: (cardId) =>
+    apiRequest(`/study/${encodeURIComponent(cardId)}/pronunciation/recording`, {
+      method: "DELETE",
+    }),
+  comparePronunciation: (cardId, payload) =>
+    apiRequest(`/study/${encodeURIComponent(cardId)}/pronunciation/compare`, {
+      method: "POST",
+      body: payload,
+    }),
 
   // Templates
   listTemplates: (signal) => apiRequest("/templates", { signal }),

@@ -28,6 +28,12 @@ import {
   pluralize,
   truncateMiddle,
 } from "./format.js";
+import {
+  formatAudioBytes,
+  isPronunciationEligibleKind,
+  PRONUNCIATION_WORKFLOW_STEPS,
+  recordingStatusLabel,
+} from "./pronunciation.js";
 
 const KIND_OPTIONS = Object.entries(KIND_META).map(([value, meta]) => ({
   value,
@@ -281,6 +287,394 @@ export function renderDashboardView(ctx) {
 /* ==========================================================================
    View 2 · Modo Foco (Full-Screen Recall-First Study Session)
    ========================================================================== */
+
+function renderPronunciationPanel({ card, study, actions }) {
+  const p = study.pronunciation;
+  if (!p || !isPronunciationEligibleKind(card.kind)) return null;
+
+  const panelBodyId = `pronunciation-panel-body-${card.card_id}`;
+  const consentId = `pron-consent-${card.card_id}`;
+  const transcriptId = `pron-transcript-${card.card_id}`;
+  const notesId = `pron-notes-${card.card_id}`;
+
+  const isRecording = p.recordingState === "recording";
+  const isRequestingMic = p.recordingState === "requesting_mic";
+  const isUploading = p.recordingState === "uploading";
+  const hasRecording = Boolean(p.recordingUrl || p.recordingMeta);
+
+  let recordingStatusText = "";
+  if (isRequestingMic) {
+    recordingStatusText = "Solicitando permiso de micrófono…";
+  } else if (isRecording) {
+    recordingStatusText = "Grabando intento… habla con claridad y pulsa Detener al terminar.";
+  } else if (isUploading) {
+    recordingStatusText = "Subiendo grabación a memoria local…";
+  } else if (p.deletingRecording) {
+    recordingStatusText = "Eliminando grabación…";
+  } else if (p.recordingMeta) {
+    const sizeLabel = formatAudioBytes(p.recordingMeta.size_bytes);
+    recordingStatusText = p.recordingMeta.uploaded
+      ? `Grabación lista (${sizeLabel} · memoria local, expira en 1 h).`
+      : `Grabación local lista (${sizeLabel}).`;
+  } else if (!p.microphoneAvailable) {
+    recordingStatusText = "Modo sin micrófono activo: repite en voz alta y compara con tu transcripción.";
+  }
+
+  const toggleBtn = h(
+    "button",
+    {
+      type: "button",
+      className: "pron-toggle-btn",
+      "aria-expanded": String(p.expanded),
+      "aria-controls": panelBodyId,
+      onClick: actions.togglePronunciationPanel,
+    },
+    h(
+      "span",
+      { className: "pron-toggle-title" },
+      createIcon("mic", 15),
+      h("span", { textContent: "Práctica de pronunciación y shadowing" }),
+      card.kind === "pronunciation"
+        ? h("span", { className: "kind-chip kind-chip-accent", textContent: "Activa" })
+        : null
+    ),
+    h(
+      "span",
+      { className: `pron-toggle-chevron ${p.expanded ? "is-open" : ""}`, "aria-hidden": "true" },
+      createIcon("chevron-down", 15)
+    )
+  );
+
+  if (!p.expanded) {
+    return h("section", { className: "pron-panel", "aria-label": "Práctica de pronunciación y shadowing" }, toggleBtn);
+  }
+
+  const stepsRow = h(
+    "ol",
+    { className: "pron-steps", "aria-label": "Pasos de práctica" },
+    ...PRONUNCIATION_WORKFLOW_STEPS.map((step, idx) =>
+      h(
+        "li",
+        { className: "pron-step-pill" },
+        h("span", { className: "pron-step-num tabular", textContent: String(idx + 1) }),
+        h("span", { textContent: step })
+      )
+    )
+  );
+
+  // Step 1 & 2: Listen & Shadow
+  const listenSection = h(
+    "div",
+    { className: "pron-subsection" },
+    h("div", { className: "pron-subsection-label", textContent: "1–2 · Escuchar y hacer shadowing" }),
+    h("p", {
+      className: "field-hint",
+      textContent:
+        "Escucha la referencia (opcional con Polly) o léela en voz alta, imitando el ritmo, el énfasis y las pausas entre cláusulas.",
+    }),
+    h(
+      "div",
+      { className: "study-audio-row" },
+      h(
+        "button",
+        {
+          type: "button",
+          className: "btn btn-secondary btn-sm",
+          disabled: p.refAudioLoading,
+          onClick: actions.loadPronunciationAudio,
+        },
+        createIcon("volume", 15),
+        p.refAudioLoading ? "Sintetizando referencia…" : "Escuchar referencia (Polly opt-in)"
+      ),
+      p.refAudioUrl
+        ? h("audio", {
+            className: "study-audio-player",
+            controls: true,
+            src: p.refAudioUrl,
+            "aria-label": "Audio de referencia para shadowing",
+          })
+        : null
+    ),
+    p.refAudioError
+      ? h("p", { className: "field-hint pron-notice", role: "status", textContent: p.refAudioError })
+      : null
+  );
+
+  // Step 3: Consent, Record, Replay & Delete (with mic-denied fallback)
+  const recordSection = h(
+    "div",
+    { className: "pron-subsection" },
+    h("div", { className: "pron-subsection-label", textContent: "3 · Grabar intento y reproducir" }),
+    h(
+      "label",
+      { className: "checkbox-row pron-consent-row", for: consentId },
+      h("input", {
+        type: "checkbox",
+        id: consentId,
+        checked: p.consentGranted,
+        disabled: isUploading || p.deletingRecording,
+        onChange: (e) => actions.setPronunciationConsent(e.target.checked),
+      }),
+      h("span", {
+        textContent:
+          "Autorizo grabar mi intento de voz en memoria local (loopback, máx. 512 KiB, expira en 1 h y puedo borrarlo en cualquier momento).",
+      })
+    ),
+    h(
+      "div",
+      { className: "pron-record-controls" },
+      !isRecording
+        ? h(
+            "button",
+            {
+              type: "button",
+              className: "btn btn-primary btn-sm",
+              disabled:
+                !p.consentGranted ||
+                !p.microphoneAvailable ||
+                isRequestingMic ||
+                isUploading ||
+                p.deletingRecording,
+              onClick: actions.startPronunciationRecording,
+            },
+            createIcon("mic", 14),
+            isRequestingMic
+              ? "Abriendo micrófono…"
+              : hasRecording
+                ? "Grabar de nuevo"
+                : "Grabar intento"
+          )
+        : h(
+            "button",
+            {
+              type: "button",
+              className: "btn btn-danger btn-sm",
+              onClick: actions.stopPronunciationRecording,
+            },
+            createIcon("stop", 14),
+            "Detener grabación"
+          ),
+      hasRecording
+        ? h(
+            "button",
+            {
+              type: "button",
+              className: "btn btn-ghost btn-sm",
+              disabled: isRecording || isUploading || p.deletingRecording,
+              onClick: actions.deletePronunciationRecording,
+            },
+            createIcon("trash", 14),
+            p.deletingRecording ? "Eliminando…" : "Borrar grabación"
+          )
+        : null,
+      h(
+        "button",
+        {
+          type: "button",
+          className: "btn btn-ghost btn-sm",
+          disabled: isRecording || isUploading,
+          onClick: () => actions.setPronunciationMicrophoneMode(!p.microphoneAvailable),
+        },
+        createIcon(p.microphoneAvailable ? "mic-off" : "mic", 14),
+        p.microphoneAvailable ? "Practicar sin micrófono" : "Volver a usar micrófono"
+      )
+    ),
+    recordingStatusText
+      ? h("p", {
+          className: `pron-status-line ${isRecording ? "is-recording" : ""}`,
+          "aria-live": "polite",
+          textContent: recordingStatusText,
+        })
+      : null,
+    p.microphoneFallbackReason && !p.recordingError
+      ? h("div", { className: "pron-fallback-box", role: "alert", textContent: p.microphoneFallbackReason })
+      : null,
+    p.recordingError
+      ? h("div", { className: "inline-error-box", role: "alert", textContent: p.recordingError })
+      : null,
+    p.recordingUrl
+      ? h("audio", {
+          className: "study-audio-player pron-replay-player",
+          controls: true,
+          src: p.recordingUrl,
+          "aria-label": "Reproducir tu grabación de pronunciación",
+        })
+      : null
+  );
+
+  // Step 4: Compare & Intelligibility Feedback
+  const compareResultEl = p.compareResult
+    ? h(
+        "div",
+        { className: "pron-compare-result", "aria-live": "polite" },
+        h(
+          "div",
+          { className: "pron-compare-header" },
+          h("span", { className: "study-answer-eyebrow", textContent: "Revisión de inteligibilidad" }),
+          h("span", {
+            className: "kind-chip",
+            textContent: recordingStatusLabel(p.compareResult.recording_status),
+          })
+        ),
+        h("p", {
+          className: "pron-focus-text",
+          dir: "auto",
+          textContent: p.compareResult.intelligibility_focus,
+        }),
+        h(
+          "div",
+          { className: "field" },
+          h("span", { className: "field-hint", textContent: "Texto de referencia" }),
+          h("p", {
+            className: "pron-reference-text",
+            dir: "auto",
+            textContent: p.compareResult.reference_text,
+          })
+        ),
+        p.compareResult.matched_terms?.length ||
+        p.compareResult.missing_terms?.length ||
+        p.compareResult.extra_terms?.length
+          ? h(
+              "div",
+              { className: "pron-terms-grid" },
+              p.compareResult.matched_terms?.length
+                ? h(
+                    "div",
+                    { className: "field" },
+                    h("span", { className: "field-hint", textContent: "Términos coincidentes" }),
+                    h(
+                      "div",
+                      { className: "accepted-list" },
+                      ...p.compareResult.matched_terms.map((term) =>
+                        h("span", { className: "pron-term-chip pron-term-matched", dir: "auto", textContent: term })
+                      )
+                    )
+                  )
+                : null,
+              p.compareResult.missing_terms?.length
+                ? h(
+                    "div",
+                    { className: "field" },
+                    h("span", { className: "field-hint", textContent: "Términos por reforzar" }),
+                    h(
+                      "div",
+                      { className: "accepted-list" },
+                      ...p.compareResult.missing_terms.map((term) =>
+                        h("span", { className: "pron-term-chip pron-term-missing", dir: "auto", textContent: term })
+                      )
+                    )
+                  )
+                : null,
+              p.compareResult.extra_terms?.length
+                ? h(
+                    "div",
+                    { className: "field" },
+                    h("span", { className: "field-hint", textContent: "Términos adicionales" }),
+                    h(
+                      "div",
+                      { className: "accepted-list" },
+                      ...p.compareResult.extra_terms.map((term) =>
+                        h("span", { className: "pron-term-chip pron-term-extra", dir: "auto", textContent: term })
+                      )
+                    )
+                  )
+                : null
+            )
+          : null,
+        p.compareResult.pronunciation_notes?.length
+          ? h(
+              "div",
+              { className: "field" },
+              h("span", { className: "field-hint", textContent: "Notas de pronunciación" }),
+              h(
+                "ul",
+                { className: "pron-notes-list" },
+                ...p.compareResult.pronunciation_notes.map((note) =>
+                  h("li", { dir: "auto", textContent: note })
+                )
+              )
+            )
+          : null,
+        h("p", {
+          className: "field-hint pron-disclaimer",
+          textContent: p.compareResult.evaluation_disclaimer,
+        })
+      )
+    : null;
+
+  const compareSection = h(
+    "form",
+    {
+      className: "pron-subsection",
+      onSubmit: (e) => {
+        e.preventDefault();
+        actions.comparePronunciation();
+      },
+    },
+    h("div", { className: "pron-subsection-label", textContent: "4 · Comparar y revisar notas" }),
+    h(
+      "div",
+      { className: "field" },
+      h("label", {
+        className: "field-label",
+        for: transcriptId,
+        textContent: p.microphoneAvailable
+          ? "Transcripción de lo que dijiste (opcional si ya grabaste)"
+          : "Transcripción de lo que dijiste en voz alta (modo sin micrófono)",
+      }),
+      h("textarea", {
+        id: transcriptId,
+        className: "textarea pron-textarea",
+        rows: "2",
+        placeholder: "Ej. We isolated the failing subnet and rotated the stale cache.",
+        value: p.spokenTranscript,
+        onInput: (e) => actions.setPronunciationTranscript(e.target.value),
+      })
+    ),
+    h(
+      "div",
+      { className: "field" },
+      h("label", {
+        className: "field-label",
+        for: notesId,
+        textContent: "Notas propias de pronunciación (opcional)",
+      }),
+      h("input", {
+        type: "text",
+        id: notesId,
+        className: "input",
+        placeholder: "Ej. Pausar tras la coma y marcar la sílaba tónica en 'isolated'.",
+        value: p.learnerNotes,
+        onInput: (e) => actions.setPronunciationNotes(e.target.value),
+      })
+    ),
+    h(
+      "div",
+      { className: "pron-compare-actions" },
+      h(
+        "button",
+        {
+          type: "submit",
+          className: "btn btn-secondary btn-sm",
+          disabled: p.comparing || isRecording || isUploading,
+        },
+        createIcon("check", 14),
+        p.comparing ? "Comparando…" : "Comparar pronunciación"
+      )
+    ),
+    p.compareError
+      ? h("div", { className: "inline-error-box", role: "alert", textContent: p.compareError })
+      : null,
+    compareResultEl
+  );
+
+  return h(
+    "section",
+    { className: "pron-panel is-expanded", "aria-label": "Práctica de pronunciación y shadowing" },
+    toggleBtn,
+    h("div", { id: panelBodyId, className: "pron-panel-body" }, stepsRow, listenSection, recordSection, compareSection)
+  );
+}
 
 export function renderStudyView(ctx) {
   const { state, actions } = ctx;
@@ -608,6 +1002,7 @@ export function renderStudyView(ctx) {
               : null
           )
         : null,
+      renderPronunciationPanel({ card, study, actions }),
       !isRevealed
         ? h(
             "div",
@@ -1024,8 +1419,9 @@ function renderManualCardTab(ctx) {
         return false;
       }
     }
-    if (kind === "listening" && back.length > 1000) {
-      validationHint.textContent = "Las tarjetas Listening permiten máximo 1,000 caracteres en la transcripción.";
+    if ((kind === "listening" || kind === "pronunciation") && back.length > 1000) {
+      validationHint.textContent =
+        "Las tarjetas de Listening y Pronunciación permiten máximo 1,000 caracteres en la referencia.";
       validationHint.hidden = false;
       return false;
     }
@@ -1081,7 +1477,8 @@ function renderManualCardTab(ctx) {
       h("h2", { className: "panel-title", textContent: "Nueva tarjeta manual" }),
       h("p", {
         className: "panel-subtitle",
-        textContent: "Soporta los 7 formatos de práctica: vocabulario, entrevista, STAR, cloze, ES→EN y listening.",
+        textContent:
+          "Soporta los 8 formatos de práctica: vocabulario, entrevista, STAR, oración, cloze, ES→EN, listening y pronunciación.",
       })
     ),
     h(
@@ -2537,8 +2934,9 @@ export function buildEditCardModalContent({ card, decks, onSubmit, onCancel }) {
         return false;
       }
     }
-    if (kind === "listening" && back.length > 1000) {
-      validationHint.textContent = "Las tarjetas Listening permiten máximo 1,000 caracteres en la transcripción.";
+    if ((kind === "listening" || kind === "pronunciation") && back.length > 1000) {
+      validationHint.textContent =
+        "Las tarjetas de Listening y Pronunciación permiten máximo 1,000 caracteres en la referencia.";
       validationHint.hidden = false;
       return false;
     }

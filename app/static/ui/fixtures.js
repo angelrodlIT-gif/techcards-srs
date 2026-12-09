@@ -169,6 +169,21 @@ export function buildDemoDataset() {
       ease_factor: 2.7,
       due_date: nextWeek,
     },
+    {
+      id: "1008",
+      deck_id: "101",
+      front: "Shadow this cloud incident update aloud (focus on word stress and clause pauses).",
+      back: "We isolated the failing subnet, rotated the stale cache, and restored steady throughput.",
+      kind: "pronunciation",
+      source_label: "Pronunciation Drills",
+      accepted_answers: [],
+      explanation: "Stress 'isolated', 'failing', 'rotated', 'stale', and 'restored'. Pause briefly after each comma.",
+      error_id: null,
+      repetitions: 0,
+      interval_days: 0,
+      ease_factor: 2.5,
+      due_date: today,
+    },
   ];
 
   const templates = [
