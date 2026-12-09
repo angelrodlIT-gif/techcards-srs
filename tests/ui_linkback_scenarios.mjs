@@ -1407,6 +1407,152 @@ test("#128-5 moving due card beyond source deck 1000-card cap cleans up source d
   assert.equal(state.deckStats["B"].due, 1, "Destination deck due count must be 1");
 });
 
+// 30. #129 #1: Older complete Errors list started before ERR-9999 creation and finishing during focusError
+test("#129-1 older complete Errors list finishing during newer focusError does not mark ERR-9999 deleted", async () => {
+  const oldCompleteDef = createDeferred();
+  const get9999Def = createDeferred();
+  let listCalls = 0;
+
+  const { state, actions } = await bootApp(
+    defaultBootstrapFetch({
+      "GET /errors?offset=0&limit=100": () => {
+        listCalls += 1;
+        if (listCalls === 1) return jsonResponse([makeError("1")]);
+        if (listCalls === 2) return oldCompleteDef.promise; // complete list started BEFORE ERR-9999 existed
+        return jsonResponse([makeError("1"), makeError("9999", { status: "approved" })]);
+      },
+      "GET /errors/9999": () => get9999Def.promise,
+    })
+  );
+
+  // Older complete list starts before ERR-9999 is created
+  const oldReloadP = actions.loadErrors();
+  await flushMicrotasks();
+
+  // ERR-9999 is created and focusError("9999") starts while oldReloadP is still in flight
+  const focusP = actions.focusError("9999");
+  await flushMicrotasks();
+
+  // Older complete list finishes WHILE focusError("9999") is pending, omitting 9999
+  oldCompleteDef.resolve(jsonResponse([makeError("1")]));
+  await oldReloadP;
+  await flushMicrotasks();
+
+  // Newer GET /errors/9999 now resolves -> must focus ERR-9999 and NOT record it in deletedErrorIds
+  get9999Def.resolve(jsonResponse(makeError("9999", { status: "approved" })));
+  await focusP;
+
+  assert.equal(state.focusedErrorId, "9999", "ERR-9999 must be focused");
+  assert.ok(state.errors.some((e) => e.id === "9999"), "ERR-9999 must be present in state.errors");
+
+  // Subsequent board reload includes 9999 -> must NOT be filtered out by deletedErrorIds
+  await actions.loadErrors();
+  assert.ok(state.errors.some((e) => e.id === "9999"), "Subsequent reload must retain ERR-9999");
+});
+
+// 31. #129 #2: Reopening card link after #128-2 race opens Deck B, never stale Deck A
+test("#129-2 reopening card link after #128-2 race opens Deck B and cleans stale Deck A copy", async () => {
+  const staleADef = createDeferred();
+  const get600Def = createDeferred();
+  let aCalls = 0;
+  let bCalls = 0;
+
+  const { state, actions, refreshDeckStats, modal, dom } = await bootApp(
+    defaultBootstrapFetch({
+      "GET /decks?offset=0&limit=100": jsonResponse([
+        { id: "A", name: "Deck A", description: "" },
+        { id: "B", name: "Deck B", description: "" },
+      ]),
+      "GET /cards?deck_id=A&offset=0&limit=100": () => {
+        aCalls += 1;
+        if (aCalls === 1) return jsonResponse([]);
+        return staleADef.promise;
+      },
+      "GET /decks/A/due?offset=0&limit=100": jsonResponse([]),
+      "GET /cards?deck_id=B&offset=0&limit=100": () => {
+        bCalls += 1;
+        if (bCalls === 1) return jsonResponse([]);
+        return jsonResponse([makeCard("600", "B")]);
+      },
+      "GET /decks/B/due?offset=0&limit=100": jsonResponse([]),
+      "GET /cards/600": () => get600Def.promise,
+    })
+  );
+
+  // Trigger #128-2 race
+  const inspectP = actions.inspectLinkedCard("600");
+  const refreshAP = refreshDeckStats([state.decks[0]]);
+  await refreshDeckStats([state.decks[1]]);
+  staleADef.resolve(jsonResponse([makeCard("600", "A")]));
+  await refreshAP;
+
+  get600Def.resolve(jsonResponse(makeCard("600", "A")));
+  await inspectP;
+  assert.equal(dom.byId.get("modal-title").textContent, "Deck B");
+  assert.equal(state.deckStats["A"].cards.some((c) => c.id === "600"), false, "Stale Deck A must not retain card 600");
+
+  // Close and reopen link -> must still open Deck B via cached path
+  modal.close({ immediate: true });
+  await actions.inspectLinkedCard("600");
+  assert.equal(dom.byId.get("modal-title").textContent, "Deck B", "Reopening link must open Deck B");
+
+  // Even if both caches somehow retain card 600 with different cardsRequestSeq, highest seq wins & cleans older deck
+  modal.close({ immediate: true });
+  state.deckStats["A"].cards.push(makeCard("600", "A"));
+  await actions.inspectLinkedCard("600");
+  assert.equal(dom.byId.get("modal-title").textContent, "Deck B", "Cached lookup must pick highest cardsRequestSeq");
+  assert.equal(state.deckStats["A"].cards.some((c) => c.id === "600"), false, "Older-seq Deck A copy must be cleaned up");
+});
+
+// 32. #129 #3: Fresh lookup finds card moved from beyond Deck A cap into already-loaded uncapped Deck B
+test("#129-3 fresh lookup for card moved beyond Deck A cap into already-loaded uncapped Deck B re-fetches Deck B", async () => {
+  const cappedA = makeCappedListHandler("A", 100);
+  let bCardCalls = 0;
+  let bDueCalls = 0;
+
+  const { state, actions, refreshDeckStats, modal, dom } = await bootApp(
+    defaultBootstrapFetch({
+      "GET /decks?offset=0&limit=100": jsonResponse([
+        { id: "A", name: "Capped A", description: "" },
+        { id: "B", name: "Uncapped B", description: "" },
+      ]),
+      "GET /cards?deck_id=A*": cappedA,
+      "GET /decks/A/due?offset=0&limit=100": jsonResponse([makeCard("8889", "A", { due_date: "2020-01-01" })]),
+      "GET /cards?deck_id=B&offset=0&limit=100": () => {
+        bCardCalls += 1;
+        // First call (bootstrap) is uncapped and omits 8889; subsequent calls reflect move into Deck B
+        if (bCardCalls === 1) return jsonResponse([]);
+        return jsonResponse([makeCard("8889", "B", { due_date: "2020-01-01" })]);
+      },
+      "GET /decks/B/due?offset=0&limit=100": () => {
+        bDueCalls += 1;
+        if (bDueCalls === 1) return jsonResponse([]);
+        return jsonResponse([makeCard("8889", "B", { due_date: "2020-01-01" })]);
+      },
+      "GET /cards/8889": jsonResponse(makeCard("8889", "B", { due_date: "2020-01-01" })),
+    })
+  );
+
+  // Confirm initial state: Deck B is already loaded, uncapped, and does not yet have 8889
+  assert.equal(state.deckStats["B"].hasFullStats, true);
+  assert.equal(state.deckStats["B"].cardsCapped, false);
+  assert.equal(state.deckStats["B"].cards.some((c) => c.id === "8889"), false);
+
+  // Fresh lookup discovers 8889 moved into Deck B -> must re-fetch Deck B instead of treating older cache as deletion
+  await actions.inspectLinkedCard("8889");
+
+  assert.equal(modal.isOpen(), true, "Inspector must open for card moved into uncapped Deck B");
+  assert.equal(dom.byId.get("modal-title").textContent, "Uncapped B");
+  assert.ok(state.deckStats["B"].cards.some((c) => c.id === "8889"), "Deck B must contain card 8889");
+  assert.equal(state.deckStats["A"].dueIds.has("8889"), false, "Deck A dueIds must drop moved card 8889");
+  assert.equal(state.deckStats["A"].due, 0, "Deck A due count must decrement to 0");
+  assert.equal(state.deckStats["B"].due, 1, "Deck B due count must reflect card 8889");
+
+  // Later refresh must NOT filter out 8889 via deletedCardIds
+  await refreshDeckStats(state.decks);
+  assert.ok(state.deckStats["B"].cards.some((c) => c.id === "8889"), "Later refresh must retain card 8889 in Deck B");
+});
+
 /* ==========================================================================
    Runner
    ========================================================================== */

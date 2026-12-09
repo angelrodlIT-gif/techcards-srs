@@ -386,6 +386,7 @@ function resetLinkbackAndCacheTracking() {
   globalDeckCardsRequestSeq += 1;
   globalDeckDueRequestSeq += 1;
   lastCompleteErrorsApplySeq = 0;
+  lastCompleteErrorsRequestSeq = 0;
   lastFocusSuccessSeq = 0;
   pinnedFocusedError = null;
   state.focusedErrorId = "";
@@ -467,6 +468,7 @@ let focusErrorSeq = 0;
 let errorsRequestSeq = 0;
 let errorsListApplySeq = 0;
 let lastCompleteErrorsApplySeq = 0;
+let lastCompleteErrorsRequestSeq = 0;
 let lastFocusSuccessSeq = 0;
 let pinnedFocusedError = null;
 let pinnedApplySeq = 0;
@@ -507,11 +509,21 @@ function applyDeckCardsResponse(deckId, cardsRes, cardsReqSeq) {
   if (cardsReqSeq < minSeq) return false;
   deckCardsMinSeq.set(deckId, cardsReqSeq);
 
+  const fresherCardIds = new Set();
+  for (const [otherDeckId, otherStats] of Object.entries(state.deckStats)) {
+    if (otherDeckId === deckId || !otherStats || !Array.isArray(otherStats.cards)) continue;
+    if ((otherStats.cardsRequestSeq || 0) > cardsReqSeq) {
+      for (const c of otherStats.cards) fresherCardIds.add(c.id);
+    }
+  }
+
   const stats = ensureDeckStatsEntry(deckId);
   const rawCards = Array.isArray(cardsRes.data) ? cardsRes.data : [];
-  const cards = rawCards.filter((c) => !deletedCardIds.has(c.id));
+  const cards = rawCards.filter((c) => !deletedCardIds.has(c.id) && !fresherCardIds.has(c.id));
+  const incomingIds = new Set();
   for (const card of cards) {
     beyondCapCardIds.delete(card.id);
+    incomingIds.add(card.id);
   }
   const mastery = computeDeckMastery(cards);
   stats.cards = cards;
@@ -520,6 +532,27 @@ function applyDeckCardsResponse(deckId, cardsRes, cardsReqSeq) {
   stats.cardsCapped = Boolean(cardsRes.hasMore);
   stats.cardsRequestSeq = cardsReqSeq;
   stats.hasFullStats = Boolean(stats.cardsRequestSeq > 0 && stats.dueRequestSeq > 0);
+
+  if (incomingIds.size > 0) {
+    for (const [otherDeckId, otherStats] of Object.entries(state.deckStats)) {
+      if (otherDeckId === deckId || !otherStats) continue;
+      if ((otherStats.cardsRequestSeq || 0) >= cardsReqSeq) continue;
+      const staleIds = new Set();
+      if (Array.isArray(otherStats.cards)) {
+        for (const c of otherStats.cards) {
+          if (incomingIds.has(c.id)) staleIds.add(c.id);
+        }
+      }
+      if (otherStats.dueIds instanceof Set) {
+        for (const id of otherStats.dueIds) {
+          if (incomingIds.has(id)) staleIds.add(id);
+        }
+      }
+      for (const id of staleIds) {
+        removeCardFromOtherDecks(id, deckId);
+      }
+    }
+  }
   return true;
 }
 
@@ -676,12 +709,17 @@ function removeDeletedCardFromAllDecks(cardId) {
 }
 
 function findCardLocation(cardId) {
+  let best = null;
   for (const [deckId, stats] of Object.entries(state.deckStats)) {
     if (!stats || !Array.isArray(stats.cards)) continue;
     const card = stats.cards.find((c) => c.id === cardId);
-    if (card) return { deckId, card, stats };
+    if (!card) continue;
+    const seq = stats.cardsRequestSeq || 0;
+    if (!best || seq > best.cardsRequestSeq) {
+      best = { deckId, card, stats, cardsRequestSeq: seq };
+    }
   }
-  return null;
+  return best;
 }
 
 function findFresherDeckForCard(cardId, excludeDeckId, minRequestSeq) {
@@ -751,7 +789,7 @@ async function revalidatePinnedError(errorId) {
   renderIfView("errors");
 }
 
-function applyErrorsList(items, { hasMore = false, knownIdsAtStart = new Set() } = {}) {
+function applyErrorsList(items, { hasMore = false, knownIdsAtStart = new Set(), requestSeq = 0 } = {}) {
   errorsListApplySeq += 1;
   pinnedRevalidateSeq += 1;
   const rawItems = Array.isArray(items) ? items : [];
@@ -759,6 +797,9 @@ function applyErrorsList(items, { hasMore = false, knownIdsAtStart = new Set() }
 
   if (!hasMore) {
     lastCompleteErrorsApplySeq = errorsListApplySeq;
+    if (requestSeq > lastCompleteErrorsRequestSeq) {
+      lastCompleteErrorsRequestSeq = requestSeq;
+    }
     for (const prevId of knownIdsAtStart) {
       if (!incomingIds.has(prevId)) {
         deletedErrorIds.add(prevId);
@@ -877,7 +918,7 @@ async function loadErrors() {
   if (state.demoMode || epoch !== dataModeEpoch || reqSeq !== errorsRequestSeq) return;
   state.errorsLoading = false;
   if (res.ok) {
-    applyErrorsList(res.data, { hasMore: Boolean(res.hasMore), knownIdsAtStart });
+    applyErrorsList(res.data, { hasMore: Boolean(res.hasMore), knownIdsAtStart, requestSeq: reqSeq });
   } else if (
     reqSeq <= lastFocusSuccessSeq &&
     state.focusedErrorId &&
@@ -968,6 +1009,7 @@ async function refreshAll() {
     applyErrorsList(errorsRes.data, {
       hasMore: Boolean(errorsRes.hasMore),
       knownIdsAtStart: knownErrorIdsAtStart,
+      requestSeq: errorsReqSeq,
     });
   }
   if (templatesRes.ok) state.templates = Array.isArray(templatesRes.data) ? templatesRes.data : [];
@@ -1741,6 +1783,8 @@ const actions = {
       !cachedLoc.stats?.cardsCapped &&
       state.decks.some((d) => d.id === cachedLoc.deckId)
     ) {
+      removeCardFromOtherDecks(targetCardId, cachedLoc.deckId);
+      updateChrome();
       actions.openDeckInspector(cachedLoc.deckId, { focusedCardId: targetCardId });
       return;
     }
@@ -1774,12 +1818,21 @@ const actions = {
     const minFresherSeq = Math.max(cardsReqSeqAtStart, existingTargetStats?.cardsRequestSeq || 0);
     const fresherLoc = findFresherDeckForCard(card.id, card.deck_id, minFresherSeq);
     if (fresherLoc && state.decks.some((d) => d.id === fresherLoc.deckId)) {
+      removeCardFromOtherDecks(fresherLoc.card.id, fresherLoc.deckId);
+      updateChrome();
       actions.openDeckInspector(fresherLoc.deckId, { focusedCardId: fresherLoc.card.id });
       return;
     }
 
     let deckObj = state.decks.find((d) => d.id === card.deck_id) || null;
-    const needsDeckOrStats = !deckObj || !state.deckStats[card.deck_id]?.hasFullStats;
+    const targetMissingInOlderUncapped = Boolean(
+      existingTargetStats?.hasFullStats &&
+      !existingTargetStats.cardsCapped &&
+      !existingTargetStats.cards.some((c) => c.id === card.id) &&
+      (existingTargetStats.cardsRequestSeq || 0) <= cardsReqSeqAtStart
+    );
+    const needsDeckOrStats =
+      !deckObj || !existingTargetStats?.hasFullStats || targetMissingInOlderUncapped;
 
     if (needsDeckOrStats) {
       const deckCardsReqSeq = ++globalDeckCardsRequestSeq;
@@ -1808,7 +1861,10 @@ const actions = {
         if (!state.decks.some((d) => d.id === deckObj.id)) {
           state.decks.push(deckObj);
         }
-      } else if (state.deckStats[card.deck_id]?.hasFullStats) {
+      } else if (
+        state.deckStats[card.deck_id]?.hasFullStats &&
+        (!targetMissingInOlderUncapped || (state.deckStats[card.deck_id].cardsRequestSeq || 0) > cardsReqSeqAtStart)
+      ) {
         if (!state.decks.some((d) => d.id === deckObj.id)) {
           state.decks.push(deckObj);
         }
@@ -1829,6 +1885,8 @@ const actions = {
 
     const fresherAfterFetch = findFresherDeckForCard(card.id, card.deck_id, freshStat.cardsRequestSeq || 0);
     if (fresherAfterFetch && state.decks.some((d) => d.id === fresherAfterFetch.deckId)) {
+      removeCardFromOtherDecks(fresherAfterFetch.card.id, fresherAfterFetch.deckId);
+      updateChrome();
       actions.openDeckInspector(fresherAfterFetch.deckId, { focusedCardId: fresherAfterFetch.card.id });
       return;
     }
@@ -1837,13 +1895,17 @@ const actions = {
     if (!inFresh && !freshStat.cardsCapped) {
       const movedLoc = findFresherDeckForCard(card.id, card.deck_id, 0);
       if (movedLoc && state.decks.some((d) => d.id === movedLoc.deckId)) {
+        removeCardFromOtherDecks(movedLoc.card.id, movedLoc.deckId);
+        updateChrome();
         actions.openDeckInspector(movedLoc.deckId, { focusedCardId: movedLoc.card.id });
         return;
       }
-      removeDeletedCardFromAllDecks(card.id);
-      updateChrome();
-      toast.show(`La tarjeta #${card.id} ya no existe o fue eliminada en otra sesión.`, { tone: "error" });
-      return;
+      if ((freshStat.cardsRequestSeq || 0) > cardsReqSeqAtStart) {
+        removeDeletedCardFromAllDecks(card.id);
+        updateChrome();
+        toast.show(`La tarjeta #${card.id} ya no existe o fue eliminada en otra sesión.`, { tone: "error" });
+        return;
+      }
     }
 
     removeCardFromOtherDecks(card.id, card.deck_id);
@@ -1894,6 +1956,7 @@ const actions = {
     }
 
     const applySeqAtFetch = errorsListApplySeq;
+    const listRequestSeqAtFetch = errorsRequestSeq;
     const pinSeqAtFetch = pinnedApplySeq;
     if (cached) {
       state.focusedErrorId = cached.id;
@@ -1942,7 +2005,10 @@ const actions = {
         renderIfView("errors");
         return;
       }
-      if (lastCompleteErrorsApplySeq > applySeqAtFetch) {
+      if (
+        lastCompleteErrorsApplySeq > applySeqAtFetch &&
+        lastCompleteErrorsRequestSeq > listRequestSeqAtFetch
+      ) {
         deletedErrorIds.add(fetched.id);
         if (pinnedFocusedError?.id === fetched.id) {
           pinnedFocusedError = null;
