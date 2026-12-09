@@ -1,5 +1,7 @@
 """Tests for the main Cabina UI routes, static assets, security, and API study flow."""
 
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -96,8 +98,28 @@ def test_ui_has_no_external_cdns_and_preserves_mobile_and_id_safeguards(client):
     api_js = client.get("/ui/api.js").text
     assert "quoteLargeIdFields" in api_js
     assert "parseJsonPreservingIds" in api_js
-    for client_fn in ("updateDeck", "updateCard", "updateSource", "updateError", "studyAudio"):
+    for client_fn in (
+        "getDeck",
+        "getCard",
+        "getError",
+        "updateDeck",
+        "updateCard",
+        "updateSource",
+        "updateError",
+        "studyAudio",
+    ):
         assert client_fn in api_js
+
+    views_js = client.get("/ui/views.js").text
+    for marker in (
+        "actions.focusError",
+        "actions.inspectLinkedCard",
+        "focusedCardId",
+        "onFocusError",
+        "kind-chip-link",
+        "is-focused",
+    ):
+        assert marker in views_js
 
     app_js = client.get("/ui/app.js").text
     for handler in (
@@ -105,6 +127,8 @@ def test_ui_has_no_external_cdns_and_preserves_mobile_and_id_safeguards(client):
         "openEditCardModal",
         "openEditSourceModal",
         "openEditErrorModal",
+        "focusError",
+        "inspectLinkedCard",
         "dataModeEpoch",
         "studyRequestSeq",
         "study.reveal.card_id !== study.card.card_id",
@@ -252,6 +276,20 @@ def test_ui_real_api_study_workflow(client):
     approved = client.post(f"/errors/{err_id}/approve", json={"deck_id": deck_id})
     assert approved.status_code == 201
     assert approved.json()["error"]["status"] == "approved"
+    remediation_card_id = approved.json()["card"]["id"]
+
+    # Bidirectional link-back single-resource endpoints
+    fetched_deck = client.get(f"/decks/{deck_id}")
+    assert fetched_deck.status_code == 200
+    assert fetched_deck.json()["id"] == deck_id
+
+    fetched_card = client.get(f"/cards/{remediation_card_id}")
+    assert fetched_card.status_code == 200
+    assert fetched_card.json()["error_id"] == err_id
+
+    fetched_err = client.get(f"/errors/{err_id}")
+    assert fetched_err.status_code == 200
+    assert fetched_err.json()["card_id"] == remediation_card_id
 
     exported = client.get("/errors/export")
     assert exported.status_code == 200
@@ -265,3 +303,19 @@ def test_ui_real_api_study_workflow(client):
 
     # Delete deck cleans up cleanly
     assert client.delete(f"/decks/{deck_id}").status_code == 204
+
+
+def test_ui_linkback_node_scenarios():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node executable not available in PATH")
+    script = REPO_ROOT / "tests" / "ui_linkback_scenarios.mjs"
+    result = subprocess.run(
+        [node, str(script)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, f"Node scenarios failed:\n{result.stdout}\n{result.stderr}"
+    assert "ALL UI LINKBACK SCENARIOS PASSED" in result.stdout
