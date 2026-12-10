@@ -169,6 +169,21 @@ export function buildDemoDataset() {
       ease_factor: 2.7,
       due_date: nextWeek,
     },
+    {
+      id: "1008",
+      deck_id: "101",
+      front: "Shadowing: Explain how a health check protects users during a rolling deployment.",
+      back: "The load balancer drains unhealthy targets automatically before shifting production traffic to the new container.",
+      kind: "pronunciation",
+      source_label: "Pronunciation Lab",
+      accepted_answers: [],
+      explanation: "Enfatiza 'drains', 'unhealthy targets' y 'production traffic' con pausa breve tras 'automatically'.",
+      error_id: null,
+      repetitions: 0,
+      interval_days: 0,
+      ease_factor: 2.5,
+      due_date: today,
+    },
   ];
 
   const templates = [

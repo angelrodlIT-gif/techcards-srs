@@ -28,6 +28,7 @@ import {
   pluralize,
   truncateMiddle,
 } from "./format.js";
+import { WORKFLOW_STEPS } from "./pronunciation.js";
 
 const KIND_OPTIONS = Object.entries(KIND_META).map(([value, meta]) => ({
   value,
@@ -281,6 +282,500 @@ export function renderDashboardView(ctx) {
 /* ==========================================================================
    View 2 · Modo Foco (Full-Screen Recall-First Study Session)
    ========================================================================== */
+
+const RECORDING_STATUS_LABELS = {
+  recorded: "Intento grabado",
+  transcript_only: "Solo transcripción",
+  microphone_denied_fallback: "Modo sin micrófono",
+};
+
+function formatBytesShort(bytes) {
+  const n = Number(bytes || 0);
+  if (n <= 0) return "";
+  if (n < 1024) return `${n} B`;
+  return `${(n / 1024).toFixed(1)} KiB`;
+}
+
+function buildPronunciationPanel(study, card, isRevealed, actions) {
+  const p = study.pronunciation;
+  if (!p || !p.eligible) return null;
+
+  const isDedicated = card.kind === "pronunciation";
+  const refAudioEl = p.refAudioUrl
+    ? h("audio", {
+        className: "study-audio-player",
+        controls: true,
+        src: p.refAudioUrl,
+      })
+    : null;
+  if (refAudioEl) {
+    refAudioEl.playbackRate = p.shadowSlowRate ? 0.8 : 1.0;
+  }
+
+  const savedClipSection = (() => {
+    if (p.serverState === "loading") {
+      return h("p", {
+        className: "pron-status-note",
+        textContent: "Comprobando grabación temporal en el servidor…",
+      });
+    }
+    if (p.serverState === "cleanup_failed") {
+      return h(
+        "div",
+        { className: "inline-error-box pron-recovery-box", role: "alert" },
+        h("span", {
+          textContent:
+            p.cleanupError ||
+            "No se pudo completar la eliminación tras retirar el consentimiento. La grabación no se mostrará.",
+        }),
+        h(
+          "button",
+          {
+            type: "button",
+            className: "btn btn-danger btn-sm",
+            disabled: p.deleting,
+            onClick: actions.pronunciationRetryCleanup,
+          },
+          createIcon("trash", 14),
+          p.deleting ? "Reintentando…" : "Reintentar eliminación"
+        )
+      );
+    }
+    if (p.serverState === "load_error") {
+      return h(
+        "div",
+        { className: "inline-error-box pron-recovery-box", role: "alert" },
+        h("span", {
+          textContent:
+            p.serverError || "No se pudo comprobar si existe una grabación guardada en el servidor.",
+        }),
+        h(
+          "div",
+          { className: "pron-inline-actions" },
+          h(
+            "button",
+            {
+              type: "button",
+              className: "btn btn-secondary btn-sm",
+              onClick: actions.pronunciationRetryRestore,
+            },
+            createIcon("refresh", 14),
+            "Reintentar carga"
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              className: "btn btn-danger btn-sm",
+              disabled: p.deleting,
+              onClick: actions.pronunciationDeleteRecording,
+            },
+            createIcon("trash", 14),
+            p.deleting ? "Eliminando…" : "Eliminar grabación en servidor"
+          )
+        )
+      );
+    }
+    if (p.serverState === "saved" && p.savedUrl) {
+      const metaParts = [p.savedMediaType, formatBytesShort(p.savedSizeBytes)].filter(Boolean);
+      return h(
+        "div",
+        { className: "pron-saved-clip" },
+        h(
+          "div",
+          { className: "pron-saved-clip-head" },
+          h("span", { className: "kind-chip kind-chip-accent", textContent: "Tu grabación temporal" }),
+          metaParts.length
+            ? h("span", { className: "field-hint tabular", textContent: metaParts.join(" · ") })
+            : null,
+          h(
+            "button",
+            {
+              type: "button",
+              className: "btn btn-ghost btn-sm pron-delete-btn",
+              disabled: p.deleting,
+              onClick: actions.pronunciationDeleteRecording,
+            },
+            createIcon("trash", 14),
+            p.deleting ? "Eliminando…" : "Eliminar grabación"
+          )
+        ),
+        h("audio", {
+          className: "study-audio-player",
+          controls: true,
+          src: p.savedUrl,
+        })
+      );
+    }
+    return null;
+  })();
+
+  const captureControls = (() => {
+    if (p.captureState === "requesting_mic") {
+      return h(
+        "div",
+        { className: "pron-inline-actions" },
+        h(
+          "button",
+          { type: "button", className: "btn btn-secondary btn-sm", disabled: true },
+          createIcon("mic", 14),
+          "Solicitando micrófono…"
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            className: "btn btn-ghost btn-sm",
+            onClick: actions.pronunciationCancelRecording,
+          },
+          "Cancelar"
+        )
+      );
+    }
+    if (p.captureState === "recording") {
+      return h(
+        "div",
+        { className: "pron-inline-actions" },
+        h("span", { className: "pron-rec-pill", textContent: "Grabando…" }),
+        h(
+          "button",
+          {
+            type: "button",
+            className: "btn btn-primary btn-sm",
+            onClick: actions.pronunciationStopAndSave,
+          },
+          createIcon("square", 14),
+          "Detener y guardar"
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            className: "btn btn-ghost btn-sm",
+            onClick: actions.pronunciationCancelRecording,
+          },
+          "Cancelar"
+        )
+      );
+    }
+    if (p.captureState === "stopping") {
+      return h(
+        "div",
+        { className: "pron-inline-actions" },
+        h(
+          "button",
+          { type: "button", className: "btn btn-secondary btn-sm", disabled: true },
+          "Finalizando grabación…"
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            className: "btn btn-ghost btn-sm",
+            onClick: actions.pronunciationCancelRecording,
+          },
+          "Cancelar"
+        )
+      );
+    }
+    return h(
+      "div",
+      { className: "pron-inline-actions" },
+      h(
+        "button",
+        {
+          type: "button",
+          className: "btn btn-secondary btn-sm",
+          disabled: !p.consent || p.micFallback || p.uploading || p.deleting,
+          onClick: actions.pronunciationStartRecording,
+        },
+        createIcon("mic", 14),
+        p.hasSavedRecording ? "Grabar nueva toma" : "Grabar intento"
+      ),
+      h(
+        "button",
+        {
+          type: "button",
+          className: `btn btn-sm ${p.micFallback ? "btn-primary" : "btn-ghost"}`,
+          "aria-pressed": String(p.micFallback),
+          onClick: () => actions.pronunciationSetMicFallback(!p.micFallback),
+        },
+        createIcon("mic-off", 14),
+        p.micFallback ? "Usar micrófono" : "Modo sin micrófono"
+      )
+    );
+  })();
+
+  const compareResultEl = p.compareResult
+    ? h(
+        "div",
+        { className: "pron-compare-result", "aria-live": "polite" },
+        h(
+          "div",
+          { className: "pron-compare-head" },
+          h("span", {
+            className: "kind-chip kind-chip-accent",
+            textContent:
+              RECORDING_STATUS_LABELS[p.compareResult.recording_status] ||
+              p.compareResult.recording_status,
+          }),
+          h("span", {
+            className: "pron-focus-text",
+            textContent: p.compareResult.intelligibility_focus,
+          })
+        ),
+        h(
+          "div",
+          { className: "pron-terms-grid" },
+          h(
+            "div",
+            { className: "pron-terms-group" },
+            h("span", { className: "field-hint", textContent: "Términos coincidentes" }),
+            p.compareResult.matched_terms?.length
+              ? h(
+                  "div",
+                  { className: "pron-chip-list" },
+                  ...p.compareResult.matched_terms.map((t) =>
+                    h("span", { className: "pron-term-chip pron-term-matched", textContent: t })
+                  )
+                )
+              : h("span", { className: "pron-empty-terms", textContent: "—" })
+          ),
+          h(
+            "div",
+            { className: "pron-terms-group" },
+            h("span", { className: "field-hint", textContent: "Términos faltantes" }),
+            p.compareResult.missing_terms?.length
+              ? h(
+                  "div",
+                  { className: "pron-chip-list" },
+                  ...p.compareResult.missing_terms.map((t) =>
+                    h("span", { className: "pron-term-chip pron-term-missing", textContent: t })
+                  )
+                )
+              : h("span", { className: "pron-empty-terms", textContent: "Ninguno" })
+          ),
+          h(
+            "div",
+            { className: "pron-terms-group" },
+            h("span", { className: "field-hint", textContent: "Términos adicionales" }),
+            p.compareResult.extra_terms?.length
+              ? h(
+                  "div",
+                  { className: "pron-chip-list" },
+                  ...p.compareResult.extra_terms.map((t) =>
+                    h("span", { className: "pron-term-chip pron-term-extra", textContent: t })
+                  )
+                )
+              : h("span", { className: "pron-empty-terms", textContent: "Ninguno" })
+          )
+        ),
+        p.compareResult.pronunciation_notes?.length
+          ? h(
+              "ul",
+              { className: "pron-notes-list" },
+              ...p.compareResult.pronunciation_notes.map((note) =>
+                h("li", { dir: "auto", textContent: note })
+              )
+            )
+          : null,
+        h("p", {
+          className: "pron-disclaimer",
+          textContent: p.compareResult.evaluation_disclaimer,
+        })
+      )
+    : null;
+
+  const panelBody = h(
+    "div",
+    { className: "pron-panel-body" },
+    h(
+      "div",
+      { className: "pron-steps-row", role: "list", "aria-label": "Pasos de práctica oral" },
+      ...WORKFLOW_STEPS.map((step) =>
+        h(
+          "div",
+          { className: "pron-step-pill", role: "listitem" },
+          h("strong", { textContent: step.label }),
+          h("span", { textContent: step.hint })
+        )
+      )
+    ),
+    // Step 1 & 2: Listen & Shadow
+    h(
+      "div",
+      { className: "pron-section" },
+      h("span", { className: "pron-section-label", textContent: "Escuchar y hacer shadowing" }),
+      h(
+        "div",
+        { className: "pron-inline-actions" },
+        h(
+          "button",
+          {
+            type: "button",
+            className: "btn btn-secondary btn-sm",
+            disabled: p.refAudioLoading,
+            onClick: actions.pronunciationLoadRefAudio,
+          },
+          createIcon("volume", 14),
+          p.refAudioLoading ? "Sintetizando…" : "Audio de referencia (Polly opt-in)"
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            className: "btn btn-ghost btn-sm",
+            onClick: () =>
+              p.speechSpeaking
+                ? actions.pronunciationStopSpeech()
+                : actions.pronunciationSpeakLocal({ slow: p.shadowSlowRate }),
+          },
+          createIcon(p.speechSpeaking ? "square" : "play", 14),
+          p.speechSpeaking ? "Detener voz" : "Leer en navegador"
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            className: `btn btn-sm ${p.shadowSlowRate ? "btn-primary" : "btn-ghost"}`,
+            "aria-pressed": String(p.shadowSlowRate),
+            onClick: actions.pronunciationToggleSlowRate,
+          },
+          "Shadowing 0.8×"
+        )
+      ),
+      refAudioEl,
+      p.refAudioError
+        ? h("p", { className: "pron-status-note", role: "status", textContent: p.refAudioError })
+        : null,
+      !isRevealed
+        ? h("p", {
+            className: "pron-status-note",
+            textContent:
+              "Puedes escuchar el audio Polly antes de revelar o revelar la tarjeta para hacer shadowing con el texto y la voz del navegador.",
+          })
+        : null
+    ),
+    // Step 3: Consent, Record, Delete, Mic Fallback
+    h(
+      "div",
+      { className: "pron-section" },
+      h("span", { className: "pron-section-label", textContent: "Grabar intento (opcional)" }),
+      h(
+        "label",
+        { className: "checkbox-row pron-consent-row" },
+        h("input", {
+          type: "checkbox",
+          checked: p.consent,
+          onChange: (e) => actions.pronunciationSetConsent(e.target.checked),
+        }),
+        h("span", {
+          textContent:
+            "Autorizo guardar temporalmente mi grabación local para esta tarjeta (se borra al eliminar o expira en 1 h).",
+        })
+      ),
+      captureControls,
+      p.uploading
+        ? h("p", { className: "pron-status-note", textContent: "Subiendo grabación temporal…" })
+        : null,
+      p.micFallback
+        ? h(
+            "div",
+            { className: "pron-fallback-banner", role: "status" },
+            createIcon("mic-off", 15),
+            h("span", {
+              textContent:
+                p.captureError ||
+                "Modo sin micrófono activo: repite en voz alta y escribe tu transcripción abajo para comparar inteligibilidad.",
+            })
+          )
+        : p.captureError
+          ? h("p", { className: "field-error", role: "alert", textContent: p.captureError })
+          : null,
+      p.serverError && p.serverState !== "load_error" && p.serverState !== "cleanup_failed"
+        ? h("p", { className: "field-error", role: "alert", textContent: p.serverError })
+        : null,
+      savedClipSection
+    ),
+    // Step 4: Compare
+    h(
+      "div",
+      { className: "pron-section" },
+      h("span", {
+        className: "pron-section-label",
+        textContent: "Comparar inteligibilidad y notas",
+      }),
+      h(
+        "div",
+        { className: "pron-compare-inputs" },
+        h("textarea", {
+          className: "textarea pron-textarea",
+          rows: 2,
+          value: p.spokenTranscript,
+          placeholder: p.micFallback
+            ? "Escribe lo que dijiste en voz alta para comparar términos clave…"
+            : "Transcripción opcional de lo que dijiste (para comparar términos clave)…",
+          "aria-label": "Transcripción de tu intento oral",
+          onInput: (e) => actions.pronunciationSetTranscript(e.target.value),
+        }),
+        h("input", {
+          type: "text",
+          className: "input",
+          value: p.learnerNotes,
+          placeholder: "Nota personal opcional (p. ej. pausa tras la cláusula, acento en verbo)…",
+          "aria-label": "Nota personal de pronunciación",
+          onInput: (e) => actions.pronunciationSetNotes(e.target.value),
+        })
+      ),
+      h(
+        "div",
+        { className: "pron-inline-actions" },
+        h(
+          "button",
+          {
+            type: "button",
+            className: "btn btn-primary btn-sm",
+            disabled: p.compareDisabled,
+            onClick: actions.pronunciationCompare,
+          },
+          createIcon("sparkles", 14),
+          p.comparing ? "Comparando…" : "Comparar inteligibilidad"
+        )
+      ),
+      p.compareError
+        ? h("p", { className: "field-error", role: "alert", textContent: p.compareError })
+        : null,
+      compareResultEl
+    )
+  );
+
+  return h(
+    "details",
+    {
+      className: "pron-panel",
+      open: isDedicated || p.hasSavedRecording || p.captureState !== "idle" || Boolean(p.compareResult) || p.micFallback || p.serverState === "load_error" || p.serverState === "cleanup_failed",
+    },
+    h(
+      "summary",
+      { className: "pron-panel-summary" },
+      h(
+        "span",
+        { className: "pron-panel-title" },
+        createIcon("mic", 15),
+        "Práctica de pronunciación y shadowing"
+      ),
+      h("span", {
+        className: "field-hint",
+        textContent: p.hasSavedRecording
+          ? "Grabación lista"
+          : p.micFallback
+            ? "Modo sin micrófono"
+            : "Escuchar · Shadowing · Grabar · Comparar",
+      })
+    ),
+    panelBody
+  );
+}
 
 export function renderStudyView(ctx) {
   const { state, actions } = ctx;
@@ -672,7 +1167,8 @@ export function renderStudyView(ctx) {
                 "Registrar error de esta pregunta"
               )
             )
-          )
+          ),
+      buildPronunciationPanel(study, card, isRevealed, actions)
     );
 
     const gradeDock = isRevealed
