@@ -169,6 +169,21 @@ export function buildDemoDataset() {
       ease_factor: 2.7,
       due_date: nextWeek,
     },
+    {
+      id: "1008",
+      deck_id: "101",
+      front: "Shadowing: Practice explaining a safe production rollback with clear pacing.",
+      back: "We isolated the failing deployment, rolled back to the previous immutable image, and verified health checks across all availability zones.",
+      kind: "pronunciation",
+      source_label: "Pronunciation Drills",
+      accepted_answers: [],
+      explanation: "Marca las palabras de contenido: isolated, rolled back, immutable image, health checks.",
+      error_id: null,
+      repetitions: 0,
+      interval_days: 0,
+      ease_factor: 2.5,
+      due_date: today,
+    },
   ];
 
   const templates = [

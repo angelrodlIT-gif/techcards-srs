@@ -26,6 +26,7 @@ def test_ui_and_legacy_alias_redirect_to_ui_slash(client, path):
         "fixtures.js",
         "components.js",
         "views.js",
+        "pronunciation.js",
     ],
 )
 def test_ui_serves_all_static_modules(client, asset):
@@ -41,6 +42,7 @@ def test_ui_index_uses_relative_assets_and_techcards_branding(client):
 
     html = res.text
     assert 'href="styles.css"' in html
+    assert 'href="pronunciation.js"' in html
     assert 'src="app.js"' in html
     assert "TechCards" in html
     assert "Propuesta 3" not in html
@@ -96,7 +98,18 @@ def test_ui_has_no_external_cdns_and_preserves_mobile_and_id_safeguards(client):
     api_js = client.get("/ui/api.js").text
     assert "quoteLargeIdFields" in api_js
     assert "parseJsonPreservingIds" in api_js
-    for client_fn in ("updateDeck", "updateCard", "updateSource", "updateError", "studyAudio"):
+    for client_fn in (
+        "updateDeck",
+        "updateCard",
+        "updateSource",
+        "updateError",
+        "studyAudio",
+        "pronunciationAudio",
+        "uploadPronunciationRecording",
+        "getPronunciationRecording",
+        "deletePronunciationRecording",
+        "comparePronunciation",
+    ):
         assert client_fn in api_js
 
     app_js = client.get("/ui/app.js").text
