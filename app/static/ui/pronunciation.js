@@ -148,6 +148,7 @@ export function createPronunciationController(deps = {}) {
   } = deps;
 
   const ledgers = new Map();
+  const liveSessions = new Set();
   let globalOpSeq = 0;
   let captureSeq = 0;
   let refAudioSeq = 0;
@@ -192,7 +193,7 @@ export function createPronunciationController(deps = {}) {
     let ledger = ledgers.get(cardId);
     if (!ledger) {
       ledger = {
-        inFlightUploads: new Set(),
+        inFlightUploads: new Map(),
         inFlightDeletes: new Set(),
         mutationSeq: 0,
         completionSeq: 0,
@@ -202,6 +203,13 @@ export function createPronunciationController(deps = {}) {
       ledgers.set(cardId, ledger);
     }
     return ledger;
+  }
+
+  function hasActiveUpload(ledger) {
+    for (const entry of ledger.inFlightUploads.values()) {
+      if (!entry.withdrawn) return true;
+    }
+    return false;
   }
 
   function revokeUrlSafe(url) {
@@ -243,26 +251,54 @@ export function createPronunciationController(deps = {}) {
     state.compareResult = null;
   }
 
+  function teardownSession(session) {
+    if (!session) return;
+    session.aborted = true;
+    stopStreamTracks(session.stream);
+    if (session.recorder && session.recorder.state !== "inactive") {
+      try {
+        session.recorder.stop();
+      } catch {
+        // Ignore recorder stop errors during abort.
+      }
+    }
+    liveSessions.delete(session);
+  }
+
   function abortActiveCapture() {
     captureSeq += 1;
     const session = activeSession;
     activeSession = null;
     if (session) {
-      session.aborted = true;
-      stopStreamTracks(session.stream);
-      if (session.recorder && session.recorder.state !== "inactive") {
-        try {
-          session.recorder.stop();
-        } catch {
-          // Ignore recorder stop errors during abort.
-        }
-      }
+      teardownSession(session);
+    }
+    for (const live of Array.from(liveSessions)) {
+      teardownSession(live);
     }
     if (
       state.captureState === "requesting_mic" ||
       state.captureState === "recording" ||
       state.captureState === "stopping"
     ) {
+      state.captureState = "idle";
+    }
+  }
+
+  function abortCardUploads(cardId) {
+    if (!cardId) return;
+    const ledger = ledgers.get(cardId);
+    if (!ledger) return;
+    for (const entry of ledger.inFlightUploads.values()) {
+      entry.withdrawn = true;
+      if (entry.abortController) {
+        try {
+          entry.abortController.abort();
+        } catch {
+          // Ignore abort errors.
+        }
+      }
+    }
+    if (cardId === state.cardId && state.captureState === "uploading") {
       state.captureState = "idle";
     }
   }
@@ -426,10 +462,17 @@ export function createPronunciationController(deps = {}) {
 
     const ledger = getLedger(cardId);
     const opId = ++globalOpSeq;
+    const abortController = typeof AbortController === "function" ? new AbortController() : null;
+    const uploadEntry = {
+      opId,
+      cardId,
+      abortController,
+      withdrawn: false,
+    };
     if (ledger.inFlightUploads.size > 0 || ledger.inFlightDeletes.size > 0) {
       ledger.needsReconcile = true;
     }
-    ledger.inFlightUploads.add(opId);
+    ledger.inFlightUploads.set(opId, uploadEntry);
     ledger.mutationSeq += 1;
 
     if (cardId === state.cardId) {
@@ -438,15 +481,95 @@ export function createPronunciationController(deps = {}) {
       notify();
     }
 
-    const res = await api.uploadPronunciationRecording(cardId, blob, {
+    const uploadOpts = {
       consent: true,
       mediaType,
-    });
+    };
+    if (abortController) {
+      uploadOpts.signal = abortController.signal;
+    }
+
+    const res = await api.uploadPronunciationRecording(cardId, blob, uploadOpts);
 
     ledger.inFlightUploads.delete(opId);
     ledger.completionSeq += 1;
 
+    const wasWithdrawn = Boolean(uploadEntry.withdrawn || abortController?.signal?.aborted);
     const stillPending = ledger.inFlightUploads.size > 0 || ledger.inFlightDeletes.size > 0;
+
+    if (wasWithdrawn) {
+      if (stillPending) {
+        ledger.needsReconcile = true;
+        return;
+      }
+
+      if (res.ok && !isDemoMode()) {
+        const delOpId = ++globalOpSeq;
+        ledger.inFlightDeletes.add(delOpId);
+        ledger.mutationSeq += 1;
+        const delRes = await api.deletePronunciationRecording(cardId);
+        ledger.inFlightDeletes.delete(delOpId);
+        ledger.completionSeq += 1;
+
+        const pendingAfterDel = ledger.inFlightUploads.size > 0 || ledger.inFlightDeletes.size > 0;
+        if (pendingAfterDel) {
+          ledger.needsReconcile = true;
+          return;
+        }
+        if (ledger.needsReconcile) {
+          ledger.needsReconcile = false;
+          if (cardId === state.cardId && !isDemoMode()) {
+            if (state.captureState === "uploading" || state.captureState === "deleting") {
+              state.captureState = "idle";
+            }
+            notify();
+            await restoreRecording(cardId, { isReconcile: true });
+          }
+          return;
+        }
+        if (cardId !== state.cardId || isDemoMode()) return;
+        if (state.captureState === "uploading" || state.captureState === "deleting") {
+          state.captureState = "idle";
+        }
+        if (delRes.ok || delRes.status === 404) {
+          setServerClip(emptyServerClip("none"));
+          if (state.compareResult?.has_recording) {
+            state.compareResult = null;
+          }
+          notify();
+        } else {
+          state.captureError = delRes.error;
+          notify();
+          if (state.serverClip.status === "loading" || state.serverClip.status === "reconciling") {
+            await restoreRecording(cardId, { isReconcile: true });
+          }
+        }
+        return;
+      }
+
+      if (ledger.needsReconcile) {
+        ledger.needsReconcile = false;
+        if (cardId === state.cardId && !isDemoMode()) {
+          if (state.captureState === "uploading") {
+            state.captureState = "idle";
+          }
+          notify();
+          await restoreRecording(cardId, { isReconcile: true });
+        }
+        return;
+      }
+
+      if (cardId !== state.cardId || isDemoMode()) return;
+      if (state.captureState === "uploading") {
+        state.captureState = "idle";
+      }
+      notify();
+      if (state.serverClip.status === "loading" || state.serverClip.status === "reconciling") {
+        await restoreRecording(cardId, { isReconcile: true });
+      }
+      return;
+    }
+
     if (stillPending) {
       ledger.needsReconcile = true;
       if (cardId === state.cardId && !res.ok) {
@@ -491,6 +614,9 @@ export function createPronunciationController(deps = {}) {
     } else {
       state.captureError = res.error;
       notify();
+      if (state.serverClip.status === "loading" || state.serverClip.status === "reconciling") {
+        await restoreRecording(cardId, { isReconcile: true });
+      }
     }
   }
 
@@ -543,7 +669,7 @@ export function createPronunciationController(deps = {}) {
         const ledger = getLedger(nextCardId);
         if (ledger.inFlightDeletes.size > 0) {
           state.captureState = "deleting";
-        } else if (ledger.inFlightUploads.size > 0) {
+        } else if (hasActiveUpload(ledger)) {
           state.captureState = "uploading";
         }
         notify();
@@ -615,6 +741,7 @@ export function createPronunciationController(deps = {}) {
       state.consentGranted = next;
       if (!next) {
         abortActiveCapture();
+        abortCardUploads(state.cardId);
       }
       state.captureError = "";
       notify();
@@ -667,6 +794,10 @@ export function createPronunciationController(deps = {}) {
         return;
       }
 
+      if (activeSession || liveSessions.size > 0) {
+        abortActiveCapture();
+      }
+
       const session = {
         id: ++captureSeq,
         cardId: state.cardId,
@@ -676,6 +807,7 @@ export function createPronunciationController(deps = {}) {
         mimeType: "",
         aborted: false,
       };
+      liveSessions.add(session);
       activeSession = session;
       state.captureState = "requesting_mic";
       state.captureError = "";
@@ -685,6 +817,7 @@ export function createPronunciationController(deps = {}) {
       try {
         stream = await devices.getUserMedia({ audio: true });
       } catch {
+        liveSessions.delete(session);
         if (activeSession !== session || session.aborted || state.cardId !== session.cardId) {
           return;
         }
@@ -705,6 +838,7 @@ export function createPronunciationController(deps = {}) {
         isDemoMode()
       ) {
         stopStreamTracks(stream);
+        liveSessions.delete(session);
         if (activeSession === session) {
           activeSession = null;
           state.captureState = "idle";
@@ -722,7 +856,10 @@ export function createPronunciationController(deps = {}) {
         recorder = mimeType ? new RecorderCtor(stream, { mimeType }) : new RecorderCtor(stream);
       } catch {
         stopStreamTracks(stream);
-        activeSession = null;
+        liveSessions.delete(session);
+        if (activeSession === session) {
+          activeSession = null;
+        }
         state.captureState = "idle";
         enterFallbackMode(
           "unsupported",
@@ -742,6 +879,7 @@ export function createPronunciationController(deps = {}) {
 
       const handleError = () => {
         stopStreamTracks(session.stream);
+        liveSessions.delete(session);
         if (activeSession === session) {
           activeSession = null;
         }
@@ -756,6 +894,7 @@ export function createPronunciationController(deps = {}) {
 
       const handleStop = () => {
         stopStreamTracks(session.stream);
+        liveSessions.delete(session);
         if (activeSession === session) {
           activeSession = null;
         }
@@ -796,7 +935,10 @@ export function createPronunciationController(deps = {}) {
         recorder.start();
       } catch {
         stopStreamTracks(stream);
-        activeSession = null;
+        liveSessions.delete(session);
+        if (activeSession === session) {
+          activeSession = null;
+        }
         state.captureState = "idle";
         state.captureError = "No se pudo iniciar la grabación. Intenta de nuevo.";
         notify();
@@ -840,6 +982,13 @@ export function createPronunciationController(deps = {}) {
       const cardId = state.cardId;
       if (!cardId || isDemoMode()) return;
 
+      if (
+        activeSession &&
+        (state.captureState === "requesting_mic" || state.captureState === "recording")
+      ) {
+        abortActiveCapture();
+      }
+
       const ledger = getLedger(cardId);
       const opId = ++globalOpSeq;
       if (ledger.inFlightUploads.size > 0 || ledger.inFlightDeletes.size > 0) {
@@ -874,7 +1023,7 @@ export function createPronunciationController(deps = {}) {
       if (ledger.needsReconcile) {
         ledger.needsReconcile = false;
         if (cardId === state.cardId && !isDemoMode()) {
-          state.captureState = "idle";
+          state.captureState = activeSession && !activeSession.aborted ? "stopping" : "idle";
           if (!res.ok) {
             state.captureError = res.error;
           }
@@ -886,7 +1035,7 @@ export function createPronunciationController(deps = {}) {
 
       if (cardId !== state.cardId || isDemoMode()) return;
 
-      state.captureState = "idle";
+      state.captureState = activeSession && !activeSession.aborted ? "stopping" : "idle";
       if (res.ok) {
         setServerClip(emptyServerClip("none"));
         state.captureError = "";
@@ -901,6 +1050,9 @@ export function createPronunciationController(deps = {}) {
       } else {
         state.captureError = res.error;
         notify();
+        if (state.serverClip.status === "loading" || state.serverClip.status === "reconciling") {
+          await restoreRecording(cardId, { isReconcile: true });
+        }
       }
     },
 

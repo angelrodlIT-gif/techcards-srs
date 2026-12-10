@@ -828,3 +828,232 @@ test("demo mode builds honest local comparison without calling server endpoints"
   });
   assert.equal(direct.recording_status, "microphone_denied_fallback");
 });
+
+test("#22/#140 deleting saved clip while recording stops first mic stream before second recording and consent withdrawal", async () => {
+  const h = createFakeHarness();
+  h.queues.get.push(
+    Promise.resolve({
+      ok: true,
+      status: 200,
+      blob: makeBlob("take-A"),
+      mediaType: "audio/webm",
+      sizeBytes: 6,
+      error: "",
+    })
+  );
+
+  h.controller.openCard(SAMPLE_CARD);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(h.controller.state.serverClip.status, "saved");
+
+  // Start first recording while existing clip A is saved
+  h.controller.setConsent(true);
+  await h.controller.startRecording();
+  assert.equal(h.controller.state.captureState, "recording");
+  const stream1 = h.streams[0];
+  const recorder1 = h.recorders[0];
+  assert.equal(stream1.track.stopped, false);
+  assert.equal(recorder1.state, "recording");
+
+  // Delete saved clip while first recording is active -> must tear down first recorder & stream
+  await h.controller.deleteRecording();
+  assert.equal(h.calls.del.length, 1);
+  assert.equal(h.controller.state.serverClip.status, "none");
+  assert.equal(h.controller.state.captureState, "idle");
+  assert.equal(stream1.track.stopped, true);
+  assert.equal(recorder1.state, "inactive");
+  // Aborted first recorder must not upload anything
+  assert.equal(h.calls.upload.length, 0);
+
+  // Start second recording, then withdraw consent -> both streams must be stopped
+  await h.controller.startRecording();
+  assert.equal(h.controller.state.captureState, "recording");
+  const stream2 = h.streams[1];
+  const recorder2 = h.recorders[1];
+  assert.equal(stream2.track.stopped, false);
+  assert.equal(recorder2.state, "recording");
+
+  h.controller.setConsent(false);
+  assert.equal(h.controller.state.consentGranted, false);
+  assert.equal(h.controller.state.captureState, "idle");
+  assert.equal(stream1.track.stopped, true);
+  assert.equal(stream2.track.stopped, true);
+  assert.equal(recorder2.state, "inactive");
+  assert.equal(h.calls.upload.length, 0);
+});
+
+test("#136 failed replacement POST 503 while restore GET is pending recovers saved take A or shows restore_error instead of hanging", async () => {
+  const h = createFakeHarness();
+  const initialGet = deferred();
+  h.queues.get.push(initialGet.promise);
+
+  h.controller.openCard(SAMPLE_CARD);
+  assert.equal(h.controller.state.serverClip.status, "loading");
+
+  // Record and save take B while initial restore GET is still pending
+  const uploadB = deferred();
+  h.queues.upload.push(uploadB.promise);
+  h.controller.setConsent(true);
+  await h.controller.startRecording();
+  h.recorders.at(-1).chunkLabel = "take-B";
+  h.controller.stopRecording();
+  assert.equal(h.controller.state.captureState, "uploading");
+
+  // Queue authoritative recovery GET returning take A
+  const recoveryGet = deferred();
+  h.queues.get.push(recoveryGet.promise);
+
+  // Replacement POST fails with 503
+  uploadB.resolve({
+    ok: false,
+    status: 503,
+    data: null,
+    error: "Service unavailable (503)",
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+
+  // Even when the initial restore GET resolves 200 with take A, recovery GET resolves cleanly
+  initialGet.resolve({
+    ok: true,
+    status: 200,
+    blob: makeBlob("take-A-initial"),
+    mediaType: "audio/webm",
+    sizeBytes: 14,
+    error: "",
+  });
+  recoveryGet.resolve({
+    ok: true,
+    status: 200,
+    blob: makeBlob("take-A-recovered"),
+    mediaType: "audio/webm",
+    sizeBytes: 16,
+    error: "",
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  assert.equal(h.controller.state.captureState, "idle");
+  assert.equal(h.controller.state.serverClip.status, "saved");
+  assert.match(h.controller.state.serverClip.objectUrl, /take-A-recovered/);
+  assert.match(h.controller.state.captureError, /503/);
+
+  // Delete control remains functional on recovered take A
+  await h.controller.deleteRecording();
+  assert.equal(h.controller.state.serverClip.status, "none");
+
+  // Also verify if recovery GET also fails with 503, UI enters restore_error (Retry/Delete available), not loading
+  h.controller.deactivate();
+  const initialGet2 = deferred();
+  const recoveryGet2 = deferred();
+  h.queues.get.push(initialGet2.promise, recoveryGet2.promise);
+  h.controller.openCard(SAMPLE_CARD);
+  assert.equal(h.controller.state.serverClip.status, "loading");
+
+  const uploadB2 = deferred();
+  h.queues.upload.push(uploadB2.promise);
+  h.controller.setConsent(true);
+  await h.controller.startRecording();
+  h.controller.stopRecording();
+
+  uploadB2.resolve({ ok: false, status: 503, data: null, error: "Service unavailable (503)" });
+  await Promise.resolve();
+  await Promise.resolve();
+
+  recoveryGet2.resolve({
+    ok: false,
+    status: 503,
+    blob: null,
+    mediaType: "",
+    sizeBytes: 0,
+    error: "Service unavailable (503)",
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  assert.equal(h.controller.state.captureState, "idle");
+  assert.equal(h.controller.state.serverClip.status, "restore_error");
+  assert.match(h.controller.state.serverClip.error, /503/);
+});
+
+test("#140 withdrawing consent during upload aborts POST signal and never installs late 201 as saved clip", async () => {
+  // Case A: upload respects AbortSignal and resolves aborted
+  {
+    const h = createFakeHarness();
+    h.controller.openCard(SAMPLE_CARD);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const uploadDef = deferred();
+    h.queues.upload.push(uploadDef.promise);
+    h.controller.setConsent(true);
+    await h.controller.startRecording();
+    h.controller.stopRecording();
+    assert.equal(h.controller.state.captureState, "uploading");
+    assert.equal(h.calls.upload.length, 1);
+
+    const signal = h.calls.upload[0].opts.signal;
+    assert.ok(signal, "uploadPronunciationRecording must receive an AbortSignal");
+    assert.equal(signal.aborted, false);
+
+    // Withdraw consent while "Guardando grabación…" is visible
+    h.controller.setConsent(false);
+    assert.equal(signal.aborted, true);
+    assert.equal(h.controller.state.captureState, "idle");
+
+    uploadDef.resolve({
+      ok: false,
+      status: -1,
+      data: null,
+      error: "Solicitud cancelada",
+      aborted: true,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    assert.equal(h.controller.state.serverClip.status, "none");
+    assert.equal(h.controller.state.captureError, "");
+    assert.equal(h.activeUrls.size, 0);
+  }
+
+  // Case B: server returns 201 despite abort -> must NOT install as saved clip and must DELETE on server
+  {
+    const h = createFakeHarness();
+    h.controller.openCard(SAMPLE_CARD);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const uploadDef = deferred();
+    h.queues.upload.push(uploadDef.promise);
+    h.controller.setConsent(true);
+    await h.controller.startRecording();
+    h.controller.stopRecording();
+    assert.equal(h.controller.state.captureState, "uploading");
+
+    const signal = h.calls.upload[0].opts.signal;
+    assert.ok(signal);
+    h.controller.setConsent(false);
+    assert.equal(signal.aborted, true);
+
+    // Late 201 arrives after consent was withdrawn
+    uploadDef.resolve({
+      ok: true,
+      status: 201,
+      data: { card_id: "42", media_type: "audio/webm", size_bytes: 6, expires_in_seconds: 3600 },
+      error: "",
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    assert.equal(h.calls.del.length, 1);
+    assert.equal(h.controller.state.captureState, "idle");
+    assert.equal(h.controller.state.serverClip.status, "none");
+    assert.equal(h.controller.state.serverClip.objectUrl, "");
+    assert.equal(h.activeUrls.size, 0);
+  }
+});
