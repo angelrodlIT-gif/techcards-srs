@@ -22,6 +22,10 @@ import {
   toCancunDateKey,
 } from "./format.js";
 import {
+  createInitialPronunciationState,
+  createPronunciationController,
+} from "./pronunciation.js";
+import {
   buildApproveErrorModalContent,
   buildApproveSourceModalContent,
   buildCaptureErrorModalContent,
@@ -119,6 +123,7 @@ const state = {
     audioLoading: false,
     audioUrl: "",
     audioError: "",
+    pronunciation: createInitialPronunciationState(),
   },
 };
 
@@ -596,7 +601,18 @@ function clearStudyAudio() {
   }
   state.study.audioError = "";
   state.study.audioLoading = false;
+  pronunciation.cleanup();
 }
+
+const pronunciation = createPronunciationController({
+  getStudy: () => state.study,
+  isDemoMode: () => state.demoMode,
+  getDemoCard: (cardId) =>
+    state.demoData?.cards?.find((c) => String(c.id) === String(cardId)) || null,
+  api,
+  render: () => render(),
+  toast,
+});
 
 async function loadNextStudyCard() {
   studyRequestSeq += 1;
@@ -639,7 +655,7 @@ async function loadNextStudyCard() {
         }
       : null;
     study.loading = false;
-    render();
+    pronunciation.loadCard(study.card);
     return;
   }
 
@@ -659,7 +675,7 @@ async function loadNextStudyCard() {
     study.card = null;
     study.error = res.error;
   }
-  render();
+  pronunciation.loadCard(study.card);
 }
 
 /* ==========================================================================
@@ -934,6 +950,7 @@ const actions = {
         audioLoading: false,
         audioUrl: "",
         audioError: "",
+        pronunciation: createInitialPronunciationState(),
       };
       syncUrlDemoParam("");
       render();
@@ -949,6 +966,7 @@ const actions = {
   },
 
   async startStudy(deckId, { keepFilters = false } = {}) {
+    clearStudyAudio();
     const resolvedDeckId = deckId || state.decks[0]?.id || "";
     state.view = "study";
     state.selectedDeckId = resolvedDeckId;
@@ -967,6 +985,7 @@ const actions = {
       audioLoading: false,
       audioUrl: "",
       audioError: "",
+      pronunciation: createInitialPronunciationState(),
     };
     render();
     await loadNextStudyCard();
@@ -1052,6 +1071,47 @@ const actions = {
       study.audioError = res.error;
     }
     render();
+  },
+
+  // Pronunciation & Shadowing actions
+  togglePronunciationPanel() {
+    pronunciation.togglePanel();
+  },
+  loadPronunciationAudio() {
+    pronunciation.loadReferenceAudio();
+  },
+  setPronunciationConsent(consented) {
+    pronunciation.setRecordingConsent(consented);
+  },
+  startPronunciationRecording() {
+    pronunciation.startRecording();
+  },
+  stopPronunciationRecording() {
+    pronunciation.stopRecording();
+  },
+  cancelPronunciationCapture() {
+    pronunciation.cancelCapture();
+  },
+  enterPronunciationFallback() {
+    pronunciation.enterFallbackMode();
+  },
+  exitPronunciationFallback() {
+    pronunciation.exitFallbackMode();
+  },
+  retryPronunciationRestore() {
+    pronunciation.retryRestoreRecording();
+  },
+  deletePronunciationRecording() {
+    pronunciation.deleteRecording();
+  },
+  setPronunciationTranscript(value) {
+    pronunciation.setSpokenTranscript(value);
+  },
+  setPronunciationNotes(value) {
+    pronunciation.setLearnerNotes(value);
+  },
+  comparePronunciation() {
+    pronunciation.comparePronunciation();
   },
 
   async gradeStudyCard(quality) {
@@ -1993,5 +2053,9 @@ function init() {
   render();
   refreshAll();
 }
+
+window.addEventListener("pagehide", () => {
+  pronunciation.cleanup();
+});
 
 init();

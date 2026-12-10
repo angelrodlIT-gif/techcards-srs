@@ -1,5 +1,7 @@
 """Tests for the main Cabina UI routes, static assets, security, and API study flow."""
 
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -26,6 +28,7 @@ def test_ui_and_legacy_alias_redirect_to_ui_slash(client, path):
         "fixtures.js",
         "components.js",
         "views.js",
+        "pronunciation.js",
     ],
 )
 def test_ui_serves_all_static_modules(client, asset):
@@ -265,3 +268,124 @@ def test_ui_real_api_study_workflow(client):
 
     # Delete deck cleans up cleanly
     assert client.delete(f"/decks/{deck_id}").status_code == 204
+
+
+def test_ui_pronunciation_wiring_and_node_tests(client):
+    api_js = client.get("/ui/api.js").text
+    for fn_name in (
+        "pronunciationAudio",
+        "getPronunciationRecording",
+        "uploadPronunciationRecording",
+        "deletePronunciationRecording",
+        "comparePronunciation",
+    ):
+        assert fn_name in api_js
+
+    format_js = client.get("/ui/format.js").text
+    assert "pronunciation:" in format_js
+
+    views_js = client.get("/ui/views.js").text
+    for snippet in (
+        "renderPronunciationPanel",
+        "Practicar sin micrófono",
+        "Eliminar grabación",
+        "Reintentar carga",
+        "Detener grabación",
+        "showActiveCaptureStrip",
+    ):
+        assert snippet in views_js
+
+    app_js = client.get("/ui/app.js").text
+    for snippet in (
+        "createPronunciationController",
+        "togglePronunciationPanel",
+        "startPronunciationRecording",
+        "stopPronunciationRecording",
+        "deletePronunciationRecording",
+        "enterPronunciationFallback",
+        "comparePronunciation",
+    ):
+        assert snippet in app_js
+
+    node = shutil.which("node")
+    if node is not None:
+        for js_file in sorted(UI_DIR.glob("*.js")):
+            check = subprocess.run([node, "--check", str(js_file)], capture_output=True, text=True)
+            assert check.returncode == 0, f"node --check failed for {js_file.name}: {check.stderr}"
+
+        js_test = REPO_ROOT / "tests" / "test_pronunciation_ui.mjs"
+        run = subprocess.run([node, "--test", str(js_test)], capture_output=True, text=True)
+        assert run.returncode == 0, f"JS pronunciation tests failed:\n{run.stdout}\n{run.stderr}"
+
+
+@pytest.mark.parametrize("kind", ["pronunciation", "sentence"])
+def test_ui_pronunciation_real_api_lifecycle(client, kind):
+    headers = {"Host": "localhost"}
+    deck = client.post("/decks", json={"name": f"Shadowing ({kind})"}).json()
+    card = client.post(
+        "/cards",
+        json={
+            "deck_id": deck["id"],
+            "front": "Shadow this technical sentence aloud.",
+            "back": "Deploy the canary release before shifting production traffic.",
+            "kind": kind,
+            "explanation": "Stress canary and production.",
+        },
+    ).json()
+    base = f"/study/{card['id']}/pronunciation"
+    recording_url = f"{base}/recording"
+
+    # Revisit probe when no recording exists -> 404
+    assert client.get(recording_url, headers=headers).status_code == 404
+
+    # Reference audio opt-in returns honest 503 when Polly is disabled
+    assert (
+        client.post(f"{base}/audio", headers={**headers, "Polly-Opt-In": "true"}).status_code == 503
+    )
+
+    # Upload with explicit consent -> 201
+    up = client.post(
+        recording_url,
+        content=b"fake-webm-bytes",
+        headers={**headers, "Recording-Consent": "true", "Content-Type": "audio/webm"},
+    )
+    assert up.status_code == 201
+
+    # Revisit probe now returns the saved clip with no-store
+    revisit = client.get(recording_url, headers=headers)
+    assert revisit.status_code == 200
+    assert revisit.content == b"fake-webm-bytes"
+    assert revisit.headers["cache-control"] == "no-store"
+
+    # Compare recorded attempt (focuses on intelligibility, no fake score fields)
+    cmp_rec = client.post(
+        f"{base}/compare",
+        headers=headers,
+        json={
+            "microphone_available": True,
+            "spoken_transcript": "Deploy the canary release",
+            "learner_notes": "Pause after release.",
+        },
+    )
+    assert cmp_rec.status_code == 200
+    data = cmp_rec.json()
+    assert data["recording_status"] == "recorded"
+    assert data["has_recording"] is True
+    assert "score" not in data
+    assert "percentage" not in data
+    assert data["matched_terms"] == ["deploy", "the", "canary", "release"]
+    assert data["missing_terms"] == ["before", "shifting", "production", "traffic"]
+
+    # Delete recording -> 204 and subsequent GET -> 404
+    assert client.delete(recording_url, headers=headers).status_code == 204
+    assert client.get(recording_url, headers=headers).status_code == 404
+
+    # Microphone-denied fallback compare works without a recording
+    cmp_fb = client.post(
+        f"{base}/compare",
+        headers=headers,
+        json={"microphone_available": False, "spoken_transcript": "Deploy canary"},
+    )
+    assert cmp_fb.status_code == 200
+    assert cmp_fb.json()["recording_status"] == "microphone_denied_fallback"
+    assert cmp_fb.json()["has_recording"] is False

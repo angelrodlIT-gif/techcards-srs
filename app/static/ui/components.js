@@ -150,6 +150,32 @@ const ICON_PATHS = {
     ["path", { d: "M15 3h6v6" }],
     ["path", { d: "M10 14L21 3" }],
   ],
+  mic: [
+    ["rect", { x: 9, y: 2, width: 6, height: 11, rx: 3 }],
+    ["path", { d: "M19 10v2a7 7 0 0 1-14 0v-2" }],
+    ["line", { x1: 12, y1: 19, x2: 12, y2: 22 }],
+    ["line", { x1: 8, y1: 22, x2: 16, y2: 22 }],
+  ],
+  "mic-off": [
+    ["line", { x1: 2, y1: 2, x2: 22, y2: 22 }],
+    ["path", { d: "M18.89 13.23A7.12 7.12 0 0 0 19 12v-2" }],
+    ["path", { d: "M5 10v2a7 7 0 0 0 12 5" }],
+    ["path", { d: "M15 9.34V5a3 3 0 0 0-5.68-1.33" }],
+    ["path", { d: "M9 9v3a3 3 0 0 0 5.12 2.12" }],
+    ["line", { x1: 12, y1: 19, x2: 12, y2: 22 }],
+  ],
+  square: [
+    ["rect", { x: 5, y: 5, width: 14, height: 14, rx: 2 }],
+  ],
+  "chevron-down": [
+    ["path", { d: "M6 9l6 6 6-6" }],
+  ],
+  "chevron-up": [
+    ["path", { d: "M18 15l-6-6-6 6" }],
+  ],
+  shield: [
+    ["path", { d: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" }],
+  ],
 };
 
 export function createIcon(name, size = 16) {
