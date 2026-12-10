@@ -186,8 +186,20 @@ export function createPronunciationController(deps = {}) {
     setTimeoutFn = (fn, ms) => setTimeout(fn, ms),
     clearTimeoutFn = (id) => clearTimeout(id),
     deferredCheckDelayMs = 400,
+    deferredCheckDelaysMs = null,
+    computeBlobSignature: computeBlobSignatureFn = computeBlobSignature,
     demoLookup = null,
   } = deps;
+
+  const deferredCheckDelays =
+    Array.isArray(deferredCheckDelaysMs) && deferredCheckDelaysMs.length > 0
+      ? deferredCheckDelaysMs
+      : [
+          deferredCheckDelayMs,
+          deferredCheckDelayMs * 3,
+          deferredCheckDelayMs * 7,
+          deferredCheckDelayMs * 15,
+        ];
 
   // Separate per-card registries so Demo mode never wipes real-mode cleanup/server state (#144).
   const realCards = new Map();
@@ -238,6 +250,7 @@ export function createPronunciationController(deps = {}) {
         cardId: key,
         // "none" | "loading" | "saved" | "load_error" | "cleanup_failed"
         serverState: "none",
+        serverStateKnown: false,
         serverError: "",
         savedBlob: null,
         savedUrl: "",
@@ -248,11 +261,19 @@ export function createPronunciationController(deps = {}) {
 
         inFlightUploads: new Set(),
         inFlightDeletes: new Set(),
+        inFlightRestores: 0,
         needsReconcile: false,
         lastMutationSeq: 0,
+        deleteSeq: 0,
+        commitSeq: 0,
         restoreSeq: 0,
 
+        consentGranted: false,
+        consentEpoch: 0,
+
         withdrawnSignatures: new Set(),
+        withdrawnAbortUncertain: false,
+        deferredCheckAttempt: 0,
         cleanupStatus: "none", // "none" | "cleaning" | "cleanup_failed"
         cleanupError: "",
         deferredCheckTimer: null,
@@ -282,7 +303,10 @@ export function createPronunciationController(deps = {}) {
     record.expiresInSeconds = 0;
   }
 
-  function setSavedClip(record, { blob, mediaType, sizeBytes, signature, expiresInSeconds }) {
+  function setSavedClip(
+    record,
+    { blob, mediaType, sizeBytes, signature, expiresInSeconds, preserveServerError = false }
+  ) {
     revokeSavedUrl(record);
     record.savedBlob = blob;
     record.savedMediaType = mediaType || normalizeMediaType(blob?.type);
@@ -293,7 +317,10 @@ export function createPronunciationController(deps = {}) {
     }
     record.savedUrl = blob ? createObjectURL(blob) : "";
     record.serverState = "saved";
-    record.serverError = "";
+    record.serverStateKnown = true;
+    if (!preserveServerError) {
+      record.serverError = "";
+    }
     record.cleanupStatus = "none";
     record.cleanupError = "";
   }
@@ -305,15 +332,32 @@ export function createPronunciationController(deps = {}) {
     }
   }
 
-  function scheduleDeferredWithdrawnCheck(cardId, record) {
-    if (record.withdrawnSignatures.size === 0) return;
+  function scheduleDeferredWithdrawnCheck(cardId, record, { reset = false } = {}) {
+    if (record.withdrawnSignatures.size === 0) {
+      record.withdrawnAbortUncertain = false;
+      clearDeferredCheck(record);
+      return;
+    }
+    if (reset) {
+      record.deferredCheckAttempt = 0;
+    }
+    if (record.deferredCheckAttempt >= deferredCheckDelays.length) {
+      record.withdrawnAbortUncertain = false;
+      clearDeferredCheck(record);
+      return;
+    }
+    const delayMs = deferredCheckDelays[record.deferredCheckAttempt];
+    record.deferredCheckAttempt += 1;
     clearDeferredCheck(record);
     record.deferredCheckTimer = setTimeoutFn(() => {
       record.deferredCheckTimer = null;
-      if (record.withdrawnSignatures.size === 0) return;
+      if (record.withdrawnSignatures.size === 0) {
+        record.withdrawnAbortUncertain = false;
+        return;
+      }
       if (record.inFlightUploads.size > 0 || record.inFlightDeletes.size > 0) return;
-      reconcileFromServer(cardId);
-    }, deferredCheckDelayMs);
+      reconcileFromServer(cardId, { isDeferredWithdrawnCheck: true });
+    }, delayMs);
   }
 
   function clearRefAudio() {
@@ -398,11 +442,15 @@ export function createPronunciationController(deps = {}) {
     }
     record.inFlightDeletes.add(delOp);
     record.lastMutationSeq += 1;
+    record.deleteSeq += 1;
+    record.commitSeq += 1;
 
     const res = await api.deletePronunciationRecording(cardId);
 
     record.inFlightDeletes.delete(delOp);
     record.lastMutationSeq += 1;
+    record.deleteSeq += 1;
+    record.commitSeq += 1;
 
     if (delOp.overlapped || record.needsReconcile) {
       if (!res.ok && res.status !== 404) {
@@ -410,6 +458,7 @@ export function createPronunciationController(deps = {}) {
         record.cleanupError =
           res.error || "No se pudo eliminar la grabación tras retirar el consentimiento.";
         record.serverError = record.cleanupError;
+        record.serverStateKnown = false;
       }
       if (record.inFlightUploads.size === 0 && record.inFlightDeletes.size === 0) {
         record.needsReconcile = false;
@@ -425,10 +474,12 @@ export function createPronunciationController(deps = {}) {
       record.cleanupStatus = "none";
       record.cleanupError = "";
       record.serverState = "none";
+      record.serverStateKnown = true;
       record.serverError = "";
       if (scheduleLateCheck && record.withdrawnSignatures.size > 0) {
         // Guard against a late-committing withdrawn take after an early DELETE 404/204 (#144).
-        scheduleDeferredWithdrawnCheck(cardId, record);
+        record.withdrawnAbortUncertain = true;
+        scheduleDeferredWithdrawnCheck(cardId, record, { reset: true });
       }
     } else {
       clearSavedClip(record);
@@ -436,6 +487,7 @@ export function createPronunciationController(deps = {}) {
       record.cleanupError =
         res.error || "No se pudo eliminar la grabación tras retirar el consentimiento.";
       record.serverState = "cleanup_failed";
+      record.serverStateKnown = false;
       record.serverError = record.cleanupError;
     }
     notify();
@@ -444,16 +496,40 @@ export function createPronunciationController(deps = {}) {
 
   async function reconcileAfterWithdrawnAbort(cardId, record, uploadOp) {
     const seq = ++record.restoreSeq;
-    const res = await api.getPronunciationRecording(cardId);
-    if (seq !== record.restoreSeq) return;
+    const startDeleteSeq = record.deleteSeq;
+    const startCommitSeq = record.commitSeq;
+    record.inFlightRestores += 1;
+    let res;
+    try {
+      res = await api.getPronunciationRecording(cardId);
+    } finally {
+      record.inFlightRestores = Math.max(0, record.inFlightRestores - 1);
+    }
+    if (
+      seq !== record.restoreSeq ||
+      record.deleteSeq !== startDeleteSeq ||
+      record.inFlightDeletes.size > 0 ||
+      record.commitSeq !== startCommitSeq
+    ) {
+      return;
+    }
 
     if (res.ok && res.blob) {
-      const sig = await computeBlobSignature(res.blob);
-      if (seq !== record.restoreSeq) return;
+      const sig = await computeBlobSignatureFn(res.blob);
+      if (
+        seq !== record.restoreSeq ||
+        record.deleteSeq !== startDeleteSeq ||
+        record.inFlightDeletes.size > 0 ||
+        record.commitSeq !== startCommitSeq
+      ) {
+        return;
+      }
 
       if (record.withdrawnSignatures.has(sig)) {
         // Server DID commit the withdrawn replacement take B -> delete it now.
-        await cleanupWithdrawnTakeOnServer(cardId, record, { scheduleLateCheck: true });
+        record.withdrawnAbortUncertain = false;
+        clearDeferredCheck(record);
+        await cleanupWithdrawnTakeOnServer(cardId, record, { scheduleLateCheck: false });
         return;
       }
 
@@ -464,9 +540,10 @@ export function createPronunciationController(deps = {}) {
         sizeBytes: res.blob.size,
         signature: sig,
       });
-      // Still schedule one deferred check in case B commits late over A (#144).
+      // Still schedule bounded deferred checks in case B commits late over A (#144).
       if (record.withdrawnSignatures.has(uploadOp.signature)) {
-        scheduleDeferredWithdrawnCheck(cardId, record);
+        record.withdrawnAbortUncertain = true;
+        scheduleDeferredWithdrawnCheck(cardId, record, { reset: true });
       }
       notify();
       return;
@@ -475,11 +552,13 @@ export function createPronunciationController(deps = {}) {
     if (res.status === 404) {
       clearSavedClip(record);
       record.serverState = "none";
+      record.serverStateKnown = true;
       record.serverError = "";
       record.cleanupStatus = "none";
       record.cleanupError = "";
       if (record.withdrawnSignatures.has(uploadOp.signature)) {
-        scheduleDeferredWithdrawnCheck(cardId, record);
+        record.withdrawnAbortUncertain = true;
+        scheduleDeferredWithdrawnCheck(cardId, record, { reset: true });
       }
       notify();
       return;
@@ -490,17 +569,22 @@ export function createPronunciationController(deps = {}) {
     record.cleanupError =
       res.error || "No se pudo verificar el estado de la grabación tras retirar el consentimiento.";
     record.serverState = "cleanup_failed";
+    record.serverStateKnown = false;
     record.serverError = record.cleanupError;
     notify();
   }
 
-  async function reconcileFromServer(cardId, { isInitialRestore = false } = {}) {
+  async function reconcileFromServer(
+    cardId,
+    { isInitialRestore = false, isDeferredWithdrawnCheck = false, preserveServerError = false } = {}
+  ) {
     if (!cardId || view.demoMode) return;
     const key = String(cardId);
     const record = ensureCardRecord(key, false);
 
     const seq = ++record.restoreSeq;
-    const startMutationSeq = record.lastMutationSeq;
+    const startDeleteSeq = record.deleteSeq;
+    const startCommitSeq = record.commitSeq;
 
     if (
       isInitialRestore &&
@@ -512,33 +596,53 @@ export function createPronunciationController(deps = {}) {
       notify();
     }
 
-    const res = await api.getPronunciationRecording(key);
+    record.inFlightRestores += 1;
+    let res;
+    try {
+      res = await api.getPronunciationRecording(key);
+    } finally {
+      record.inFlightRestores = Math.max(0, record.inFlightRestores - 1);
+    }
 
     if (seq !== record.restoreSeq) return;
 
-    // A POST or DELETE started/finished while this GET was in flight.
-    if (record.lastMutationSeq !== startMutationSeq) {
+    // A DELETE started/completed or a POST committed while this GET was in flight (#138, #144).
+    // Note: a failed replacement POST (e.g. 503) does NOT bump commitSeq, so an in-flight
+    // reopen GET can still restore take A instead of staying stuck in load_error (#144).
+    if (
+      record.deleteSeq !== startDeleteSeq ||
+      record.inFlightDeletes.size > 0 ||
+      record.commitSeq !== startCommitSeq
+    ) {
       if (record.inFlightUploads.size === 0 && record.inFlightDeletes.size === 0) {
         if (record.needsReconcile) {
           record.needsReconcile = false;
           await reconcileFromServer(key);
         }
-        // Otherwise, the newer mutation is strictly more authoritative than this stale GET.
         return;
       }
-      // If a DELETE is currently in flight, do not overwrite pending delete state; DELETE completion will settle it.
       if (record.inFlightDeletes.size > 0) {
         return;
       }
     }
 
     if (res.ok && res.blob) {
-      const sig = await computeBlobSignature(res.blob);
+      const sig = await computeBlobSignatureFn(res.blob);
       if (seq !== record.restoreSeq) return;
-      if (record.lastMutationSeq !== startMutationSeq && record.inFlightDeletes.size > 0) return;
+      // Re-check delete/commit sequences AFTER async hashing so a completed DELETE 204
+      // during bfcache/restore hashing can never bring back deleted audio (#138).
+      if (
+        record.deleteSeq !== startDeleteSeq ||
+        record.inFlightDeletes.size > 0 ||
+        record.commitSeq !== startCommitSeq
+      ) {
+        return;
+      }
 
       // Guard against late-committing or cleanup_failed withdrawn takes (#144).
       if (record.withdrawnSignatures.has(sig)) {
+        record.withdrawnAbortUncertain = false;
+        clearDeferredCheck(record);
         await cleanupWithdrawnTakeOnServer(key, record, { scheduleLateCheck: false });
         return;
       }
@@ -548,7 +652,15 @@ export function createPronunciationController(deps = {}) {
         mediaType: res.mediaType || res.blob.type,
         sizeBytes: res.blob.size,
         signature: sig,
+        preserveServerError,
       });
+      if (
+        isDeferredWithdrawnCheck &&
+        record.withdrawnAbortUncertain &&
+        record.withdrawnSignatures.size > 0
+      ) {
+        scheduleDeferredWithdrawnCheck(key, record);
+      }
       notify();
       return;
     }
@@ -558,13 +670,23 @@ export function createPronunciationController(deps = {}) {
       if (record.inFlightUploads.size === 0) {
         clearSavedClip(record);
         record.serverState = "none";
-        record.serverError = "";
+        record.serverStateKnown = true;
+        if (!preserveServerError) {
+          record.serverError = "";
+        }
         if (record.cleanupStatus === "cleanup_failed") {
           record.cleanupStatus = "none";
           record.cleanupError = "";
         }
       } else if (record.serverState === "loading") {
         record.serverState = "none";
+      }
+      if (
+        isDeferredWithdrawnCheck &&
+        record.withdrawnAbortUncertain &&
+        record.withdrawnSignatures.size > 0
+      ) {
+        scheduleDeferredWithdrawnCheck(key, record);
       }
       notify();
       return;
@@ -573,6 +695,7 @@ export function createPronunciationController(deps = {}) {
     if (res.aborted) return;
 
     // Transient GET failure on revisit (#136): expose retry & delete recovery controls.
+    record.serverStateKnown = false;
     if (record.cleanupStatus === "cleanup_failed") {
       record.serverState = "cleanup_failed";
       record.serverError = record.cleanupError || res.error;
@@ -583,18 +706,29 @@ export function createPronunciationController(deps = {}) {
     notify();
   }
 
-  async function uploadRecording(cardId, blob, { demoMode = view.demoMode } = {}) {
-    // Fail-closed consent guard (#140).
-    if (!view.consent) return null;
-
+  async function uploadRecording(
+    cardId,
+    blob,
+    { demoMode = view.demoMode, consentEpoch = null } = {}
+  ) {
     const key = String(cardId);
-    const signature = await computeBlobSignature(blob);
+    const record = ensureCardRecord(key, demoMode);
+    const expectedEpoch = consentEpoch ?? record.consentEpoch;
 
-    // Re-check consent after async signature computation (#140).
-    if (!view.consent) return null;
+    // Fail-closed per-card consent guard BEFORE async hashing (#140).
+    if (!record.consentGranted || record.consentEpoch !== expectedEpoch) return null;
+    if (view.activeCardId === key && view.demoMode === demoMode && !view.consent) return null;
+
+    const signature = await computeBlobSignatureFn(blob);
+
+    // Re-check THIS card's consent epoch after async hashing so withdrawing consent on card 1
+    // and granting consent on card 2 (or re-granting on card 1) can NEVER authorize this take (#140).
+    if (record.consentEpoch !== expectedEpoch) return null;
+    if (view.activeCardId === key && view.demoMode === demoMode && !record.consentGranted) {
+      return null;
+    }
 
     if (demoMode) {
-      const record = ensureCardRecord(key, true);
       record.withdrawnSignatures.delete(signature);
       setSavedClip(record, {
         blob,
@@ -607,12 +741,16 @@ export function createPronunciationController(deps = {}) {
       return { ok: true, status: 201 };
     }
 
-    const record = ensureCardRecord(key, false);
     record.withdrawnSignatures.delete(signature);
     clearDeferredCheck(record);
 
     const hadSavedBeforeUpload =
       record.serverState === "saved" || Boolean(record.savedBlob);
+    const knownEmptyBeforeUpload =
+      record.serverStateKnown &&
+      record.serverState === "none" &&
+      !record.savedBlob &&
+      record.inFlightRestores === 0;
     const priorSavedSignature = record.savedSignature;
 
     const controller = new AbortController();
@@ -625,6 +763,7 @@ export function createPronunciationController(deps = {}) {
       withdrawn: false,
       overlapped: record.inFlightDeletes.size > 0,
       hadSavedBeforeUpload,
+      knownEmptyBeforeUpload,
       priorSavedSignature,
     };
 
@@ -658,23 +797,27 @@ export function createPronunciationController(deps = {}) {
 
       if (res.ok) {
         // Server committed the withdrawn take despite withdrawal -> delete immediately.
+        record.commitSeq += 1;
         await cleanupWithdrawnTakeOnServer(key, record, { scheduleLateCheck: true });
         return res;
       }
 
       if (res.aborted) {
-        if (uploadOp.hadSavedBeforeUpload) {
-          // Do NOT blindly DELETE prior take A; inspect server clip first (#144).
+        record.withdrawnAbortUncertain = true;
+        record.deferredCheckAttempt = 0;
+        if (!uploadOp.knownEmptyBeforeUpload) {
+          // Prior server state was saved or unknown (loading / load_error):
+          // NEVER blindly DELETE prior take A; inspect server clip first (#144).
           await reconcileAfterWithdrawnAbort(key, record, uploadOp);
         } else {
-          // No prior take A existed; issue cleanup DELETE and guard against late commit (#144).
+          // Authoritatively knew server had no prior clip; issue cleanup DELETE and guard against late commit (#144).
           await cleanupWithdrawnTakeOnServer(key, record, { scheduleLateCheck: true });
         }
         return res;
       }
 
       // Non-abort error (e.g. 415/413/503): server rejected the withdrawn upload.
-      if (uploadOp.hadSavedBeforeUpload) {
+      if (uploadOp.hadSavedBeforeUpload || !uploadOp.knownEmptyBeforeUpload) {
         if (!record.savedBlob || record.serverState !== "saved") {
           await reconcileFromServer(key);
         }
@@ -685,7 +828,9 @@ export function createPronunciationController(deps = {}) {
 
     // Case 2: Upload overlapped with a DELETE (#138, #140) -> reconcile via authoritative GET.
     if (uploadOp.overlapped || record.needsReconcile) {
-      if (!res.ok) {
+      if (res.ok) {
+        record.commitSeq += 1;
+      } else {
         record.serverError = res.error;
       }
       if (record.inFlightUploads.size === 0 && record.inFlightDeletes.size === 0) {
@@ -699,6 +844,9 @@ export function createPronunciationController(deps = {}) {
 
     // Case 3: Normal 201 success (survives navigation/reopen because state is per-card #138).
     if (res.ok) {
+      record.commitSeq += 1;
+      record.withdrawnAbortUncertain = false;
+      clearDeferredCheck(record);
       setSavedClip(record, {
         blob,
         mediaType: res.data?.media_type || normalizeMediaType(blob?.type),
@@ -711,7 +859,8 @@ export function createPronunciationController(deps = {}) {
     }
 
     // Case 4: Upload failed (e.g. 503/413/415/409/0).
-    // If a replacement upload failed after reopen, preserve or re-fetch saved take A (#144).
+    // If a replacement upload failed after reopen or while server state was unknown/load_error,
+    // preserve take A or reconcile authoritatively instead of staying stuck in load_error (#144).
     record.serverError = res.error || "No se pudo subir la grabación.";
     if (uploadOp.hadSavedBeforeUpload) {
       if (record.savedBlob) {
@@ -720,13 +869,23 @@ export function createPronunciationController(deps = {}) {
           record.savedUrl = createObjectURL(record.savedBlob);
         }
         notify();
+      } else if (record.inFlightRestores === 0) {
+        await reconcileFromServer(key, { preserveServerError: true });
       } else {
-        await reconcileFromServer(key);
+        notify();
+      }
+    } else if (
+      !uploadOp.knownEmptyBeforeUpload ||
+      record.serverState === "loading" ||
+      record.serverState === "load_error"
+    ) {
+      if (record.inFlightRestores === 0) {
+        await reconcileFromServer(key, { preserveServerError: true });
+      } else {
+        // An in-flight reopen GET will settle and restore take A (commitSeq was not bumped on 503).
+        notify();
       }
     } else {
-      if (record.serverState === "loading") {
-        record.serverState = "none";
-      }
       notify();
     }
     return res;
@@ -768,6 +927,8 @@ export function createPronunciationController(deps = {}) {
 
     record.inFlightDeletes.add(delOp);
     record.lastMutationSeq += 1;
+    record.deleteSeq += 1;
+    record.commitSeq += 1;
     record.serverError = "";
     notify();
 
@@ -775,6 +936,8 @@ export function createPronunciationController(deps = {}) {
 
     record.inFlightDeletes.delete(delOp);
     record.lastMutationSeq += 1;
+    record.deleteSeq += 1;
+    record.commitSeq += 1;
 
     // Overlapping POST + DELETE (#138, #140) -> reconcile against authoritative server state via GET.
     if (delOp.overlapped || record.needsReconcile) {
@@ -793,11 +956,12 @@ export function createPronunciationController(deps = {}) {
     if (res.ok || res.status === 404) {
       clearSavedClip(record);
       record.serverState = "none";
+      record.serverStateKnown = true;
       record.serverError = "";
       record.cleanupStatus = "none";
       record.cleanupError = "";
-      if (record.withdrawnSignatures.size > 0) {
-        scheduleDeferredWithdrawnCheck(key, record);
+      if (record.withdrawnSignatures.size > 0 && record.withdrawnAbortUncertain) {
+        scheduleDeferredWithdrawnCheck(key, record, { reset: true });
       }
       notify();
       return res;
@@ -807,6 +971,7 @@ export function createPronunciationController(deps = {}) {
     if (record.cleanupStatus === "cleanup_failed") {
       record.cleanupError = record.serverError;
       record.serverState = "cleanup_failed";
+      record.serverStateKnown = false;
     }
     notify();
     return res;
@@ -832,7 +997,8 @@ export function createPronunciationController(deps = {}) {
     view.compareSeq += 1;
 
     if (view.activeCardId && isPronunciationEligible(card)) {
-      ensureCardRecord(view.activeCardId, view.demoMode);
+      const record = ensureCardRecord(view.activeCardId, view.demoMode);
+      record.consentGranted = false;
       notify();
       if (!view.demoMode) {
         reconcileFromServer(view.activeCardId, { isInitialRestore: true });
@@ -892,22 +1058,31 @@ export function createPronunciationController(deps = {}) {
     view.consent = next;
     view.captureError = "";
 
+    const activeRecord = view.activeCardId
+      ? ensureCardRecord(view.activeCardId, view.demoMode)
+      : null;
+    if (activeRecord) {
+      activeRecord.consentGranted = next;
+      if (!next) {
+        activeRecord.consentEpoch += 1;
+      }
+    }
+
     if (!next) {
       // Withdrawing consent cancels any active or stopping capture (#140).
       if (view.activeCapture) {
         abortActiveCapture({ clearError: false });
       }
       // Abort any in-flight uploads on the active card (#142, #144).
-      if (view.activeCardId && !view.demoMode) {
-        const record = ensureCardRecord(view.activeCardId, false);
-        for (const uploadOp of record.inFlightUploads) {
+      if (activeRecord && !view.demoMode) {
+        for (const uploadOp of activeRecord.inFlightUploads) {
           uploadOp.withdrawn = true;
           const isSameAsPrior =
             uploadOp.hadSavedBeforeUpload &&
             uploadOp.priorSavedSignature &&
             uploadOp.signature === uploadOp.priorSavedSignature;
           if (!isSameAsPrior) {
-            record.withdrawnSignatures.add(uploadOp.signature);
+            activeRecord.withdrawnSignatures.add(uploadOp.signature);
           }
           uploadOp.controller.abort();
         }
@@ -920,7 +1095,8 @@ export function createPronunciationController(deps = {}) {
     if (!view.activeCard || !view.activeCardId || !isPronunciationEligible(view.activeCard)) {
       return;
     }
-    if (!view.consent) {
+    const cardRecord = ensureCardRecord(view.activeCardId, view.demoMode);
+    if (!view.consent || !cardRecord.consentGranted) {
       view.captureError = "Activa primero el consentimiento explícito de grabación.";
       notify();
       return;
@@ -940,6 +1116,7 @@ export function createPronunciationController(deps = {}) {
       captureId,
       cardId: view.activeCardId,
       demoMode: view.demoMode,
+      consentEpoch: cardRecord.consentEpoch,
       recorder: null,
       stream: null,
       chunks: [],
@@ -978,6 +1155,8 @@ export function createPronunciationController(deps = {}) {
       captureSession.cancelled ||
       view.activeCapture !== captureSession ||
       !view.consent ||
+      !cardRecord.consentGranted ||
+      cardRecord.consentEpoch !== captureSession.consentEpoch ||
       view.activeCardId !== captureSession.cardId ||
       view.demoMode !== captureSession.demoMode
     ) {
@@ -1027,6 +1206,8 @@ export function createPronunciationController(deps = {}) {
       if (
         !captureSession.shouldUpload ||
         !view.consent ||
+        !cardRecord.consentGranted ||
+        cardRecord.consentEpoch !== captureSession.consentEpoch ||
         view.activeCardId !== captureSession.cardId ||
         view.demoMode !== captureSession.demoMode
       ) {
@@ -1049,7 +1230,10 @@ export function createPronunciationController(deps = {}) {
         return;
       }
 
-      uploadRecording(captureSession.cardId, blob, { demoMode: captureSession.demoMode });
+      uploadRecording(captureSession.cardId, blob, {
+        demoMode: captureSession.demoMode,
+        consentEpoch: captureSession.consentEpoch,
+      });
     };
 
     try {

@@ -84,6 +84,17 @@ function createFakeTimers() {
       const item = queue.find((x) => x.id === id);
       if (item) item.cleared = true;
     },
+    async flushNext() {
+      while (queue.length > 0) {
+        const item = queue.shift();
+        if (!item.cleared) {
+          item.fn();
+          await flushMicrotasks();
+          return true;
+        }
+      }
+      return false;
+    },
     async flushAll() {
       while (queue.length > 0) {
         const item = queue.shift();
@@ -1169,4 +1180,336 @@ test("#144-4 reopening card while replacement upload is pending and then fails 5
   assert.equal(ctrl.getSnapshot().savedSignature, sigA);
   assert.ok(ctrl.getSnapshot().savedUrl.startsWith("blob:"));
   assert.match(ctrl.getSnapshot().serverError, /503/);
+});
+
+/* ==========================================================================
+   Sol Round 1 regression tests (5 blocking findings)
+   ========================================================================== */
+
+test("#144-sol1 withdrawing take B while initial restore GET is still pending never deletes saved take A", async () => {
+  FakeMediaRecorder.instances = [];
+  const urls = createUrlTracker();
+  const timers = createFakeTimers();
+  const takeA = makeBlob("take-A-initial-pending");
+  const takeB = makeBlob("take-B-withdrawn-abort");
+  const initialGetDef = deferred();
+  let getCalls = 0;
+  let deleteCalls = 0;
+  let serverClip = takeA;
+
+  const api = {
+    getPronunciationRecording() {
+      getCalls += 1;
+      if (getCalls === 1) {
+        // Initial restore GET stays pending while take B is recorded and withdrawn
+        return initialGetDef.promise;
+      }
+      if (!serverClip) {
+        return Promise.resolve({ ok: false, status: 404, blob: null, mediaType: "", error: "404" });
+      }
+      return Promise.resolve({ ok: true, status: 200, blob: serverClip, mediaType: "audio/webm", error: "" });
+    },
+    uploadPronunciationRecording: createAbortAwareUploadMock(() => {
+      // Server never committed B before abort
+    }),
+    async deletePronunciationRecording() {
+      deleteCalls += 1;
+      serverClip = null;
+      return { ok: true, status: 204, data: null, error: "" };
+    },
+  };
+
+  const ctrl = createPronunciationController({
+    api,
+    mediaDevices: { async getUserMedia() { return makeFakeStream(); } },
+    MediaRecorderCtor: FakeMediaRecorder,
+    createObjectURL: urls.createObjectURL,
+    revokeObjectURL: urls.revokeObjectURL,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+  });
+
+  // Open card -> initial restore GET is pending (serverState === "loading")
+  ctrl.openCard(CARD_1);
+  assert.equal(ctrl.getSnapshot().serverState, "loading");
+
+  // Grant consent, record and upload take B before initial GET resolves
+  ctrl.setConsent(true);
+  await ctrl.startRecording();
+  const rec = FakeMediaRecorder.instances.at(-1);
+  rec.emitData(takeB);
+  ctrl.stopAndSaveRecording();
+  rec.emitStop();
+  await flushMicrotasks();
+  assert.equal(ctrl.getSnapshot().uploading, true);
+
+  // Withdraw consent -> AbortError -> MUST inspect server via GET, NEVER blindly DELETE take A
+  ctrl.setConsent(false);
+  await flushMicrotasks();
+  await timers.flushAll();
+
+  const sigA = await computeBlobSignature(takeA);
+  assert.equal(deleteCalls, 0, "must NOT send card-wide DELETE when prior server state was unknown");
+  assert.equal(serverClip, takeA);
+  assert.equal(ctrl.getSnapshot().serverState, "saved");
+  assert.equal(ctrl.getSnapshot().savedSignature, sigA);
+
+  // Late resolution of the superseded initial GET has no adverse effect
+  initialGetDef.resolve({ ok: true, status: 200, blob: takeA, mediaType: "audio/webm", error: "" });
+  await flushMicrotasks();
+  assert.equal(deleteCalls, 0);
+  assert.equal(ctrl.getSnapshot().serverState, "saved");
+  assert.equal(ctrl.getSnapshot().savedSignature, sigA);
+});
+
+test("#140-sol2 granting consent on card 2 while card 1 blob hashing is paused cannot authorize withdrawn card 1 recording", async () => {
+  FakeMediaRecorder.instances = [];
+  const hashDef = deferred();
+  let postCalls = 0;
+
+  const api = {
+    getPronunciationRecording: async () => ({ ok: false, status: 404, blob: null, mediaType: "", error: "404" }),
+    async uploadPronunciationRecording() {
+      postCalls += 1;
+      return { ok: true, status: 201, data: {}, error: "" };
+    },
+  };
+
+  const ctrl = createPronunciationController({
+    api,
+    mediaDevices: { async getUserMedia() { return makeFakeStream(); } },
+    MediaRecorderCtor: FakeMediaRecorder,
+    computeBlobSignature: () => hashDef.promise,
+  });
+
+  // Card 1: grant consent, record, stop -> pauses inside computeBlobSignature
+  ctrl.openCard(CARD_1);
+  await flushMicrotasks();
+  ctrl.setConsent(true);
+  await ctrl.startRecording();
+  const rec = FakeMediaRecorder.instances.at(-1);
+  rec.emitData(makeBlob("card1-withdrawn-during-hash"));
+  ctrl.stopAndSaveRecording();
+  rec.emitStop();
+  await flushMicrotasks();
+  assert.equal(postCalls, 0);
+
+  // Withdraw consent on card 1, switch to card 2, and grant consent on card 2
+  ctrl.setConsent(false);
+  ctrl.openCard(CARD_2);
+  await flushMicrotasks();
+  ctrl.setConsent(true);
+
+  // Resume hashing of card 1's withdrawn recording -> MUST NOT upload to card 1
+  hashDef.resolve("audio/webm:27:deadbeef12345678");
+  await flushMicrotasks();
+
+  assert.equal(postCalls, 0, "consent on card 2 must NEVER authorize withdrawn recording for card 1");
+});
+
+test("#138-sol3 bfcache restore GET paused in hashing cannot bring back audio deleted by DELETE 204", async () => {
+  const urls = createUrlTracker();
+  const takeA = makeBlob("take-A-bfcache");
+  let serverClip = takeA;
+  let hashCallCount = 0;
+  let bfcacheHashDef = null;
+
+  const api = {
+    async getPronunciationRecording() {
+      if (!serverClip) return { ok: false, status: 404, blob: null, mediaType: "", error: "404" };
+      return { ok: true, status: 200, blob: serverClip, mediaType: "audio/webm", error: "" };
+    },
+    async deletePronunciationRecording() {
+      serverClip = null;
+      return { ok: true, status: 204, data: null, error: "" };
+    },
+  };
+
+  const ctrl = createPronunciationController({
+    api,
+    createObjectURL: urls.createObjectURL,
+    revokeObjectURL: urls.revokeObjectURL,
+    computeBlobSignature(blob) {
+      hashCallCount += 1;
+      if (hashCallCount === 2) {
+        // Pause hashing for the bfcache restore GET
+        bfcacheHashDef = deferred();
+        return bfcacheHashDef.promise;
+      }
+      return computeBlobSignature(blob);
+    },
+  });
+
+  // Initial open restores take A
+  ctrl.openCard(CARD_1);
+  await flushMicrotasks();
+  assert.equal(ctrl.getSnapshot().serverState, "saved");
+  const initialUrl = ctrl.getSnapshot().savedUrl;
+  assert.ok(initialUrl.startsWith("blob:"));
+
+  // Trigger bfcache restore GET -> GET 200 returns take A and pauses in computeBlobSignature
+  ctrl.handlePageShow(true);
+  await flushMicrotasks();
+  assert.ok(bfcacheHashDef, "bfcache restore GET must have entered computeBlobSignature");
+
+  // Complete DELETE 204 while bfcache restore hashing is still paused
+  await ctrl.deleteRecording();
+  assert.equal(ctrl.getSnapshot().serverState, "none");
+  assert.equal(ctrl.getSnapshot().savedUrl, "");
+  assert.equal(urls.revoked.has(initialUrl), true);
+  const createdBeforeResume = urls.created.size;
+
+  // Resume stale bfcache restore hashing -> MUST NOT recreate playback URL or restore deleted audio
+  bfcacheHashDef.resolve(await computeBlobSignature(takeA));
+  await flushMicrotasks();
+
+  assert.equal(ctrl.getSnapshot().serverState, "none");
+  assert.equal(ctrl.getSnapshot().hasSavedRecording, false);
+  assert.equal(ctrl.getSnapshot().savedUrl, "");
+  assert.equal(urls.created.size, createdBeforeResume, "stale GET must not create a new object URL after DELETE 204");
+});
+
+test("#144-sol4 replacement upload 503 after initial GET 503 does not discard reopen GET restoring take A", async () => {
+  FakeMediaRecorder.instances = [];
+  const urls = createUrlTracker();
+  const takeA = makeBlob("take-A-after-503");
+  const takeB = makeBlob("take-B-fails-503");
+  const uploadDef = deferred();
+  const reopenGetDef = deferred();
+  let card1GetCalls = 0;
+
+  const api = {
+    getPronunciationRecording(cardId) {
+      if (String(cardId) !== CARD_1.card_id) {
+        return Promise.resolve({ ok: false, status: 404, blob: null, mediaType: "", error: "404" });
+      }
+      card1GetCalls += 1;
+      if (card1GetCalls === 1) {
+        // Initial GET fails 503 -> card enters load_error
+        return Promise.resolve({ ok: false, status: 503, blob: null, mediaType: "", error: "503" });
+      }
+      if (card1GetCalls === 2) {
+        // Reopen GET stays pending until AFTER B fails 503
+        return reopenGetDef.promise;
+      }
+      return Promise.resolve({ ok: true, status: 200, blob: takeA, mediaType: "audio/webm", error: "" });
+    },
+    uploadPronunciationRecording: () => uploadDef.promise,
+  };
+
+  const ctrl = createPronunciationController({
+    api,
+    mediaDevices: { async getUserMedia() { return makeFakeStream(); } },
+    MediaRecorderCtor: FakeMediaRecorder,
+    createObjectURL: urls.createObjectURL,
+    revokeObjectURL: urls.revokeObjectURL,
+  });
+
+  // Initial GET fails 503 -> load_error
+  ctrl.openCard(CARD_1);
+  await flushMicrotasks();
+  assert.equal(ctrl.getSnapshot().serverState, "load_error");
+
+  // User starts uploading replacement take B
+  ctrl.setConsent(true);
+  await ctrl.startRecording();
+  const rec = FakeMediaRecorder.instances.at(-1);
+  rec.emitData(takeB);
+  ctrl.stopAndSaveRecording();
+  rec.emitStop();
+  await flushMicrotasks();
+  assert.equal(ctrl.getSnapshot().uploading, true);
+
+  // Leave and reopen card 1 while B is still uploading -> reopen GET is in flight
+  ctrl.openCard(CARD_2);
+  ctrl.openCard(CARD_1);
+  await flushMicrotasks();
+  assert.equal(card1GetCalls, 2);
+
+  // B fails with 503 BEFORE reopen GET returns take A
+  uploadDef.resolve({ ok: false, status: 503, data: null, error: "Servicio no disponible (503)" });
+  await flushMicrotasks();
+
+  // Reopen GET now returns take A -> MUST NOT be discarded into load_error
+  reopenGetDef.resolve({ ok: true, status: 200, blob: takeA, mediaType: "audio/webm", error: "" });
+  await flushMicrotasks();
+
+  const sigA = await computeBlobSignature(takeA);
+  assert.equal(ctrl.getSnapshot().serverState, "saved");
+  assert.equal(ctrl.getSnapshot().hasSavedRecording, true);
+  assert.equal(ctrl.getSnapshot().savedSignature, sigA);
+  assert.ok(ctrl.getSnapshot().savedUrl.startsWith("blob:"));
+});
+
+test("#144-sol5 bounded deferred cleanup catches late commit after early DELETE 204 and first GET 404 while staying on card", async () => {
+  FakeMediaRecorder.instances = [];
+  const urls = createUrlTracker();
+  const timers = createFakeTimers();
+  const takeB = makeBlob("take-B-very-late-commit");
+  let serverClip = null;
+  let deleteCalls = 0;
+  let getCalls = 0;
+
+  const api = {
+    async getPronunciationRecording() {
+      getCalls += 1;
+      if (!serverClip) return { ok: false, status: 404, blob: null, mediaType: "", error: "404" };
+      return { ok: true, status: 200, blob: serverClip, mediaType: "audio/webm", error: "" };
+    },
+    uploadPronunciationRecording: createAbortAwareUploadMock(() => {
+      // Aborts on client while server commits much later (after 1st deferred GET 404)
+    }),
+    async deletePronunciationRecording() {
+      deleteCalls += 1;
+      serverClip = null;
+      return { ok: true, status: 204, data: null, error: "" };
+    },
+  };
+
+  const ctrl = createPronunciationController({
+    api,
+    mediaDevices: { async getUserMedia() { return makeFakeStream(); } },
+    MediaRecorderCtor: FakeMediaRecorder,
+    createObjectURL: urls.createObjectURL,
+    revokeObjectURL: urls.revokeObjectURL,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+    deferredCheckDelaysMs: [10, 20, 40],
+  });
+
+  // Open empty card (GET 404 -> authoritatively empty)
+  ctrl.openCard(CARD_1);
+  await flushMicrotasks();
+  assert.equal(ctrl.getSnapshot().serverState, "none");
+
+  // Upload take B and withdraw consent -> AbortError -> early DELETE 204
+  ctrl.setConsent(true);
+  await ctrl.startRecording();
+  const rec = FakeMediaRecorder.instances.at(-1);
+  rec.emitData(takeB);
+  ctrl.stopAndSaveRecording();
+  rec.emitStop();
+  await flushMicrotasks();
+
+  ctrl.setConsent(false);
+  await flushMicrotasks();
+  assert.equal(deleteCalls, 1);
+
+  // 1st deferred check fires -> GET 404 (B has NOT committed yet)
+  const getCallsBeforeFirstCheck = getCalls;
+  assert.equal(await timers.flushNext(), true);
+  assert.equal(getCalls, getCallsBeforeFirstCheck + 1);
+  assert.equal(deleteCalls, 1);
+  assert.ok(timers.pendingCount() >= 1, "must schedule bounded follow-up check after first GET 404");
+
+  // Server commits B LATE *after* the first deferred GET 404 while learner stays on card
+  serverClip = takeB;
+
+  // 2nd deferred check fires -> sees B -> deletes it cleanly!
+  assert.equal(await timers.flushNext(), true);
+  assert.equal(deleteCalls, 2, "follow-up check must DELETE late-committing withdrawn take B");
+  assert.equal(serverClip, null);
+  assert.equal(ctrl.getSnapshot().serverState, "none");
+  assert.equal(ctrl.getSnapshot().savedUrl, "");
+  assert.equal(timers.pendingCount(), 0, "no lingering timers after withdrawn take is caught and deleted");
 });
