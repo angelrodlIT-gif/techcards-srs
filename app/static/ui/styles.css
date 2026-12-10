@@ -1735,6 +1735,16 @@ select {
   transform: rotate(180deg);
 }
 
+.pron-collapsed-active-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--border);
+}
+
 .pron-panel-body {
   display: flex;
   flex-direction: column;

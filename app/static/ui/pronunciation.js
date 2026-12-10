@@ -86,6 +86,7 @@ export function createInitialPronunciationState({ expanded = false } = {}) {
     recordingState: "idle", // "idle" | "requesting_mic" | "recording" | "uploading" | "recorded"
     recordingUrl: "",
     recordingMeta: null, // { media_type, size_bytes, expires_in_seconds, uploaded }
+    hasServerRecording: false,
     recordingError: "",
     deletingRecording: false,
     microphoneAvailable: true,
@@ -204,5 +205,642 @@ export function buildDemoPronunciationCompare({
       workflow_steps: ["Listen", "Shadow", "Record or repeat aloud", "Compare and self-grade"],
       evaluation_disclaimer: "Term matching uses your transcript. Audio is for self-review.",
     },
+  };
+}
+
+function stopStreamTracks(stream) {
+  if (!stream || typeof stream.getTracks !== "function") return;
+  stream.getTracks().forEach((track) => {
+    try {
+      track.stop();
+    } catch {
+      // Ignore track stop errors during teardown
+    }
+  });
+}
+
+function idleOrRecordedState(p) {
+  return p && (p.recordingUrl || p.recordingMeta || p.hasServerRecording) ? "recorded" : "idle";
+}
+
+/**
+ * Controller for pronunciation & shadowing practice state, microphone capture,
+ * server clip restore/deletion, and intelligibility comparison.
+ */
+export function createPronunciationController({
+  getState,
+  getStudySeq,
+  getDataModeEpoch,
+  getPronunciationSeq,
+  bumpPronunciationSeq,
+  api,
+  toast,
+  render,
+  getMediaDevices = () => globalThis.navigator?.mediaDevices,
+  getMediaRecorderCtor = () => globalThis.window?.MediaRecorder ?? globalThis.MediaRecorder,
+  urlApi = globalThis.URL,
+}) {
+  let activeRecorder = null;
+  let activeMediaStream = null;
+  let activeRecordingChunks = [];
+  let activeRecordingSessionId = 0;
+  let compareRequestSeq = 0;
+
+  function invalidateCompare(p = getState().study?.pronunciation) {
+    compareRequestSeq += 1;
+    if (p) {
+      p.comparing = false;
+    }
+  }
+
+  function isPronunciationStillCurrent(study, cardId, seq, pronSeq, epoch) {
+    const state = getState();
+    return (
+      seq === getStudySeq() &&
+      pronSeq === getPronunciationSeq() &&
+      epoch === getDataModeEpoch() &&
+      state.study === study &&
+      study.card?.card_id === cardId
+    );
+  }
+
+  function stopActiveMicrophone({ discard = false } = {}) {
+    if (discard) {
+      activeRecordingSessionId += 1;
+      activeRecordingChunks = [];
+    }
+    const recorder = activeRecorder;
+    const stream = activeMediaStream;
+    activeRecorder = null;
+    activeMediaStream = null;
+    if (recorder && recorder.state !== "inactive") {
+      try {
+        recorder.stop();
+      } catch {
+        // Ignore recorder stop errors during teardown
+      }
+    }
+    stopStreamTracks(stream);
+  }
+
+  function clearStudyPronunciation({ expanded = false } = {}) {
+    bumpPronunciationSeq();
+    invalidateCompare();
+    stopActiveMicrophone({ discard: true });
+    const state = getState();
+    const prev = state.study?.pronunciation;
+    if (prev?.refAudioUrl) {
+      urlApi.revokeObjectURL(prev.refAudioUrl);
+    }
+    if (prev?.recordingUrl) {
+      urlApi.revokeObjectURL(prev.recordingUrl);
+    }
+    if (state.study) {
+      state.study.pronunciation = createInitialPronunciationState({ expanded });
+    }
+  }
+
+  async function restorePronunciationRecording(study, cardId) {
+    const state = getState();
+    if (
+      !study ||
+      !cardId ||
+      state.demoMode ||
+      !study.card ||
+      study.card.card_id !== cardId ||
+      !isPronunciationEligibleKind(study.card.kind)
+    ) {
+      return;
+    }
+    const seq = getStudySeq();
+    const pronSeq = getPronunciationSeq();
+    const epoch = getDataModeEpoch();
+
+    const res = await api.getPronunciationRecording(cardId);
+    if (
+      !isPronunciationStillCurrent(study, cardId, seq, pronSeq, epoch) ||
+      getState().demoMode
+    ) {
+      return;
+    }
+    const p = study.pronunciation;
+    if (!p || p.recordingState !== "idle" || p.recordingUrl || p.deletingRecording) {
+      return;
+    }
+    if (!res.ok || !res.blob) {
+      return;
+    }
+    const mediaType = normalizeRecordingMimeType(res.blob.type) || res.blob.type || "audio/webm";
+    p.recordingUrl = urlApi.createObjectURL(res.blob);
+    p.recordingMeta = {
+      media_type: mediaType,
+      size_bytes: res.blob.size,
+      expires_in_seconds: 3600,
+      uploaded: true,
+    };
+    p.hasServerRecording = true;
+    p.recordingState = "recorded";
+    render();
+  }
+
+  function togglePronunciationPanel() {
+    const p = getState().study?.pronunciation;
+    if (!p) return;
+    const collapsing = p.expanded;
+    p.expanded = !p.expanded;
+    if (collapsing && (p.recordingState === "recording" || p.recordingState === "requesting_mic")) {
+      stopActiveMicrophone({ discard: true });
+      p.recordingState = idleOrRecordedState(p);
+      p.recordingError = "";
+    }
+    render();
+  }
+
+  async function loadPronunciationAudio() {
+    const state = getState();
+    const study = state.study;
+    const p = study?.pronunciation;
+    if (!study?.card || !p || p.refAudioLoading || study.loading) return;
+    if (!isPronunciationEligibleKind(study.card.kind)) return;
+
+    if (state.demoMode) {
+      p.refAudioError =
+        "Audio Polly deshabilitado en Datos demo. Lee la referencia en voz alta para practicar shadowing.";
+      render();
+      return;
+    }
+
+    const seq = getStudySeq();
+    const pronSeq = getPronunciationSeq();
+    const epoch = getDataModeEpoch();
+    const cardId = study.card.card_id;
+    p.refAudioLoading = true;
+    p.refAudioError = "";
+    render();
+
+    const res = await api.pronunciationAudio(cardId);
+    if (!isPronunciationStillCurrent(study, cardId, seq, pronSeq, epoch)) {
+      return;
+    }
+    p.refAudioLoading = false;
+    if (res.ok && res.blob) {
+      if (p.refAudioUrl) urlApi.revokeObjectURL(p.refAudioUrl);
+      p.refAudioUrl = urlApi.createObjectURL(res.blob);
+    } else if (res.status === 503) {
+      p.refAudioError =
+        "Audio Polly no disponible (deshabilitado por defecto en este servidor). Haz shadowing leyendo la referencia en voz alta.";
+    } else {
+      p.refAudioError = res.error;
+    }
+    render();
+  }
+
+  function setPronunciationConsent(granted) {
+    const p = getState().study?.pronunciation;
+    if (!p) return;
+    p.consentGranted = Boolean(granted);
+    if (!p.consentGranted) {
+      stopActiveMicrophone({ discard: true });
+      if (p.recordingState === "recording" || p.recordingState === "requesting_mic") {
+        p.recordingState = idleOrRecordedState(p);
+        p.recordingError = "";
+      }
+    }
+    render();
+  }
+
+  function setPronunciationMicrophoneMode(available) {
+    const p = getState().study?.pronunciation;
+    if (!p) return;
+    const nextAvailable = Boolean(available);
+    invalidateCompare(p);
+    if (!nextAvailable) {
+      stopActiveMicrophone({ discard: true });
+      if (p.recordingState === "recording" || p.recordingState === "requesting_mic") {
+        p.recordingState = idleOrRecordedState(p);
+      }
+      p.microphoneAvailable = false;
+      p.microphoneFallbackReason =
+        p.microphoneFallbackReason ||
+        "Modo alternativo sin micrófono activo. Repite en voz alta y escribe tu transcripción para comparar.";
+      p.recordingError = "";
+    } else {
+      p.microphoneAvailable = true;
+      p.microphoneFallbackReason = "";
+      p.recordingError = "";
+    }
+    render();
+  }
+
+  function setPronunciationTranscript(text) {
+    const p = getState().study?.pronunciation;
+    if (!p) return;
+    p.spokenTranscript = String(text ?? "");
+    p.compareError = "";
+  }
+
+  function setPronunciationNotes(text) {
+    const p = getState().study?.pronunciation;
+    if (!p) return;
+    p.learnerNotes = String(text ?? "");
+  }
+
+  async function startPronunciationRecording() {
+    const state = getState();
+    const study = state.study;
+    const p = study?.pronunciation;
+    const cardId = study?.card?.card_id;
+    if (
+      !cardId ||
+      !p ||
+      !isPronunciationEligibleKind(study.card.kind) ||
+      !p.consentGranted ||
+      !p.microphoneAvailable ||
+      study.loading ||
+      p.deletingRecording ||
+      p.recordingState === "requesting_mic" ||
+      p.recordingState === "recording" ||
+      p.recordingState === "uploading"
+    ) {
+      return;
+    }
+
+    const mediaDevices = getMediaDevices();
+    const MediaRecorderCtor = getMediaRecorderCtor();
+    if (!mediaDevices?.getUserMedia || typeof MediaRecorderCtor !== "function") {
+      p.microphoneAvailable = false;
+      p.microphoneFallbackReason = classifyMicrophoneError({ name: "UnsupportedRecorderError" });
+      p.recordingError = p.microphoneFallbackReason;
+      render();
+      return;
+    }
+
+    const seq = getStudySeq();
+    const pronSeq = getPronunciationSeq();
+    const epoch = getDataModeEpoch();
+    activeRecordingSessionId += 1;
+    const sessionId = activeRecordingSessionId;
+    invalidateCompare(p);
+
+    p.recordingState = "requesting_mic";
+    p.recordingError = "";
+    p.microphoneFallbackReason = "";
+    p.compareError = "";
+    render();
+
+    let stream;
+    try {
+      stream = await mediaDevices.getUserMedia({ audio: true });
+    } catch (err) {
+      if (
+        sessionId !== activeRecordingSessionId ||
+        !isPronunciationStillCurrent(study, cardId, seq, pronSeq, epoch)
+      ) {
+        return;
+      }
+      p.recordingState = idleOrRecordedState(p);
+      p.microphoneAvailable = false;
+      p.microphoneFallbackReason = classifyMicrophoneError(err);
+      p.recordingError = p.microphoneFallbackReason;
+      render();
+      return;
+    }
+
+    if (
+      sessionId !== activeRecordingSessionId ||
+      !isPronunciationStillCurrent(study, cardId, seq, pronSeq, epoch) ||
+      !p.consentGranted ||
+      !p.microphoneAvailable
+    ) {
+      stopStreamTracks(stream);
+      return;
+    }
+
+    const preferredMime = pickSupportedRecordingMimeType(MediaRecorderCtor);
+    let recorder;
+    try {
+      recorder = preferredMime
+        ? new MediaRecorderCtor(stream, { mimeType: preferredMime })
+        : new MediaRecorderCtor(stream);
+    } catch {
+      stopStreamTracks(stream);
+      p.recordingState = idleOrRecordedState(p);
+      p.microphoneAvailable = false;
+      p.microphoneFallbackReason = classifyMicrophoneError({ name: "UnsupportedRecorderError" });
+      p.recordingError = p.microphoneFallbackReason;
+      render();
+      return;
+    }
+
+    activeMediaStream = stream;
+    activeRecorder = recorder;
+    activeRecordingChunks = [];
+
+    recorder.ondataavailable = (ev) => {
+      if (sessionId === activeRecordingSessionId && ev.data && ev.data.size > 0) {
+        activeRecordingChunks.push(ev.data);
+      }
+    };
+
+    recorder.onerror = () => {
+      stopStreamTracks(stream);
+      if (activeRecorder === recorder) {
+        activeRecorder = null;
+        activeMediaStream = null;
+        activeRecordingChunks = [];
+      }
+      if (
+        sessionId !== activeRecordingSessionId ||
+        !isPronunciationStillCurrent(study, cardId, seq, pronSeq, epoch)
+      ) {
+        return;
+      }
+      p.recordingState = idleOrRecordedState(p);
+      p.recordingError = "Error durante la grabación de audio. Puedes reintentar o usar el modo sin micrófono.";
+      render();
+    };
+
+    recorder.onstop = async () => {
+      stopStreamTracks(stream);
+      if (activeRecorder === recorder) {
+        activeRecorder = null;
+        activeMediaStream = null;
+      }
+      const chunks = activeRecordingChunks;
+      activeRecordingChunks = [];
+
+      if (
+        sessionId !== activeRecordingSessionId ||
+        !isPronunciationStillCurrent(study, cardId, seq, pronSeq, epoch) ||
+        !p.consentGranted ||
+        !p.microphoneAvailable
+      ) {
+        return;
+      }
+
+      const rawType = recorder.mimeType || preferredMime || chunks[0]?.type || "audio/webm";
+      const blob = new Blob(chunks, { type: rawType });
+      if (blob.size === 0) {
+        p.recordingState = idleOrRecordedState(p);
+        p.recordingError = "La grabación está vacía. Intenta hablar más cerca del micrófono.";
+        render();
+        return;
+      }
+
+      const mediaType = normalizeRecordingMimeType(blob.type || rawType);
+      if (!mediaType) {
+        p.recordingState = idleOrRecordedState(p);
+        p.recordingError =
+          "El formato de audio grabado no es compatible con el servidor. Usa el modo alternativo con transcripción.";
+        render();
+        return;
+      }
+
+      if (blob.size > PRONUNCIATION_MAX_RECORDING_BYTES) {
+        p.recordingState = idleOrRecordedState(p);
+        p.recordingError =
+          "La grabación supera el límite de 512 KiB. Graba una frase más breve o compara con transcripción.";
+        render();
+        return;
+      }
+
+      invalidateCompare(p);
+      if (p.recordingUrl) urlApi.revokeObjectURL(p.recordingUrl);
+      p.recordingUrl = urlApi.createObjectURL(blob);
+      p.compareResult = null;
+      p.compareError = "";
+
+      if (getState().demoMode) {
+        p.recordingMeta = {
+          media_type: mediaType,
+          size_bytes: blob.size,
+          expires_in_seconds: 3600,
+          uploaded: false,
+        };
+        p.recordingState = "recorded";
+        p.recordingError = "";
+        toast.show("Grabación lista en memoria (Datos demo).", { tone: "success" });
+        render();
+        return;
+      }
+
+      p.recordingState = "uploading";
+      p.recordingError = "";
+      render();
+
+      const res = await api.uploadPronunciationRecording(cardId, blob, mediaType);
+      if (
+        sessionId !== activeRecordingSessionId ||
+        !isPronunciationStillCurrent(study, cardId, seq, pronSeq, epoch)
+      ) {
+        return;
+      }
+
+      if (res.ok) {
+        p.recordingMeta = {
+          media_type: res.data?.media_type || mediaType,
+          size_bytes: res.data?.size_bytes ?? blob.size,
+          expires_in_seconds: res.data?.expires_in_seconds ?? 3600,
+          uploaded: true,
+        };
+        p.hasServerRecording = true;
+        p.recordingState = "recorded";
+        p.recordingError = "";
+        toast.show("Grabación guardada en memoria local (expira en 1 h).", { tone: "success" });
+      } else {
+        p.recordingMeta = {
+          media_type: mediaType,
+          size_bytes: blob.size,
+          expires_in_seconds: 0,
+          uploaded: false,
+        };
+        p.recordingState = "recorded";
+        p.recordingError = res.error;
+      }
+      render();
+    };
+
+    try {
+      recorder.start();
+    } catch {
+      stopActiveMicrophone({ discard: true });
+      p.recordingState = idleOrRecordedState(p);
+      p.recordingError = "No se pudo iniciar la grabación. Puedes usar el modo alternativo sin micrófono.";
+      render();
+      return;
+    }
+
+    p.recordingState = "recording";
+    p.microphoneAvailable = true;
+    render();
+  }
+
+  function stopPronunciationRecording() {
+    const p = getState().study?.pronunciation;
+    if (!p || p.recordingState !== "recording" || !activeRecorder) return;
+    invalidateCompare(p);
+    if (activeRecorder.state !== "inactive") {
+      try {
+        activeRecorder.stop();
+      } catch {
+        stopActiveMicrophone({ discard: true });
+        p.recordingState = idleOrRecordedState(p);
+        render();
+      }
+    }
+  }
+
+  async function deletePronunciationRecording() {
+    const state = getState();
+    const study = state.study;
+    const p = study?.pronunciation;
+    const cardId = study?.card?.card_id;
+    if (!cardId || !p || p.deletingRecording) return;
+
+    stopActiveMicrophone({ discard: true });
+    invalidateCompare(p);
+    const deletePronSeq = bumpPronunciationSeq();
+    const seq = getStudySeq();
+    const epoch = getDataModeEpoch();
+    p.refAudioLoading = false;
+
+    const hadServerClip = Boolean(p.hasServerRecording || p.recordingMeta?.uploaded);
+
+    if (state.demoMode || !hadServerClip) {
+      if (p.recordingUrl) {
+        urlApi.revokeObjectURL(p.recordingUrl);
+        p.recordingUrl = "";
+      }
+      p.recordingMeta = null;
+      p.hasServerRecording = false;
+      p.recordingState = "idle";
+      p.recordingError = "";
+      p.compareResult = null;
+      p.compareError = "";
+      toast.show("Grabación eliminada.");
+      render();
+      return;
+    }
+
+    p.deletingRecording = true;
+    p.recordingError = "";
+    render();
+
+    const res = await api.deletePronunciationRecording(cardId);
+    if (!isPronunciationStillCurrent(study, cardId, seq, deletePronSeq, epoch)) {
+      return;
+    }
+    p.deletingRecording = false;
+    if (res.ok || res.status === 404) {
+      if (p.recordingUrl) {
+        urlApi.revokeObjectURL(p.recordingUrl);
+        p.recordingUrl = "";
+      }
+      p.recordingMeta = null;
+      p.hasServerRecording = false;
+      p.recordingState = "idle";
+      p.recordingError = "";
+      p.compareResult = null;
+      p.compareError = "";
+      toast.show("Grabación eliminada de la memoria local.", { tone: "success" });
+    } else {
+      p.hasServerRecording = true;
+      p.recordingState = "recorded";
+      p.recordingError = res.error;
+      toast.show(res.error, { tone: "error" });
+    }
+    render();
+  }
+
+  async function comparePronunciation() {
+    const state = getState();
+    const study = state.study;
+    const p = study?.pronunciation;
+    const card = study?.card;
+    if (
+      !card ||
+      !p ||
+      p.comparing ||
+      study.loading ||
+      p.deletingRecording ||
+      p.recordingState === "recording" ||
+      p.recordingState === "uploading"
+    ) {
+      return;
+    }
+    if (!isPronunciationEligibleKind(card.kind)) return;
+
+    const spokenTranscript = p.spokenTranscript.trim() || null;
+    const learnerNotes = p.learnerNotes.trim() || null;
+    const microphoneAvailable = Boolean(p.microphoneAvailable);
+
+    if (state.demoMode) {
+      const full = state.demoData?.cards?.find((c) => c.id === card.card_id);
+      const demoRes = buildDemoPronunciationCompare({
+        card,
+        referenceText: full?.back || study.reveal?.back || "",
+        explanation: full?.explanation || study.reveal?.explanation || null,
+        hasRecording: Boolean(p.recordingUrl || p.hasServerRecording),
+        microphoneAvailable,
+        spokenTranscript: spokenTranscript || "",
+        learnerNotes: learnerNotes || "",
+      });
+      if (!demoRes.ok) {
+        p.compareError = demoRes.error;
+      } else {
+        p.compareError = "";
+        p.compareResult = demoRes.data;
+      }
+      render();
+      return;
+    }
+
+    const seq = getStudySeq();
+    const pronSeq = getPronunciationSeq();
+    const epoch = getDataModeEpoch();
+    const cardId = card.card_id;
+    compareRequestSeq += 1;
+    const compareSeq = compareRequestSeq;
+
+    p.comparing = true;
+    p.compareError = "";
+    render();
+
+    const res = await api.comparePronunciation(cardId, {
+      microphone_available: microphoneAvailable,
+      spoken_transcript: spokenTranscript,
+      learner_notes: learnerNotes,
+    });
+    if (
+      compareSeq !== compareRequestSeq ||
+      !isPronunciationStillCurrent(study, cardId, seq, pronSeq, epoch)
+    ) {
+      return;
+    }
+    p.comparing = false;
+    if (res.ok && res.data) {
+      p.compareResult = res.data;
+      p.compareError = "";
+    } else {
+      p.compareError = res.error;
+    }
+    render();
+  }
+
+  return {
+    stopActiveMicrophone,
+    clearStudyPronunciation,
+    isPronunciationStillCurrent,
+    restorePronunciationRecording,
+    togglePronunciationPanel,
+    loadPronunciationAudio,
+    setPronunciationConsent,
+    setPronunciationMicrophoneMode,
+    setPronunciationTranscript,
+    setPronunciationNotes,
+    startPronunciationRecording,
+    stopPronunciationRecording,
+    deletePronunciationRecording,
+    comparePronunciation,
   };
 }

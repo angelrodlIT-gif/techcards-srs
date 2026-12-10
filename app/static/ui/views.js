@@ -300,7 +300,7 @@ function renderPronunciationPanel({ card, study, actions }) {
   const isRecording = p.recordingState === "recording";
   const isRequestingMic = p.recordingState === "requesting_mic";
   const isUploading = p.recordingState === "uploading";
-  const hasRecording = Boolean(p.recordingUrl || p.recordingMeta);
+  const hasRecording = Boolean(p.recordingUrl || p.recordingMeta || p.hasServerRecording);
 
   let recordingStatusText = "";
   if (isRequestingMic) {
@@ -346,7 +346,38 @@ function renderPronunciationPanel({ card, study, actions }) {
   );
 
   if (!p.expanded) {
-    return h("section", { className: "pron-panel", "aria-label": "Práctica de pronunciación y shadowing" }, toggleBtn);
+    const collapsedActiveBar =
+      isRecording || isRequestingMic
+        ? h(
+            "div",
+            { className: "pron-collapsed-active-bar" },
+            h("span", {
+              className: `pron-status-line ${isRecording ? "is-recording" : ""}`,
+              "aria-live": "polite",
+              textContent: isRecording
+                ? "Grabando intento…"
+                : "Solicitando permiso de micrófono…",
+            }),
+            isRecording
+              ? h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "btn btn-danger btn-sm",
+                    onClick: actions.stopPronunciationRecording,
+                  },
+                  createIcon("stop", 14),
+                  "Detener grabación"
+                )
+              : null
+          )
+        : null;
+    return h(
+      "section",
+      { className: "pron-panel", "aria-label": "Práctica de pronunciación y shadowing" },
+      toggleBtn,
+      collapsedActiveBar
+    );
   }
 
   const stepsRow = h(
@@ -656,7 +687,7 @@ function renderPronunciationPanel({ card, study, actions }) {
         {
           type: "submit",
           className: "btn btn-secondary btn-sm",
-          disabled: p.comparing || isRecording || isUploading,
+          disabled: p.comparing || isRecording || isUploading || p.deletingRecording,
         },
         createIcon("check", 14),
         p.comparing ? "Comparando…" : "Comparar pronunciación"
