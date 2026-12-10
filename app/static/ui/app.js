@@ -2058,4 +2058,10 @@ window.addEventListener("pagehide", () => {
   pronunciation.cleanup();
 });
 
+window.addEventListener("pageshow", (event) => {
+  if (state.view === "study" && state.study.card) {
+    pronunciation.handlePageShow(event);
+  }
+});
+
 init();

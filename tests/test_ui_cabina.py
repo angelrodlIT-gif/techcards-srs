@@ -304,6 +304,7 @@ def test_ui_pronunciation_wiring_and_node_tests(client):
         "deletePronunciationRecording",
         "enterPronunciationFallback",
         "comparePronunciation",
+        "handlePageShow",
     ):
         assert snippet in app_js
 

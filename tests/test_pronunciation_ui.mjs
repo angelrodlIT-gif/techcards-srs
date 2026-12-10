@@ -615,3 +615,107 @@ test("demo mode compare focuses on intelligibility with zero unsupported acousti
   assert.match(result.intelligibility_focus, /content words/i);
   assert.match(result.evaluation_disclaimer, /self-review/i);
 });
+
+test("clicking Delete while take B is uploading prevents a late upload 201 from resurrecting the deleted clip", async () => {
+  const uploadDef = deferred();
+  const deleteDef = deferred();
+  const h = createHarness({
+    api: {
+      getPronunciationRecording: async () => ({
+        ok: true,
+        status: 200,
+        blob: new Blob([new Uint8Array([1, 2])], { type: "audio/webm" }),
+        mediaType: "audio/webm",
+        sizeBytes: 2,
+        error: "",
+      }),
+      uploadPronunciationRecording: () => uploadDef.promise,
+      deletePronunciationRecording: () => deleteDef.promise,
+    },
+  });
+
+  // Load card with take A already saved on server
+  h.load();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.study.pronunciation.hasServerRecording, true);
+  const takeAUrl = h.study.pronunciation.savedClipUrl;
+  assert.ok(takeAUrl);
+
+  // Record take B and stop -> upload B is now in-flight
+  h.controller.setRecordingConsent(true);
+  await h.controller.startRecording();
+  h.recorderInstances[0].emitChunk(new Uint8Array([9, 9, 9, 9]));
+  h.controller.stopRecording();
+  assert.equal(h.study.pronunciation.captureState, "uploading");
+
+  // Click Delete while B is still uploading; server deletes B and DELETE 204 returns first
+  const deletePromise = h.controller.deleteRecording();
+  deleteDef.resolve({ ok: true, status: 204, data: null, error: "" });
+  await deletePromise;
+
+  assert.equal(h.study.pronunciation.hasServerRecording, false);
+  assert.equal(h.study.pronunciation.savedClipUrl, "");
+  assert.equal(h.study.pronunciation.restoreState, "empty");
+
+  // Late upload 201 for take B arrives AFTER delete completed -> MUST NOT resurrect take B
+  uploadDef.resolve({
+    ok: true,
+    status: 201,
+    data: { card_id: "42", media_type: "audio/webm", size_bytes: 4, expires_in_seconds: 3600 },
+    error: "",
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.equal(h.study.pronunciation.hasServerRecording, false);
+  assert.equal(h.study.pronunciation.savedClipUrl, "");
+  assert.equal(h.study.pronunciation.savedClipMeta, null);
+  assert.equal(h.study.pronunciation.restoreState, "empty");
+  assert.equal(h.study.pronunciation.captureState, "idle");
+});
+
+test("returning via bfcache (pageshow after pagehide cleanup) restores pronunciation controls and reloads saved server clip", async () => {
+  let getCalls = 0;
+  const h = createHarness({
+    api: {
+      getPronunciationRecording: async () => {
+        getCalls += 1;
+        return {
+          ok: true,
+          status: 200,
+          blob: new Blob([new Uint8Array([5, 6, 7])], { type: "audio/webm" }),
+          mediaType: "audio/webm",
+          sizeBytes: 3,
+          error: "",
+        };
+      },
+    },
+  });
+
+  h.load();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(getCalls, 1);
+  assert.equal(h.study.pronunciation.eligible, true);
+  assert.equal(h.study.pronunciation.hasServerRecording, true);
+  const firstUrl = h.study.pronunciation.savedClipUrl;
+  assert.ok(firstUrl);
+
+  // Navigating away fires pagehide -> cleanup() revokes URL and resets pronunciation state
+  h.controller.cleanup();
+  assert.equal(h.study.pronunciation.eligible, false);
+  assert.equal(h.study.pronunciation.savedClipUrl, "");
+  assert.ok(h.revokedUrls.includes(firstUrl));
+
+  // Returning via browser back-forward cache fires pageshow (persisted: true)
+  h.controller.handlePageShow({ persisted: true });
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.equal(getCalls, 2);
+  assert.equal(h.study.pronunciation.eligible, true);
+  assert.equal(h.study.pronunciation.cardId, "42");
+  assert.equal(h.study.pronunciation.hasServerRecording, true);
+  assert.ok(h.study.pronunciation.savedClipUrl);
+  assert.notEqual(h.study.pronunciation.savedClipUrl, firstUrl);
+  assert.equal(getPronunciationUiFlags(h.study.pronunciation).canCompare, true);
+  assert.equal(getPronunciationUiFlags(h.study.pronunciation).canDeleteSavedClip, true);
+});
+

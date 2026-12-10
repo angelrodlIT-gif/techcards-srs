@@ -217,6 +217,7 @@ export function createPronunciationController(deps) {
   let restoreSeq = 0;
   let refAudioSeq = 0;
   let captureSessionId = 0;
+  let clipGeneration = 0;
   let compareSeq = 0;
 
   let activeStream = null;
@@ -348,6 +349,7 @@ export function createPronunciationController(deps) {
     restoreSeq += 1;
     refAudioSeq += 1;
     captureSessionId += 1;
+    clipGeneration += 1;
     compareSeq += 1;
 
     detachRecorderAndStream();
@@ -370,6 +372,7 @@ export function createPronunciationController(deps) {
     restoreSeq += 1;
     refAudioSeq += 1;
     captureSessionId += 1;
+    clipGeneration += 1;
     compareSeq += 1;
 
     detachRecorderAndStream();
@@ -377,6 +380,20 @@ export function createPronunciationController(deps) {
     if (study.pronunciation) {
       clearObjectUrls(study.pronunciation);
       study.pronunciation = createInitialPronunciationState(null);
+    }
+  }
+
+  function handlePageShow(event) {
+    const study = getStudy();
+    if (!study.card || !isPronunciationEligible(study.card)) return;
+    const p = study.pronunciation;
+    const needsRestore =
+      Boolean(event?.persisted) ||
+      !p ||
+      !p.eligible ||
+      p.cardId !== String(study.card.card_id);
+    if (needsRestore) {
+      loadCard(study.card);
     }
   }
 
@@ -486,13 +503,16 @@ export function createPronunciationController(deps) {
     }
 
     const mediaType = normalizeAudioMediaType(mimeType || blob.type);
+    const uploadGen = clipGeneration;
     p.captureState = "uploading";
     p.captureError = "";
     invalidateCompare({ clearResult: true });
     render();
 
     if (isDemoMode()) {
-      if (epoch !== cardEpoch || sessionId !== captureSessionId) return;
+      if (epoch !== cardEpoch || sessionId !== captureSessionId || uploadGen !== clipGeneration) {
+        return;
+      }
       restoreSeq += 1;
       if (p.savedClipUrl) revokeUrlSafely(p.savedClipUrl);
       p.savedClipUrl = createObjectURL(blob);
@@ -510,6 +530,15 @@ export function createPronunciationController(deps) {
     if (epoch !== cardEpoch || sessionId !== captureSessionId || isDemoMode()) return;
 
     const current = getState();
+    if (uploadGen !== clipGeneration) {
+      // A delete was initiated while this upload was in-flight; never resurrect the deleted clip.
+      if (current.captureState === "uploading") {
+        current.captureState = "idle";
+        render();
+      }
+      return;
+    }
+
     current.captureState = "idle";
     if (!res.ok) {
       // Preserve any previously saved server clip (take A) if replacement upload fails!
@@ -683,6 +712,12 @@ export function createPronunciationController(deps) {
     const epoch = cardEpoch;
     const cardId = String(study.card.card_id);
 
+    // Invalidate any in-flight upload response so a late POST 201 cannot resurrect a deleted clip.
+    clipGeneration += 1;
+    if (p.captureState === "uploading") {
+      p.captureState = "idle";
+    }
+
     // Do NOT clear savedClipUrl / hasServerRecording / savedClipMeta before DELETE completes!
     p.deleting = true;
     p.deleteError = "";
@@ -810,6 +845,7 @@ export function createPronunciationController(deps) {
   return {
     loadCard,
     cleanup,
+    handlePageShow,
     togglePanel,
     loadReferenceAudio,
     setRecordingConsent,
