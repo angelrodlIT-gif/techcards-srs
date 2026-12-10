@@ -1767,6 +1767,180 @@ select {
   justify-content: flex-end;
 }
 
+/* Pronunciation & Shadowing Practice Panel */
+.pron-panel {
+  margin-top: 8px;
+  padding-top: 18px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.pron-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.pron-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.pron-step-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  font-size: 0.75rem;
+  color: var(--fg-secondary);
+}
+
+.pron-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+}
+
+.pron-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.pron-rate-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pron-consent-label {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 0.8125rem;
+  color: var(--fg-secondary);
+  line-height: 1.45;
+  cursor: pointer;
+}
+
+.pron-consent-label input[type="checkbox"] {
+  margin-top: 3px;
+  flex-shrink: 0;
+}
+
+.pron-rec-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--danger-surface);
+  border: 1px solid var(--danger-border);
+  color: var(--danger-text);
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.pron-fallback-banner {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--warning-surface);
+  border: 1px solid var(--warning-border);
+  color: var(--fg);
+  font-size: 0.8125rem;
+  line-height: 1.45;
+}
+
+.pron-clip-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.pron-clip-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.pron-textarea {
+  min-height: 60px;
+}
+
+.pron-feedback {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 4px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+}
+
+.pron-feedback-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.pron-focus-text {
+  font-size: 0.875rem;
+  font-weight: 500;
+  color: var(--fg);
+}
+
+.pron-notes-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.84375rem;
+  color: var(--fg-secondary);
+  line-height: 1.45;
+}
+
+.pron-term-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pron-chip-match {
+  background: var(--success-surface);
+  border-color: var(--success-border);
+  color: var(--success-text);
+}
+
+.pron-chip-miss {
+  background: var(--warning-surface);
+  border-color: var(--warning-border);
+  color: var(--warning-text);
+}
+
+.pron-disclaimer {
+  margin: 0;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
 /* Grade Dock (0-5) */
 .grade-dock {
   width: min(760px, 100%);

@@ -275,6 +275,138 @@ export const api = {
     }
   },
 
+  // Pronunciation & shadowing
+  async pronunciationAudio(cardId, { signal } = {}) {
+    try {
+      const res = await fetch(`/study/${encodeURIComponent(cardId)}/pronunciation/audio`, {
+        method: "POST",
+        headers: { "polly-opt-in": "true" },
+        signal,
+      });
+      if (!res.ok) {
+        const raw = await res.text();
+        let data = null;
+        try {
+          data = raw ? parseJsonPreservingIds(raw) : null;
+        } catch {
+          data = { detail: raw };
+        }
+        return { ok: false, status: res.status, blob: null, error: formatApiError(res.status, data) };
+      }
+      const blob = await res.blob();
+      return { ok: true, status: 200, blob, error: "" };
+    } catch (err) {
+      if (err?.name === "AbortError") {
+        return { ok: false, status: -1, blob: null, error: "Solicitud cancelada", aborted: true };
+      }
+      return { ok: false, status: 0, blob: null, error: formatApiError(0, null) };
+    }
+  },
+  async uploadPronunciationRecording(cardId, blob, { consent = true, mediaType = "", signal } = {}) {
+    const normalizedType = (mediaType || blob?.type || "audio/webm").split(";", 1)[0].trim().toLowerCase();
+    const headers = { "Content-Type": normalizedType };
+    if (consent) {
+      headers["recording-consent"] = "true";
+    }
+    try {
+      const res = await fetch(`/study/${encodeURIComponent(cardId)}/pronunciation/recording`, {
+        method: "POST",
+        headers,
+        body: blob,
+        signal,
+      });
+      const raw = await res.text();
+      let data = null;
+      if (raw) {
+        try {
+          data = parseJsonPreservingIds(raw);
+        } catch {
+          data = { detail: raw };
+        }
+      }
+      return {
+        ok: res.ok,
+        status: res.status,
+        data,
+        error: res.ok ? "" : formatApiError(res.status, data),
+      };
+    } catch (err) {
+      if (err?.name === "AbortError") {
+        return { ok: false, status: -1, data: null, error: "Solicitud cancelada", aborted: true };
+      }
+      return { ok: false, status: 0, data: null, error: formatApiError(0, null) };
+    }
+  },
+  async getPronunciationRecording(cardId, { signal } = {}) {
+    try {
+      const res = await fetch(`/study/${encodeURIComponent(cardId)}/pronunciation/recording`, {
+        method: "GET",
+        signal,
+      });
+      if (!res.ok) {
+        const raw = await res.text();
+        let data = null;
+        try {
+          data = raw ? parseJsonPreservingIds(raw) : null;
+        } catch {
+          data = { detail: raw };
+        }
+        return {
+          ok: false,
+          status: res.status,
+          blob: null,
+          mediaType: "",
+          sizeBytes: 0,
+          error: formatApiError(res.status, data),
+        };
+      }
+      const blob = await res.blob();
+      const mediaType = (res.headers.get("content-type") || blob.type || "audio/webm")
+        .split(";", 1)[0]
+        .trim()
+        .toLowerCase();
+      return {
+        ok: true,
+        status: res.status,
+        blob,
+        mediaType,
+        sizeBytes: blob.size,
+        error: "",
+      };
+    } catch (err) {
+      if (err?.name === "AbortError") {
+        return {
+          ok: false,
+          status: -1,
+          blob: null,
+          mediaType: "",
+          sizeBytes: 0,
+          error: "Solicitud cancelada",
+          aborted: true,
+        };
+      }
+      return {
+        ok: false,
+        status: 0,
+        blob: null,
+        mediaType: "",
+        sizeBytes: 0,
+        error: formatApiError(0, null),
+      };
+    }
+  },
+  deletePronunciationRecording: (cardId, { signal } = {}) =>
+    apiRequest(`/study/${encodeURIComponent(cardId)}/pronunciation/recording`, {
+      method: "DELETE",
+      signal,
+    }),
+  comparePronunciation: (cardId, payload, { signal } = {}) =>
+    apiRequest(`/study/${encodeURIComponent(cardId)}/pronunciation/compare`, {
+      method: "POST",
+      body: payload,
+      signal,
+    }),
+
   // Templates
   listTemplates: (signal) => apiRequest("/templates", { signal }),
   createCardFromTemplate: (templateId, deckId) =>

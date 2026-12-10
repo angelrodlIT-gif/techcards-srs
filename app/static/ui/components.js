@@ -150,6 +150,23 @@ const ICON_PATHS = {
     ["path", { d: "M15 3h6v6" }],
     ["path", { d: "M10 14L21 3" }],
   ],
+  mic: [
+    ["rect", { x: 9, y: 2, width: 6, height: 12, rx: 3 }],
+    ["path", { d: "M5 10v1a7 7 0 0 0 14 0v-1" }],
+    ["path", { d: "M12 18v4" }],
+    ["path", { d: "M8 22h8" }],
+  ],
+  "mic-off": [
+    ["path", { d: "M2 2l20 20" }],
+    ["path", { d: "M9 9v2a3 3 0 0 0 5.12 2.12" }],
+    ["path", { d: "M15 9.34V5a3 3 0 0 0-5.68-1.33" }],
+    ["path", { d: "M5 10v1a7 7 0 0 0 11.95 4.95" }],
+    ["path", { d: "M12 18v4" }],
+    ["path", { d: "M8 22h8" }],
+  ],
+  square: [
+    ["rect", { x: 6, y: 6, width: 12, height: 12, rx: 2 }],
+  ],
 };
 
 export function createIcon(name, size = 16) {
