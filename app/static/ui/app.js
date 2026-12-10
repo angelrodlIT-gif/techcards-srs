@@ -21,6 +21,7 @@ import {
   pluralize,
   toCancunDateKey,
 } from "./format.js";
+import { createPronunciationController } from "./pronunciation.js";
 import {
   buildApproveErrorModalContent,
   buildApproveSourceModalContent,
@@ -119,8 +120,22 @@ const state = {
     audioLoading: false,
     audioUrl: "",
     audioError: "",
+    pronunciation: null,
   },
 };
+
+const pronunciation = createPronunciationController({
+  api,
+  onChange: () => {
+    state.study.pronunciation = pronunciation.getState();
+    if (state.view === "study") {
+      render();
+    }
+  },
+  isDemoMode: () => state.demoMode,
+  getDemoCard: (cardId) => state.demoData?.cards?.find((c) => c.id === cardId) || null,
+});
+state.study.pronunciation = pronunciation.getState();
 
 /* ==========================================================================
    DOM References & Core UI Services
@@ -346,6 +361,8 @@ function loadDemoDataset(variant = "demo") {
   studyRequestSeq += 1;
   modal.close({ immediate: true });
   clearStudyAudio();
+  pronunciation.resetForModeChange();
+  state.study.pronunciation = pronunciation.getState();
 
   state.demoMode = true;
   state.demoVariant = variant;
@@ -596,6 +613,8 @@ function clearStudyAudio() {
   }
   state.study.audioError = "";
   state.study.audioLoading = false;
+  pronunciation.deactivateView();
+  state.study.pronunciation = pronunciation.getState();
 }
 
 async function loadNextStudyCard() {
@@ -639,6 +658,8 @@ async function loadNextStudyCard() {
         }
       : null;
     study.loading = false;
+    pronunciation.activateCard(study.card);
+    study.pronunciation = pronunciation.getState();
     render();
     return;
   }
@@ -659,6 +680,8 @@ async function loadNextStudyCard() {
     study.card = null;
     study.error = res.error;
   }
+  pronunciation.activateCard(study.card);
+  study.pronunciation = pronunciation.getState();
   render();
 }
 
@@ -890,6 +913,7 @@ const actions = {
       studyRequestSeq += 1;
       modal.close({ immediate: true });
       clearStudyAudio();
+      pronunciation.resetForModeChange();
       state.demoMode = false;
       state.demoData = null;
       state.loadingInitial = true;
@@ -934,6 +958,7 @@ const actions = {
         audioLoading: false,
         audioUrl: "",
         audioError: "",
+        pronunciation: pronunciation.getState(),
       };
       syncUrlDemoParam("");
       render();
@@ -949,6 +974,7 @@ const actions = {
   },
 
   async startStudy(deckId, { keepFilters = false } = {}) {
+    clearStudyAudio();
     const resolvedDeckId = deckId || state.decks[0]?.id || "";
     state.view = "study";
     state.selectedDeckId = resolvedDeckId;
@@ -967,6 +993,7 @@ const actions = {
       audioLoading: false,
       audioUrl: "",
       audioError: "",
+      pronunciation: pronunciation.getState(),
     };
     render();
     await loadNextStudyCard();
@@ -1053,6 +1080,29 @@ const actions = {
     }
     render();
   },
+
+  // Pronunciation & shadowing practice actions
+  setPronunciationWorkflowStep: (step) => pronunciation.setWorkflowStep(step),
+  markPronunciationShadowPass: () => pronunciation.markShadowPass(),
+  loadPronunciationReferenceAudio: () => pronunciation.loadReferenceAudio(),
+  setPronunciationConsent: (granted) => pronunciation.setConsent(granted),
+  setPronunciationTranscript: (text, opts) => {
+    pronunciation.setSpokenTranscript(text, opts);
+    state.study.pronunciation = pronunciation.getState();
+  },
+  setPronunciationLearnerNotes: (text, opts) => {
+    pronunciation.setLearnerNotes(text, opts);
+    state.study.pronunciation = pronunciation.getState();
+  },
+  startPronunciationRecording: () => pronunciation.startRecording(),
+  stopPronunciationRecording: () => pronunciation.stopRecording(),
+  cancelPronunciationRecording: () => pronunciation.cancelRecording(),
+  deletePronunciationRecording: () => pronunciation.deleteRecording(),
+  retryPronunciationRestore: () => pronunciation.restoreRecording(),
+  enablePronunciationFallback: (reason) => pronunciation.enableFallbackMode(reason),
+  retryPronunciationMicrophone: () => pronunciation.retryMicrophoneMode(),
+  comparePronunciation: () => pronunciation.compare(),
+  getPronunciationState: () => pronunciation.getState(),
 
   async gradeStudyCard(quality) {
     const study = state.study;
@@ -1291,6 +1341,7 @@ const actions = {
             toast.show(res.error, { tone: "error" });
             return;
           }
+          pronunciation.invalidateCard(cardId);
           toast.show("Tarjeta eliminada.", { tone: "success" });
           await refreshDeckStats(state.decks);
           if (openedEpoch !== dataModeEpoch) return;
@@ -1329,6 +1380,7 @@ const actions = {
             toast.show(res.error, { tone: "error" });
             return;
           }
+          pronunciation.invalidateCard(card.id);
           toast.show("Tarjeta actualizada.", { tone: "success" });
           await refreshDeckStats(state.decks);
           if (openedEpoch !== dataModeEpoch) return;
@@ -1993,5 +2045,13 @@ function init() {
   render();
   refreshAll();
 }
+
+window.addEventListener("pagehide", () => {
+  pronunciation.handlePageHide();
+});
+
+window.addEventListener("pageshow", (e) => {
+  pronunciation.handlePageShow({ persisted: Boolean(e.persisted) });
+});
 
 init();
