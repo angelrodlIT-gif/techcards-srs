@@ -810,3 +810,317 @@ test("rejects recordings over 512 KiB without calling upload API", async () => {
   assert.equal(uploadCalled, false);
   assert.ok(ctrl.getState().captureError.includes("512 KiB"));
 });
+
+test("#22 consent withdrawal during pending getUserMedia cancels mic request, releases tracks, and prevents upload", async () => {
+  const urls = createFakeUrlRegistry();
+  const media = createFakeMediaHarness({ chunkText: "unconsented-take" });
+  let uploadCalled = false;
+
+  const api = {
+    getPronunciationRecording: async () => ({
+      ok: false,
+      status: 404,
+      blob: null,
+      mediaType: "",
+      error: "Not found",
+    }),
+    uploadPronunciationRecording: async () => {
+      uploadCalled = true;
+      return { ok: true, status: 201, data: null, error: "" };
+    },
+  };
+
+  const ctrl = createPronunciationController({
+    api,
+    getMediaDevices: () => media.getMediaDevices(),
+    getMediaRecorderCtor: () => media.FakeMediaRecorder,
+    createObjectUrl: urls.createObjectUrl,
+    revokeObjectUrl: urls.revokeObjectUrl,
+  });
+
+  ctrl.activateCard(makeCard());
+  await new Promise((r) => setTimeout(r, 0));
+
+  ctrl.setConsent(true);
+  const micPromise = ctrl.startRecording();
+  assert.equal(ctrl.getState().captureState, "requesting_mic");
+
+  // Withdraw consent while getUserMedia is still pending
+  ctrl.setConsent(false);
+  assert.equal(ctrl.getState().consentGranted, false);
+  assert.equal(ctrl.getState().captureState, "idle");
+  assert.equal(ctrl.getState().canRecord, false);
+
+  // Late getUserMedia resolution must immediately release tracks and stay out of recording
+  const stream = media.makeStream();
+  media.streamRequests[0].req.resolve(stream);
+  await micPromise;
+
+  assert.equal(stream.isStopped(), true);
+  assert.equal(media.recorders.length, 0);
+  assert.equal(ctrl.getState().captureState, "idle");
+  assert.equal(ctrl.getState().consentGranted, false);
+
+  // Stopping cannot upload anything
+  await ctrl.stopRecording();
+  assert.equal(uploadCalled, false);
+  assert.equal(ctrl.getState().hasServerRecording, false);
+});
+
+test("#22 consent withdrawal while actively recording stops tracks and prevents upload", async () => {
+  const urls = createFakeUrlRegistry();
+  const media = createFakeMediaHarness({ chunkText: "aborted-take" });
+  let uploadCalled = false;
+
+  const api = {
+    getPronunciationRecording: async () => ({
+      ok: false,
+      status: 404,
+      blob: null,
+      mediaType: "",
+      error: "Not found",
+    }),
+    uploadPronunciationRecording: async () => {
+      uploadCalled = true;
+      return { ok: true, status: 201, data: null, error: "" };
+    },
+  };
+
+  const ctrl = createPronunciationController({
+    api,
+    getMediaDevices: () => media.getMediaDevices(),
+    getMediaRecorderCtor: () => media.FakeMediaRecorder,
+    createObjectUrl: urls.createObjectUrl,
+    revokeObjectUrl: urls.revokeObjectUrl,
+  });
+
+  ctrl.activateCard(makeCard());
+  await new Promise((r) => setTimeout(r, 0));
+
+  ctrl.setConsent(true);
+  const micPromise = ctrl.startRecording();
+  const stream = media.makeStream();
+  media.streamRequests[0].req.resolve(stream);
+  await micPromise;
+  assert.equal(ctrl.getState().captureState, "recording");
+
+  // Withdraw consent mid-recording
+  ctrl.setConsent(false);
+  assert.equal(ctrl.getState().captureState, "idle");
+  assert.equal(stream.isStopped(), true);
+  assert.equal(uploadCalled, false);
+  assert.equal(ctrl.getState().hasServerRecording, false);
+});
+
+test("#138 POST 201 settling after DELETE 204 reconciles against server ground truth (take B saved)", async () => {
+  const urls = createFakeUrlRegistry();
+  const media = createFakeMediaHarness({ chunkText: "take-B" });
+  const uploadDef = deferred();
+  const deleteDef = deferred();
+  let serverClip = "take-A";
+  let getCount = 0;
+
+  const api = {
+    async getPronunciationRecording() {
+      getCount += 1;
+      if (!serverClip) {
+        return { ok: false, status: 404, blob: null, mediaType: "", error: "Not found" };
+      }
+      return {
+        ok: true,
+        status: 200,
+        blob: makeBlob(serverClip),
+        mediaType: "audio/webm",
+        error: "",
+      };
+    },
+    uploadPronunciationRecording: () => uploadDef.promise,
+    deletePronunciationRecording: () => deleteDef.promise,
+  };
+
+  const ctrl = createPronunciationController({
+    api,
+    getMediaDevices: () => media.getMediaDevices(() => Promise.resolve(media.makeStream())),
+    getMediaRecorderCtor: () => media.FakeMediaRecorder,
+    createObjectUrl: urls.createObjectUrl,
+    revokeObjectUrl: urls.revokeObjectUrl,
+  });
+
+  ctrl.activateCard(makeCard());
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(getCount, 1);
+  assert.equal(await urls.active.get(ctrl.getState().serverAudioUrl).text(), "take-A");
+
+  // Replacement POST B starts first
+  ctrl.setConsent(true);
+  await ctrl.startRecording();
+  const stopPromise = ctrl.stopRecording();
+  assert.equal(ctrl.getState().uploading, true);
+
+  // DELETE starts while POST B is still in-flight
+  const deletePromise = ctrl.deleteRecording();
+  assert.equal(ctrl.getState().deleting, true);
+
+  // Server processes DELETE first (removes take A -> 204)
+  serverClip = null;
+  deleteDef.resolve({ ok: true, status: 204, data: null, error: "" });
+  await deletePromise;
+  assert.equal(ctrl.getState().deleting, false);
+  assert.equal(ctrl.getState().uploading, true);
+
+  // Server then processes POST B (saves take B -> 201)
+  serverClip = "take-B";
+  uploadDef.resolve({
+    ok: true,
+    status: 201,
+    data: { card_id: "42", media_type: "audio/webm", size_bytes: 6, expires_in_seconds: 3600 },
+    error: "",
+  });
+  await stopPromise;
+
+  const finalState = ctrl.getState();
+  assert.equal(getCount, 2);
+  assert.equal(finalState.uploading, false);
+  assert.equal(finalState.deleting, false);
+  assert.equal(finalState.serverStatus, "saved");
+  assert.equal(finalState.hasServerRecording, true);
+  assert.ok(finalState.serverAudioUrl);
+  assert.equal(await urls.active.get(finalState.serverAudioUrl).text(), "take-B");
+  assert.equal(finalState.canDelete, true);
+});
+
+test("#138 POST 201 settling after DELETE 204 stays none when server confirms 404", async () => {
+  const urls = createFakeUrlRegistry();
+  const media = createFakeMediaHarness({ chunkText: "take-B" });
+  const uploadDef = deferred();
+  const deleteDef = deferred();
+  let serverClip = "take-A";
+  let getCount = 0;
+
+  const api = {
+    async getPronunciationRecording() {
+      getCount += 1;
+      if (!serverClip) {
+        return { ok: false, status: 404, blob: null, mediaType: "", error: "Not found" };
+      }
+      return {
+        ok: true,
+        status: 200,
+        blob: makeBlob(serverClip),
+        mediaType: "audio/webm",
+        error: "",
+      };
+    },
+    uploadPronunciationRecording: () => uploadDef.promise,
+    deletePronunciationRecording: () => deleteDef.promise,
+  };
+
+  const ctrl = createPronunciationController({
+    api,
+    getMediaDevices: () => media.getMediaDevices(() => Promise.resolve(media.makeStream())),
+    getMediaRecorderCtor: () => media.FakeMediaRecorder,
+    createObjectUrl: urls.createObjectUrl,
+    revokeObjectUrl: urls.revokeObjectUrl,
+  });
+
+  ctrl.activateCard(makeCard());
+  await new Promise((r) => setTimeout(r, 0));
+
+  ctrl.setConsent(true);
+  await ctrl.startRecording();
+  const stopPromise = ctrl.stopRecording();
+  const deletePromise = ctrl.deleteRecording();
+
+  // Server executed POST B then DELETE -> nothing remains on server
+  serverClip = null;
+  deleteDef.resolve({ ok: true, status: 204, data: null, error: "" });
+  await deletePromise;
+
+  uploadDef.resolve({
+    ok: true,
+    status: 201,
+    data: { card_id: "42", media_type: "audio/webm", size_bytes: 6, expires_in_seconds: 3600 },
+    error: "",
+  });
+  await stopPromise;
+
+  const finalState = ctrl.getState();
+  assert.equal(getCount, 2);
+  assert.equal(finalState.serverStatus, "none");
+  assert.equal(finalState.hasServerRecording, false);
+  assert.equal(finalState.serverAudioUrl, "");
+  assert.equal(finalState.canDelete, false);
+});
+
+test("#136 transient restore 503 after pagehide/pageshow enables Retry alongside Delete and recovers playback", async () => {
+  const urls = createFakeUrlRegistry();
+  let getAttempt = 0;
+
+  const api = {
+    async getPronunciationRecording() {
+      getAttempt += 1;
+      if (getAttempt === 2) {
+        return {
+          ok: false,
+          status: 503,
+          blob: null,
+          mediaType: "",
+          error: "Service temporarily unavailable (503)",
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        blob: makeBlob("take-A"),
+        mediaType: "audio/webm",
+        error: "",
+      };
+    },
+    async deletePronunciationRecording() {
+      return { ok: true, status: 204, data: null, error: "" };
+    },
+  };
+
+  const ctrl = createPronunciationController({
+    api,
+    createObjectUrl: urls.createObjectUrl,
+    revokeObjectUrl: urls.revokeObjectUrl,
+  });
+
+  ctrl.activateCard(makeCard());
+  await new Promise((r) => setTimeout(r, 0));
+  const initialUrl = ctrl.getState().serverAudioUrl;
+  assert.ok(initialUrl);
+  assert.equal(ctrl.getState().serverStatus, "saved");
+
+  // Browser navigation revokes serverAudioUrl
+  ctrl.handlePageHide();
+  assert.equal(urls.revoked.includes(initialUrl), true);
+  assert.equal(ctrl.getState().serverAudioUrl, "");
+
+  // Browser Back (bfcache pageshow) triggers restore GET which fails transiently with 503
+  ctrl.handlePageShow({ persisted: true });
+  await new Promise((r) => setTimeout(r, 0));
+
+  const failed = ctrl.getState();
+  assert.equal(getAttempt, 2);
+  assert.equal(failed.serverStatus, "error");
+  assert.equal(failed.serverAudioUrl, "");
+  assert.equal(failed.hasServerRecording, false);
+  assert.ok(failed.serverError.includes("503"));
+  assert.equal(failed.canRetryRestore, true);
+  assert.equal(failed.canDelete, true);
+
+  // Clicking Retry restores the clip with a fresh playable URL
+  await ctrl.restoreRecording();
+  const recovered = ctrl.getState();
+  assert.equal(getAttempt, 3);
+  assert.equal(recovered.serverStatus, "saved");
+  assert.equal(recovered.hasServerRecording, true);
+  assert.ok(recovered.serverAudioUrl);
+  assert.notEqual(recovered.serverAudioUrl, initialUrl);
+  assert.equal(await urls.active.get(recovered.serverAudioUrl).text(), "take-A");
+  assert.equal(recovered.canRetryRestore, false);
+  assert.equal(recovered.canDelete, true);
+  assert.equal(recovered.serverError, "");
+});

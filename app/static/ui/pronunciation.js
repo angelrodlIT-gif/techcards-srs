@@ -359,7 +359,10 @@ export function createPronunciationController(deps = {}) {
         viewState.eligible &&
         !deleting &&
         (hasServerRecording || record.status === "error" || uploading),
-      canRetryRestore: viewState.eligible && record.status === "error",
+      canRetryRestore:
+        viewState.eligible &&
+        (record.status === "error" ||
+          (record.status === "saved" && !record.audioUrl && Boolean(record.error))),
     };
   }
 
@@ -396,7 +399,7 @@ export function createPronunciationController(deps = {}) {
       setServerClipNone(record);
       record.error = "";
     } else if (!res.aborted) {
-      if (record.status !== "saved") {
+      if (record.status !== "saved" || !record.audioUrl) {
         record.status = "error";
       }
       record.error = res.error || "No se pudo consultar la grabación en el servidor.";
@@ -555,6 +558,9 @@ export function createPronunciationController(deps = {}) {
   function setConsent(granted) {
     viewState.consentGranted = Boolean(granted);
     if (!viewState.consentGranted) {
+      if (viewState.captureState !== "idle") {
+        teardownLocalCapture();
+      }
       viewState.captureError = "";
     }
     notifyIfActive();
@@ -638,15 +644,19 @@ export function createPronunciationController(deps = {}) {
 
     if (res.ok) {
       const endSeq = nextOpSeq();
-      // If a DELETE that started after this upload started already returned 204,
-      // that delete removed this clip on the server; do not resurrect it.
-      if (record.lastDeleteSuccessStartSeq > startSeq) {
-        notifyIfActive(cardId);
-        return;
-      }
       // If a newer upload already succeeded, keep the newer take.
       if (record.lastUploadSuccessStartSeq > startSeq) {
         notifyIfActive(cardId);
+        return;
+      }
+      // If a DELETE that started after this upload started already returned 204,
+      // the server may have executed DELETE before POST (leaving this clip saved)
+      // or POST before DELETE (leaving no clip). Re-sync with the server instead
+      // of discarding 201 and guessing.
+      if (record.lastDeleteSuccessStartSeq > startSeq) {
+        record.lastMutationEndSeq = endSeq;
+        notifyIfActive(cardId);
+        await restoreRecording(cardId);
         return;
       }
       record.lastUploadSuccessStartSeq = startSeq;
@@ -700,7 +710,7 @@ export function createPronunciationController(deps = {}) {
     try {
       stream = await mediaDevices.getUserMedia({ audio: true });
     } catch (err) {
-      if (reqCaptureSeq !== captureSeq || viewState.cardId !== cardId) {
+      if (reqCaptureSeq !== captureSeq || viewState.cardId !== cardId || !viewState.consentGranted) {
         return;
       }
       // Automatic microphone-denied fallback invalidates any in-flight comparison.
@@ -708,7 +718,7 @@ export function createPronunciationController(deps = {}) {
       return;
     }
 
-    if (reqCaptureSeq !== captureSeq || viewState.cardId !== cardId) {
+    if (reqCaptureSeq !== captureSeq || viewState.cardId !== cardId || !viewState.consentGranted) {
       stopStreamTracks(stream);
       return;
     }
