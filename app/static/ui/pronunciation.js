@@ -36,7 +36,7 @@ export const SUPPORTED_RECORDING_TYPES = [
   "audio/mp4",
 ];
 
-const DEFINITIVE_NO_STORE_STATUSES = new Set([400, 403, 404, 409, 413, 415, 422]);
+const DEFINITIVE_NO_STORE_STATUSES = new Set([400, 401, 403, 404, 409, 413, 415, 422]);
 
 export function isPronunciationEligible(card, reveal = null) {
   if (!card || !PRONUNCIATION_ELIGIBLE_KINDS.has(card.kind)) return false;
@@ -227,6 +227,7 @@ export function createPronunciationController(options = {}) {
         mutationSeq: 0,
         needsReconcile: false,
         withdrawnCleanupRequired: false,
+        withdrawnAbortUncertain: false,
         withdrawnCleanupError: "",
         withdrawnUploadCompletedSeq: 0,
         latestDeleteStartSeq: 0,
@@ -436,16 +437,30 @@ export function createPronunciationController(options = {}) {
       return;
     }
 
-    // Issue #142: never display a withdrawn clip as saved while consent is off
-    if (record.withdrawnCleanupRequired && !consentGranted) {
+    // Issue #142: never expose a withdrawn or abort-uncertain clip as saved,
+    // even if consent is later re-enabled without a new consented upload.
+    if (record.withdrawnCleanupRequired || record.withdrawnAbortUncertain) {
       if (res.status === 404) {
-        record.withdrawnCleanupRequired = false;
-        record.withdrawnCleanupError = "";
         clearRecordClip(record);
         record.serverStatus = "none";
         record.serverError = "";
+        record.withdrawnCleanupRequired = false;
+        record.withdrawnCleanupError = "";
+      } else if (res.ok && res.blob) {
+        clearRecordClip(record);
+        record.withdrawnCleanupRequired = true;
+        if (record.serverStatus !== "cleanup_failed") {
+          record.serverStatus = "cleanup_pending";
+          record.withdrawnCleanupError = "";
+          deleteRecording(cardId, { isWithdrawnCleanup: true });
+        } else {
+          record.withdrawnCleanupError =
+            record.withdrawnCleanupError ||
+            "La grabación retirada aún existe en el servidor. Reintenta eliminarla.";
+        }
       } else {
         clearRecordClip(record);
+        record.withdrawnCleanupRequired = true;
         record.serverStatus = "cleanup_failed";
         record.withdrawnCleanupError =
           record.withdrawnCleanupError ||
@@ -464,6 +479,7 @@ export function createPronunciationController(options = {}) {
       record.serverStatus = "saved";
       record.serverError = "";
       record.withdrawnCleanupRequired = false;
+      record.withdrawnAbortUncertain = false;
       record.withdrawnCleanupError = "";
     } else if (res.status === 404) {
       clearRecordClip(record);
@@ -551,10 +567,13 @@ export function createPronunciationController(options = {}) {
       overlapped: false,
     };
 
-    if (record.inFlightDeletes.size > 0) {
+    if (record.inFlightDeletes.size > 0 || record.inFlightUploads.size > 0) {
       job.overlapped = true;
       for (const delJob of record.inFlightDeletes) {
         delJob.overlapped = true;
+      }
+      for (const upJob of record.inFlightUploads) {
+        upJob.overlapped = true;
       }
       record.needsReconcile = true;
     }
@@ -593,24 +612,47 @@ export function createPronunciationController(options = {}) {
         res.ok ||
         Boolean(res.aborted) ||
         !DEFINITIVE_NO_STORE_STATUSES.has(res.status);
-      clearRecordClip(record);
       if (serverMayHaveStored) {
+        clearRecordClip(record);
         record.withdrawnCleanupRequired = true;
+        if (Boolean(res.aborted) || res.status === 0) {
+          record.withdrawnAbortUncertain = true;
+        }
         record.withdrawnUploadCompletedSeq = record.mutationSeq;
         if (record.serverStatus !== "cleanup_failed") {
           record.serverStatus = "cleanup_pending";
         }
+        drainAndReconcile(cardId);
+      } else if (
+        job.overlapped ||
+        record.needsReconcile ||
+        record.inFlightDeletes.size > 0 ||
+        record.inFlightUploads.size > 0
+      ) {
+        record.needsReconcile = true;
+        drainAndReconcile(cardId);
+      } else if (record.serverStatus === "loading" && !record.withdrawnCleanupRequired) {
+        restoreServerClip(cardId);
+      } else {
+        drainAndReconcile(cardId);
       }
-      drainAndReconcile(cardId);
       if (cardId === activeCardId) notify();
       return;
     }
 
-    // Branch 2: Overlapped with DELETE (Issues #138, #140)
-    if (job.overlapped || record.needsReconcile || record.inFlightDeletes.size > 0) {
+    // Branch 2: Overlapped with DELETE or another POST (Issues #136, #138, #140)
+    if (
+      job.overlapped ||
+      record.needsReconcile ||
+      record.inFlightDeletes.size > 0 ||
+      record.inFlightUploads.size > 0
+    ) {
       // Clear any stale older clip URL so stale take A is never played while reconciling
       clearRecordClip(record);
       record.needsReconcile = true;
+      if (!res.ok && !res.aborted && cardId === activeCardId) {
+        captureError = res.error || "No se pudo guardar la grabación.";
+      }
       drainAndReconcile(cardId);
       if (cardId === activeCardId) notify();
       return;
@@ -622,11 +664,20 @@ export function createPronunciationController(options = {}) {
       record.serverStatus = "saved";
       record.serverError = "";
       record.withdrawnCleanupRequired = false;
+      record.withdrawnAbortUncertain = false;
       record.withdrawnCleanupError = "";
       if (cardId === activeCardId) captureError = "";
-    } else if (!res.aborted) {
-      if (cardId === activeCardId) {
+    } else {
+      if (!res.aborted && cardId === activeCardId) {
         captureError = res.error || "No se pudo guardar la grabación.";
+      }
+      if (
+        record.serverStatus === "loading" &&
+        record.inFlightUploads.size === 0 &&
+        record.inFlightDeletes.size === 0 &&
+        !record.withdrawnCleanupRequired
+      ) {
+        restoreServerClip(cardId);
       }
     }
 
@@ -692,7 +743,8 @@ export function createPronunciationController(options = {}) {
 
     record.inFlightDeletes.delete(job);
     record.mutationSeq += 1;
-    const succeeded = Boolean(res.ok || res.status === 204 || res.status === 404);
+    const confirmedDeleted = Boolean(res.ok || res.status === 204);
+    const succeeded = Boolean(confirmedDeleted || res.status === 404);
 
     // Branch 1: Withdrawn-consent cleanup (Issue #142)
     if (record.withdrawnCleanupRequired) {
@@ -704,6 +756,12 @@ export function createPronunciationController(options = {}) {
           drainAndReconcile(cardId);
         } else {
           record.withdrawnCleanupRequired = false;
+          // A 404 after an AbortError withdrawn upload does NOT prove the late POST
+          // won't still commit on the server; keep withdrawnAbortUncertain until a
+          // confirmed DELETE 204 or a new consented 201 upload.
+          if (confirmedDeleted) {
+            record.withdrawnAbortUncertain = false;
+          }
           record.withdrawnCleanupError = "";
           record.needsReconcile = false;
           record.serverStatus = "none";
@@ -735,10 +793,16 @@ export function createPronunciationController(options = {}) {
     // Branch 3: Clean delete completion (including cross-navigation / bfcache Issue #138)
     if (succeeded) {
       clearRecordClip(record);
+      if (confirmedDeleted) {
+        record.withdrawnAbortUncertain = false;
+      }
       record.serverStatus = "none";
       record.serverError = "";
     } else {
       record.serverError = res.error || "No se pudo eliminar la grabación.";
+      if (record.serverStatus === "loading") {
+        record.serverStatus = "restore_error";
+      }
     }
 
     if (cardId === activeCardId) notify();
@@ -892,14 +956,12 @@ export function createPronunciationController(options = {}) {
       teardownActiveCapture();
       captureError = "";
 
-      // Issue #142: abort any in-flight uploads and mark them for server DELETE cleanup
+      // Issue #142: abort any in-flight uploads; each upload decides on settlement
+      // whether server DELETE cleanup is required (preserving prior saved takes when
+      // a withdrawn replacement is rejected with a definitive non-stored status).
       if (!isDemoMode) {
         for (const record of cardRecords.values()) {
           if (record.inFlightUploads.size > 0) {
-            record.withdrawnCleanupRequired = true;
-            record.serverStatus = "cleanup_pending";
-            record.withdrawnCleanupError = "";
-            clearRecordClip(record);
             for (const upJob of record.inFlightUploads) {
               upJob.withdrawn = true;
               upJob.abortController.abort();

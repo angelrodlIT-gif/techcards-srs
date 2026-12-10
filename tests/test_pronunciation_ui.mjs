@@ -1038,3 +1038,351 @@ test("Issue #142: canceling take A and starting take B ignores A's late onstop c
   assert.deepEqual(uploadedTexts, ["take-B"]);
   assert.equal(ctrl.getSnapshot().serverStatus, "saved");
 });
+
+/* ==========================================================================
+   Sol Round 1 regression tests (Findings 1-5)
+   ========================================================================== */
+
+test("Issue #142: AbortError + early DELETE 404 still cleans up late-committed take on reopen", async () => {
+  const media = createFakeMediaEnv();
+  const urls = createUrlTracker();
+  let serverClip = null;
+  let deleteCalls = 0;
+
+  const ctrl = createPronunciationController({
+    apiClient: {
+      async getPronunciationRecording() {
+        if (!serverClip) {
+          return { ok: false, status: 404, blob: null, mediaType: "", error: "Not found" };
+        }
+        return { ok: true, status: 200, blob: makeBlob(serverClip), mediaType: "audio/webm", error: "" };
+      },
+      uploadPronunciationRecording(_cardId, _blob, { signal }) {
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => {
+            reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+          });
+        });
+      },
+      async deletePronunciationRecording() {
+        deleteCalls += 1;
+        if (!serverClip) {
+          return { ok: false, status: 404, data: null, error: "Not found" };
+        }
+        serverClip = null;
+        return { ok: true, status: 204, data: null, error: "" };
+      },
+    },
+    getUserMedia: media.getUserMedia,
+    MediaRecorderCtor: media.MediaRecorderCtor,
+    createObjectURL: urls.createObjectURL,
+    revokeObjectURL: urls.revokeObjectURL,
+  });
+
+  const card = makeCard();
+  ctrl.setConsent(true);
+  ctrl.openCard(card);
+  await flushMicrotasks();
+
+  // Start upload, then withdraw consent -> local AbortError -> early DELETE returns 404
+  await ctrl.startRecording();
+  media.recorders[0].emitData(makeBlob("withdrawn-take"));
+  ctrl.stopAndSaveRecording();
+  media.recorders[0].emitStop();
+  await flushMicrotasks();
+
+  ctrl.setConsent(false);
+  await flushMicrotasks(10);
+  assert.equal(deleteCalls, 1);
+  assert.equal(ctrl.getSnapshot().hasSavedClip, false);
+
+  // Server finishes committing the aborted POST AFTER the early DELETE 404
+  serverClip = "withdrawn-take";
+
+  // Reopen card while consent is still off -> MUST NOT expose withdrawn clip; MUST clean it up
+  ctrl.leaveCard();
+  ctrl.openCard(card);
+  await flushMicrotasks(12);
+
+  assert.equal(deleteCalls, 2);
+  assert.equal(serverClip, null);
+  const snap = ctrl.getSnapshot();
+  assert.equal(snap.consentGranted, false);
+  assert.equal(snap.hasSavedClip, false);
+  assert.equal(snap.serverClipUrl, "");
+  assert.equal(snap.serverStatus, "none");
+});
+
+test("Issue #142: re-enabling consent and reopening after cleanup_failed never exposes withdrawn take", async () => {
+  const media = createFakeMediaEnv();
+  const urls = createUrlTracker();
+  const postDef = deferred();
+  let deleteCalls = 0;
+  let serverClip = null;
+
+  const ctrl = createPronunciationController({
+    apiClient: {
+      async getPronunciationRecording() {
+        if (!serverClip) {
+          return { ok: false, status: 404, blob: null, mediaType: "", error: "Not found" };
+        }
+        return { ok: true, status: 200, blob: makeBlob(serverClip), mediaType: "audio/webm", error: "" };
+      },
+      uploadPronunciationRecording(_cardId, blob) {
+        if (deleteCalls === 0) return postDef.promise;
+        serverClip = "new-consented-take";
+        return Promise.resolve({
+          ok: true,
+          status: 201,
+          data: { card_id: "42", media_type: "audio/webm", size_bytes: blob.size, expires_in_seconds: 3600 },
+          error: "",
+        });
+      },
+      async deletePronunciationRecording() {
+        deleteCalls += 1;
+        return { ok: false, status: 503, data: null, error: "Service unavailable" };
+      },
+    },
+    getUserMedia: media.getUserMedia,
+    MediaRecorderCtor: media.MediaRecorderCtor,
+    createObjectURL: urls.createObjectURL,
+    revokeObjectURL: urls.revokeObjectURL,
+  });
+
+  const card = makeCard();
+  ctrl.setConsent(true);
+  ctrl.openCard(card);
+  await flushMicrotasks();
+
+  await ctrl.startRecording();
+  media.recorders[0].emitData(makeBlob("withdrawn-take"));
+  ctrl.stopAndSaveRecording();
+  media.recorders[0].emitStop();
+  await flushMicrotasks();
+
+  // Withdraw consent -> late POST 201 -> cleanup DELETE 503 -> cleanup_failed
+  ctrl.setConsent(false);
+  serverClip = "withdrawn-take";
+  postDef.resolve({
+    ok: true,
+    status: 201,
+    data: { card_id: "42", media_type: "audio/webm", size_bytes: 14, expires_in_seconds: 3600 },
+    error: "",
+  });
+  await flushMicrotasks(10);
+
+  assert.equal(deleteCalls, 1);
+  assert.equal(ctrl.getSnapshot().serverStatus, "cleanup_failed");
+  assert.equal(ctrl.getSnapshot().withdrawnCleanupRequired, true);
+  assert.equal(ctrl.getSnapshot().hasSavedClip, false);
+
+  // Re-enable consent and reopen card -> GET 200 MUST NOT expose withdrawn take or clear cleanup_failed
+  ctrl.setConsent(true);
+  ctrl.leaveCard();
+  ctrl.openCard(card);
+  await flushMicrotasks(10);
+
+  const reopenedSnap = ctrl.getSnapshot();
+  assert.equal(reopenedSnap.consentGranted, true);
+  assert.equal(reopenedSnap.hasSavedClip, false);
+  assert.equal(reopenedSnap.serverClipUrl, "");
+  assert.equal(reopenedSnap.serverStatus, "cleanup_failed");
+  assert.equal(reopenedSnap.withdrawnCleanupRequired, true);
+
+  // Recording a brand-new consented take that succeeds (201) replaces the quarantined clip
+  await ctrl.startRecording();
+  media.recorders[1].emitData(makeBlob("new-consented-take"));
+  ctrl.stopAndSaveRecording();
+  media.recorders[1].emitStop();
+  await flushMicrotasks(10);
+
+  const replacedSnap = ctrl.getSnapshot();
+  assert.equal(replacedSnap.serverStatus, "saved");
+  assert.equal(replacedSnap.hasSavedClip, true);
+  assert.equal(replacedSnap.withdrawnCleanupRequired, false);
+  assert.equal(await urls.created.get(replacedSnap.serverClipUrl).text(), "new-consented-take");
+});
+
+test("Issue #136/#142: withdrawn replacement upload rejected with 415 does NOT delete previously saved take A", async () => {
+  const media = createFakeMediaEnv();
+  const urls = createUrlTracker();
+  const postDef = deferred();
+  let deleteCalls = 0;
+
+  const ctrl = createPronunciationController({
+    apiClient: {
+      async getPronunciationRecording() {
+        return { ok: true, status: 200, blob: makeBlob("take-A"), mediaType: "audio/webm", error: "" };
+      },
+      uploadPronunciationRecording: () => postDef.promise,
+      async deletePronunciationRecording() {
+        deleteCalls += 1;
+        return { ok: true, status: 204, data: null, error: "" };
+      },
+    },
+    getUserMedia: media.getUserMedia,
+    MediaRecorderCtor: media.MediaRecorderCtor,
+    createObjectURL: urls.createObjectURL,
+    revokeObjectURL: urls.revokeObjectURL,
+  });
+
+  ctrl.setConsent(true);
+  ctrl.openCard(makeCard());
+  await flushMicrotasks();
+
+  const urlA = ctrl.getSnapshot().serverClipUrl;
+  assert.equal(ctrl.getSnapshot().hasSavedClip, true);
+  assert.ok(urlA);
+
+  // Start replacement take B upload, then withdraw consent before B settles
+  await ctrl.startRecording();
+  media.recorders[0].emitData(makeBlob("take-B"));
+  ctrl.stopAndSaveRecording();
+  media.recorders[0].emitStop();
+  await flushMicrotasks();
+
+  ctrl.setConsent(false);
+
+  // Replacement B settles with 415 (definitively never stored on server)
+  postDef.resolve({ ok: false, status: 415, data: null, error: "Unsupported media type" });
+  await flushMicrotasks(10);
+
+  assert.equal(deleteCalls, 0);
+  const snap = ctrl.getSnapshot();
+  assert.equal(snap.consentGranted, false);
+  assert.equal(snap.withdrawnCleanupRequired, false);
+  assert.equal(snap.serverStatus, "saved");
+  assert.equal(snap.hasSavedClip, true);
+  assert.equal(snap.serverClipUrl, urlA);
+  assert.equal(urls.revoked.includes(urlA), false);
+});
+
+test("Issue #136: upload 503 after invalidating restore GET recovers instead of sticking in loading", async () => {
+  const media = createFakeMediaEnv();
+  const urls = createUrlTracker();
+  const firstGetDef = deferred();
+  const postDef = deferred();
+  let getCalls = 0;
+
+  const ctrl = createPronunciationController({
+    apiClient: {
+      getPronunciationRecording(_cardId, { signal }) {
+        getCalls += 1;
+        if (getCalls === 1) {
+          signal.addEventListener("abort", () => {
+            firstGetDef.reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+          });
+          return firstGetDef.promise;
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          blob: makeBlob("take-A"),
+          mediaType: "audio/webm",
+          error: "",
+        });
+      },
+      uploadPronunciationRecording: () => postDef.promise,
+    },
+    getUserMedia: media.getUserMedia,
+    MediaRecorderCtor: media.MediaRecorderCtor,
+    createObjectURL: urls.createObjectURL,
+    revokeObjectURL: urls.revokeObjectURL,
+  });
+
+  ctrl.setConsent(true);
+  ctrl.openCard(makeCard());
+  assert.equal(ctrl.getSnapshot().serverStatus, "loading");
+
+  // Save replacement B BEFORE restore GET resolves -> invalidates restore GET
+  await ctrl.startRecording();
+  media.recorders[0].emitData(makeBlob("take-B"));
+  ctrl.stopAndSaveRecording();
+  media.recorders[0].emitStop();
+  await flushMicrotasks();
+  assert.equal(ctrl.getSnapshot().uploading, true);
+
+  // Replacement B fails with 503 -> MUST re-sync via GET rather than staying stuck in loading
+  postDef.resolve({ ok: false, status: 503, data: null, error: "Service unavailable" });
+  await flushMicrotasks(10);
+
+  assert.equal(getCalls, 2);
+  const snap = ctrl.getSnapshot();
+  assert.equal(snap.uploading, false);
+  assert.equal(snap.serverStatus, "saved");
+  assert.equal(snap.hasSavedClip, true);
+  assert.match(snap.captureError, /Service unavailable/);
+  assert.equal(await urls.created.get(snap.serverClipUrl).text(), "take-A");
+});
+
+test("Issue #136: overlapping POSTs delivering 201 out of order reconcile to server's active take", async () => {
+  const media = createFakeMediaEnv();
+  const urls = createUrlTracker();
+  const postADef = deferred();
+  const postBDef = deferred();
+  let postCalls = 0;
+  let getCalls = 0;
+
+  const ctrl = createPronunciationController({
+    apiClient: {
+      async getPronunciationRecording() {
+        getCalls += 1;
+        if (getCalls === 1) {
+          return { ok: false, status: 404, blob: null, mediaType: "", error: "Not found" };
+        }
+        // Authoritative server state: take A stored first, take B stored second
+        return { ok: true, status: 200, blob: makeBlob("take-B"), mediaType: "audio/webm", error: "" };
+      },
+      uploadPronunciationRecording() {
+        postCalls += 1;
+        return postCalls === 1 ? postADef.promise : postBDef.promise;
+      },
+    },
+    getUserMedia: media.getUserMedia,
+    MediaRecorderCtor: media.MediaRecorderCtor,
+    createObjectURL: urls.createObjectURL,
+    revokeObjectURL: urls.revokeObjectURL,
+  });
+
+  ctrl.setConsent(true);
+  ctrl.openCard(makeCard());
+  await flushMicrotasks();
+
+  // Start take A upload (still pending)
+  await ctrl.startRecording();
+  media.recorders[0].emitData(makeBlob("take-A"));
+  ctrl.stopAndSaveRecording();
+  media.recorders[0].emitStop();
+  await flushMicrotasks();
+
+  // Start take B upload while take A is still pending
+  await ctrl.startRecording();
+  media.recorders[1].emitData(makeBlob("take-B"));
+  ctrl.stopAndSaveRecording();
+  media.recorders[1].emitStop();
+  await flushMicrotasks();
+  assert.equal(postCalls, 2);
+
+  // Deliver B's 201 BEFORE A's 201 (out of order)
+  postBDef.resolve({
+    ok: true,
+    status: 201,
+    data: { card_id: "42", media_type: "audio/webm", size_bytes: 6, expires_in_seconds: 3600 },
+    error: "",
+  });
+  await flushMicrotasks();
+  postADef.resolve({
+    ok: true,
+    status: 201,
+    data: { card_id: "42", media_type: "audio/webm", size_bytes: 6, expires_in_seconds: 3600 },
+    error: "",
+  });
+  await flushMicrotasks(12);
+
+  assert.equal(getCalls, 2);
+  const snap = ctrl.getSnapshot();
+  assert.equal(snap.uploading, false);
+  assert.equal(snap.serverStatus, "saved");
+  assert.equal(snap.hasSavedClip, true);
+  assert.equal(await urls.created.get(snap.serverClipUrl).text(), "take-B");
+});
