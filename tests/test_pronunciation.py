@@ -268,3 +268,129 @@ def test_recording_controls_reject_proxy_headers(client, header, method):
         else "/personal-data/recordings/1"
     )
     assert client.request(method, path, headers={header: "proxy"}).status_code == 403
+
+
+def test_etag_and_if_match_preconditions_on_post_get_delete(client):
+    deck = client.post("/decks", json={"name": "Practice"}).json()
+    card = client.post(
+        "/cards",
+        json={"deck_id": deck["id"], "front": "Repeat", "back": "Deploy the service"},
+    ).json()
+    recording = f"/study/{card['id']}/pronunciation/recording"
+
+    # Initial GET returns 404 with strong empty-slot ETag and Cache-Control: no-store
+    initial = client.get(recording)
+    assert initial.status_code == 404
+    assert initial.headers["cache-control"] == "no-store"
+    empty_etag = initial.headers["etag"]
+    assert empty_etag.endswith(':none"')
+
+    # Conditional POST with wrong If-Match fails with 412 and returns current ETag
+    wrong = client.post(
+        recording, content=b"wrong", headers={**HEADERS, "If-Match": '"stale:none"'}
+    )
+    assert wrong.status_code == 412
+    assert wrong.headers["etag"] == empty_etag
+    assert wrong.headers["cache-control"] == "no-store"
+
+    # Conditional POST with matching empty ETag succeeds and returns new clip ETag
+    first = client.post(recording, content=b"take-a", headers={**HEADERS, "If-Match": empty_etag})
+    assert first.status_code == 201
+    assert first.headers["cache-control"] == "no-store"
+    etag_a = first.headers["etag"]
+    assert etag_a != empty_etag
+
+    # GET returns the exact same strong ETag
+    fetched = client.get(recording)
+    assert fetched.status_code == 200
+    assert fetched.content == b"take-a"
+    assert fetched.headers["etag"] == etag_a
+
+    # A stale POST carrying empty_etag is rejected with 412 (cannot overwrite take A)
+    stale_post = client.post(
+        recording, content=b"late-withdrawn", headers={**HEADERS, "If-Match": empty_etag}
+    )
+    assert stale_post.status_code == 412
+    assert stale_post.headers["etag"] == etag_a
+    assert client.get(recording).content == b"take-a"
+
+    # Replacement POST with matching etag_a succeeds and rotates ETag even with identical bytes
+    second = client.post(recording, content=b"take-a", headers={**HEADERS, "If-Match": etag_a})
+    assert second.status_code == 201
+    etag_b = second.headers["etag"]
+    assert etag_b != etag_a
+
+    # Conditional DELETE with stale etag_a fails with 412 and preserves take B
+    stale_delete = client.delete(recording, headers={"If-Match": etag_a})
+    assert stale_delete.status_code == 412
+    assert stale_delete.headers["etag"] == etag_b
+    assert client.get(recording).headers["etag"] == etag_b
+
+    # Conditional DELETE with matching etag_b succeeds and rotates revision ETag
+    deleted = client.delete(recording, headers={"If-Match": etag_b})
+    assert deleted.status_code == 204
+    assert deleted.headers["cache-control"] == "no-store"
+    after_delete_etag = deleted.headers["etag"]
+    assert after_delete_etag != empty_etag
+    assert after_delete_etag.endswith(':none"')
+    assert client.get(recording).status_code == 404
+
+
+def test_atomic_cache_replacement_at_capacity_evicts_no_extra_clip(client, monkeypatch):
+    import app.pronunciation as pron
+
+    store = pron.RecordingStore(max_clips=3)
+    store.put((1, "r0"), "audio/webm", b"c1")
+    store.put((2, "r0"), "audio/webm", b"c2")
+    store.put((3, "r0"), "audio/webm", b"c3")
+
+    # Replacing card 1 atomically with a rotated key keeps all 3 slots without evicting card 2 or 3
+    store.put((1, "r1"), "audio/webm", b"c1-new", replace_key=(1, "r0"))
+    assert store.get((1, "r0")) is None
+    assert store.get((1, "r1")) == ("audio/webm", b"c1-new")
+    assert store.get((2, "r0")) == ("audio/webm", b"c2")
+    assert store.get((3, "r0")) == ("audio/webm", b"c3")
+
+    # End-to-end HTTP replacement at capacity=3 leaves all 3 cards intact
+    monkeypatch.setattr(pron, "MAX_CLIPS", 3)
+    deck = client.post("/decks", json={"name": "Cap"}).json()
+    cards = [
+        client.post(
+            "/cards", json={"deck_id": deck["id"], "front": f"F{i}", "back": f"B{i}"}
+        ).json()
+        for i in range(4)
+    ]
+    etags = []
+    for i in range(3):
+        r = client.post(
+            f"/study/{cards[i]['id']}/pronunciation/recording",
+            content=f"clip-{i}".encode(),
+            headers=HEADERS,
+        )
+        assert r.status_code == 201
+        etags.append(r.headers["etag"])
+
+    # Replace card 0 at capacity: cards 1 and 2 must NOT be evicted
+    replaced = client.post(
+        f"/study/{cards[0]['id']}/pronunciation/recording",
+        content=b"clip-0-v2",
+        headers={**HEADERS, "If-Match": etags[0]},
+    )
+    assert replaced.status_code == 201
+    assert client.get(f"/study/{cards[0]['id']}/pronunciation/recording").content == b"clip-0-v2"
+    assert client.get(f"/study/{cards[1]['id']}/pronunciation/recording").content == b"clip-1"
+    assert client.get(f"/study/{cards[2]['id']}/pronunciation/recording").content == b"clip-2"
+
+    # Now inserting card 3 evicts at most 1 unrelated clip, leaving 3 clips total
+    fourth = client.post(
+        f"/study/{cards[3]['id']}/pronunciation/recording",
+        content=b"clip-3",
+        headers=HEADERS,
+    )
+    assert fourth.status_code == 201
+    present = sum(
+        1
+        for c in cards
+        if client.get(f"/study/{c['id']}/pronunciation/recording").status_code == 200
+    )
+    assert present == 3

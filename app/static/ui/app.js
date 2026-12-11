@@ -21,6 +21,7 @@ import {
   pluralize,
   toCancunDateKey,
 } from "./format.js";
+import { PronunciationController } from "./pronunciation.js";
 import {
   buildApproveErrorModalContent,
   buildApproveSourceModalContent,
@@ -120,7 +121,20 @@ const state = {
     audioUrl: "",
     audioError: "",
   },
+
+  pronunciation: null,
 };
+
+const pronunciation = new PronunciationController({
+  api,
+  onChange: (snapshot) => {
+    state.pronunciation = snapshot;
+    if (state.view === "study") {
+      render();
+    }
+  },
+});
+state.pronunciation = pronunciation.getSnapshot();
 
 /* ==========================================================================
    DOM References & Core UI Services
@@ -346,6 +360,7 @@ function loadDemoDataset(variant = "demo") {
   studyRequestSeq += 1;
   modal.close({ immediate: true });
   clearStudyAudio();
+  pronunciation.setDemoMode(true);
 
   state.demoMode = true;
   state.demoVariant = variant;
@@ -639,6 +654,7 @@ async function loadNextStudyCard() {
         }
       : null;
     study.loading = false;
+    pronunciation.openCard(study.card, { reveal: null });
     render();
     return;
   }
@@ -659,6 +675,7 @@ async function loadNextStudyCard() {
     study.card = null;
     study.error = res.error;
   }
+  pronunciation.openCard(study.card, { reveal: null });
   render();
 }
 
@@ -835,6 +852,7 @@ const actions = {
   navigate(view, opts = {}) {
     if (state.view === "study" && view !== "study") {
       clearStudyAudio();
+      pronunciation.leaveCard();
     }
     state.view = view;
     if (opts.tab) state.createTab = opts.tab;
@@ -890,6 +908,7 @@ const actions = {
       studyRequestSeq += 1;
       modal.close({ immediate: true });
       clearStudyAudio();
+      pronunciation.setDemoMode(false);
       state.demoMode = false;
       state.demoData = null;
       state.loadingInitial = true;
@@ -992,6 +1011,7 @@ const actions = {
           accepted_answers: full.accepted_answers || [],
           explanation: full.explanation || null,
         };
+        pronunciation.updateReveal(study.reveal);
       }
       render();
       return;
@@ -1013,6 +1033,7 @@ const actions = {
     study.revealing = false;
     if (res.ok && res.data?.card_id === cardId) {
       study.reveal = res.data;
+      pronunciation.updateReveal(study.reveal);
     } else if (!res.ok) {
       toast.show(res.error, { tone: "error" });
     }
@@ -1052,6 +1073,44 @@ const actions = {
       study.audioError = res.error;
     }
     render();
+  },
+
+  // Pronunciation & Shadowing actions
+  pronunciationLoadAudio() {
+    return pronunciation.loadReferenceAudio();
+  },
+  pronunciationToggleShadow() {
+    pronunciation.toggleShadowMode();
+  },
+  pronunciationSetConsent(granted) {
+    pronunciation.setConsent(granted);
+  },
+  pronunciationStartRecording() {
+    return pronunciation.startRecording();
+  },
+  pronunciationStopRecording() {
+    pronunciation.stopRecording();
+  },
+  pronunciationCancelRecording() {
+    pronunciation.cancelRecording();
+  },
+  pronunciationDeleteRecording() {
+    return pronunciation.deleteRecording();
+  },
+  pronunciationRetryRestore() {
+    return pronunciation.restoreRecording();
+  },
+  pronunciationSetFallback(enabled) {
+    pronunciation.setFallbackMode(enabled);
+  },
+  pronunciationSetTranscript(value) {
+    pronunciation.setSpokenTranscript(value);
+  },
+  pronunciationSetNotes(value) {
+    pronunciation.setLearnerNotes(value);
+  },
+  pronunciationCompare() {
+    return pronunciation.compare();
   },
 
   async gradeStudyCard(quality) {
@@ -1982,6 +2041,11 @@ function init() {
     cmdShortcutHint.textContent = isMac ? "⌘K" : "Ctrl K";
   }
   initTheme();
+  window.addEventListener("pageshow", () => {
+    if (state.view === "study") {
+      pronunciation.handlePageShow();
+    }
+  });
 
   const params = new URLSearchParams(window.location.search);
   const dataParam = params.get("data");

@@ -1,6 +1,7 @@
 import re
 from collections import OrderedDict
 from threading import Lock, Timer
+from uuid import uuid4
 
 from fastapi import HTTPException, Request
 
@@ -27,12 +28,49 @@ PROXY_HEADERS = frozenset(
 RecordingKey = tuple[int, str | None]
 
 
-class RecordingStore:
-    def __init__(self):
-        self._lock = Lock()
-        self._clips: OrderedDict[RecordingKey, tuple[str, bytes, Timer]] = OrderedDict()
+def format_etag(revision: str | None, clip_version: str | None = None) -> str:
+    return f'"{revision or ""}:{clip_version or "none"}"'
 
-    def put(self, key: RecordingKey, media_type: str, audio: bytes):
+
+def etag_matches(if_match: str | None, current_etag: str) -> bool:
+    if if_match is None:
+        return True
+    raw = if_match.strip()
+    if not raw:
+        return False
+    if raw == "*":
+        return True
+    for part in raw.split(","):
+        token = part.strip()
+        if token == current_etag and not token.startswith("W/"):
+            return True
+    return False
+
+
+class PreconditionFailed(Exception):
+    def __init__(self, etag: str):
+        super().__init__("Recording precondition failed")
+        self.etag = etag
+
+
+class RecordingStore:
+    def __init__(self, max_clips: int | None = None):
+        self._lock = Lock()
+        self._max_clips = max_clips
+        self._clips: OrderedDict[RecordingKey, tuple[str, bytes, Timer, str]] = OrderedDict()
+
+    def _capacity(self) -> int:
+        return MAX_CLIPS if self._max_clips is None else self._max_clips
+
+    def put(
+        self,
+        key: RecordingKey,
+        media_type: str,
+        audio: bytes,
+        *,
+        replace_key: RecordingKey | None = None,
+        if_match: str | None = None,
+    ) -> str:
         def expire():
             with self._lock:
                 clip = self._clips.get(key)
@@ -41,13 +79,34 @@ class RecordingStore:
 
         timer = Timer(TTL, expire)
         timer.daemon = True
+        version = uuid4().hex
         with self._lock:
+            check_key = replace_key if replace_key is not None else key
+            existing = self._clips.get(check_key)
+            current = format_etag(check_key[1], existing[3] if existing is not None else None)
+            if not etag_matches(if_match, current):
+                raise PreconditionFailed(current)
+            if replace_key is not None and replace_key != key:
+                self._delete(replace_key)
             self._delete(key)
-            if len(self._clips) == MAX_CLIPS:
-                _, (_, _, oldest) = self._clips.popitem(last=False)
+            capacity = self._capacity()
+            while len(self._clips) >= capacity:
+                _, (_, _, oldest, _) = self._clips.popitem(last=False)
                 oldest.cancel()
-            self._clips[key] = media_type, audio, timer
+            self._clips[key] = media_type, audio, timer, version
             timer.start()
+            return format_etag(key[1], version)
+
+    def current_etag(self, key: RecordingKey) -> str:
+        with self._lock:
+            clip = self._clips.get(key)
+            return format_etag(key[1], clip[3] if clip is not None else None)
+
+    def matches(self, key: RecordingKey, if_match: str | None) -> tuple[bool, str]:
+        with self._lock:
+            clip = self._clips.get(key)
+            current = format_etag(key[1], clip[3] if clip is not None else None)
+            return etag_matches(if_match, current), current
 
     def get(self, key: RecordingKey) -> tuple[str, bytes] | None:
         with self._lock:
@@ -57,11 +116,19 @@ class RecordingStore:
             self._clips.move_to_end(key)
             return clip[0], clip[1]
 
+    def get_with_etag(self, key: RecordingKey) -> tuple[str, bytes, str] | None:
+        with self._lock:
+            clip = self._clips.get(key)
+            if clip is None:
+                return None
+            self._clips.move_to_end(key)
+            return clip[0], clip[1], format_etag(key[1], clip[3])
+
     def snapshot(self, keys: set[RecordingKey]) -> dict[RecordingKey, tuple[str, bytes]]:
         with self._lock:
             return {
                 key: (media_type, audio)
-                for key, (media_type, audio, _) in self._clips.items()
+                for key, (media_type, audio, _, _) in self._clips.items()
                 if key in keys
             }
 
@@ -76,7 +143,7 @@ class RecordingStore:
 
     def clear(self):
         with self._lock:
-            for _, _, timer in self._clips.values():
+            for _, _, timer, _ in self._clips.values():
                 timer.cancel()
             self._clips.clear()
 

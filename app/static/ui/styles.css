@@ -3112,3 +3112,130 @@ select {
     --border: var(--border-strong);
   }
 }
+
+/* ==========================================================================
+   Pronunciation & Shadowing Panel
+   ========================================================================== */
+
+.pronunciation-panel {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.pronunciation-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pronunciation-steps {
+  font-size: 0.75rem;
+  color: var(--fg-muted);
+}
+
+.pronunciation-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.pronunciation-shadow-box {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pronunciation-shadow-guide {
+  margin: 0;
+  font-size: 0.84375rem;
+  color: var(--fg-secondary);
+}
+
+.pronunciation-shadow-ref {
+  margin: 0;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.pronunciation-consent-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 0.8125rem;
+  color: var(--fg-secondary);
+  cursor: pointer;
+}
+
+.pronunciation-consent-row input[type="checkbox"] {
+  margin-top: 2px;
+}
+
+.pronunciation-fallback-note {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  font-size: 0.8125rem;
+  color: var(--fg-secondary);
+}
+
+.pronunciation-recording-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.pronunciation-compare-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pronunciation-feedback {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pronunciation-feedback-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pronunciation-terms {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.pronunciation-notes-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 0.84375rem;
+  color: var(--fg-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
