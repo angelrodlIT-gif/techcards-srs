@@ -996,7 +996,7 @@ function renderPronunciationPanel(pron, actions) {
                 {
                   type: "button",
                   className: "btn btn-ghost btn-sm",
-                  disabled: isDeleting,
+                  disabled: isDeleting || !pron.canDeleteRecording,
                   onClick: actions.deletePronunciationRecording,
                 },
                 createIcon("trash", 14),
