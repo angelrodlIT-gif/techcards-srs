@@ -1176,3 +1176,105 @@ test("#163 Sol R1 finding 3: deleting a take in one controller drops it from ano
   await flushMicrotasks(10);
   assert.equal(ctrlB.getState().hasRecording, false);
 });
+
+test("#164: the storage-event handler alone drops a take deleted by another tab", async () => {
+  const storage = makeMemoryStorage();
+  const urlsA = makeUrlTracker();
+  const urlsB = makeUrlTracker();
+  let serverHasClip = true;
+  const makeApi = () => ({
+    getPronunciationRecording: async () =>
+      serverHasClip
+        ? {
+            ok: true,
+            status: 200,
+            blob: new Blob(["clip-A"], { type: "audio/webm" }),
+            etag: '"r0:take-A"',
+            takeId: "take-A",
+          }
+        : { ok: false, status: 404, blob: null, etag: '"r1:none"', takeId: "", error: "" },
+    uploadPronunciationRecording: async () => ({ ok: true, status: 201, etag: '"r0:x"', takeId: "x" }),
+    deletePronunciationRecording: async () => {
+      serverHasClip = false;
+      return { ok: true, status: 204, etag: '"r1:none"', clipDeleted: true };
+    },
+    comparePronunciation: async () => ({ ok: true, status: 200, data: {} }),
+  });
+  const ctrlA = createPronunciationController({ apiClient: makeApi(), storage, ...urlsA });
+  const ctrlB = createPronunciationController({ apiClient: makeApi(), storage, ...urlsB });
+  for (const ctrl of [ctrlA, ctrlB]) {
+    ctrl.setConsent(true);
+    ctrl.openCard(SAMPLE_CARD);
+  }
+  await flushMicrotasks(10);
+  const urlB = ctrlB.getState().recordingUrl;
+  assert.ok(urlB);
+
+  const snapshots = [];
+  ctrlB.subscribe((snap) => snapshots.push(snap));
+
+  await ctrlA.deleteRecording();
+  await flushMicrotasks(10);
+  // Nothing has asked B for its state since A deleted the take.
+  assert.equal(snapshots.length, 0);
+  assert.equal(urlsB.revoked.includes(urlB), false);
+
+  ctrlB.handleSharedStoreChange();
+  assert.ok(urlsB.revoked.includes(urlB), "handler itself revokes the stale blob URL");
+  assert.ok(snapshots.length >= 1, "handler notifies subscribers");
+  assert.equal(snapshots[0].hasRecording, false);
+  assert.equal(snapshots[0].recordingUrl, "");
+  await flushMicrotasks(10);
+  assert.equal(ctrlB.getState().hasRecording, false);
+  assert.equal(ctrlB.getState().recordingStatus, "none");
+});
+
+test("#164: a cleanup ETag for another tab's take never authorizes a user Delete", async () => {
+  const storage = makeMemoryStorage();
+  createPronunciationSharedStore(storage).markWithdrawn(SAMPLE_CARD.card_id, {
+    takeId: "take-A",
+    etag: '"r0:take-A"',
+  });
+  const deleteCalls = [];
+  let getCalls = 0;
+  const apiClient = {
+    getPronunciationRecording: async () => {
+      getCalls += 1;
+      return { ok: false, status: 503, blob: null, etag: "", takeId: "", error: "503" };
+    },
+    uploadPronunciationRecording: async () => ({ ok: true, status: 201, etag: '"r0:x"', takeId: "x" }),
+    deletePronunciationRecording: async (cardId, opts) => {
+      deleteCalls.push(opts);
+      // Targeted cleanup of withdrawn take A leaves another tab's take C in place.
+      if (opts?.takeId === "take-A") {
+        return { ok: true, status: 204, etag: '"r2:take-C"', clipDeleted: false };
+      }
+      return { ok: true, status: 204, etag: '"r3:none"', clipDeleted: true };
+    },
+    comparePronunciation: async () => ({ ok: true, status: 200, data: {} }),
+  };
+  const timers = makeTimerHarness();
+  const ctrl = createPronunciationController({
+    apiClient,
+    storage,
+    scheduleTimer: timers.scheduleTimer,
+    cancelTimer: timers.cancelTimer,
+    ...makeUrlTracker(),
+  });
+  ctrl.setConsent(true);
+  ctrl.openCard(SAMPLE_CARD);
+  await flushMicrotasks(20);
+
+  assert.equal(deleteCalls.length, 1, "only the targeted cleanup DELETE ran");
+  assert.equal(deleteCalls[0].takeId, "take-A");
+  assert.equal(deleteCalls[0].ifMatch, undefined);
+  assert.equal(getCalls, 2, "initial GET and cleanup refresh both failed");
+  const s = ctrl.getState();
+  assert.equal(s.hasRecording, false);
+  assert.equal(s.canDeleteRecording, false, "Delete stays disabled");
+
+  await ctrl.deleteRecording();
+  await flushMicrotasks(10);
+  assert.equal(deleteCalls.length, 1, "no user DELETE was sent for take C");
+  assert.ok(!deleteCalls.some((c) => c?.ifMatch === '"r2:take-C"'));
+});

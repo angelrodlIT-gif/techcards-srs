@@ -545,6 +545,14 @@ export function createPronunciationController(options = {}) {
     return hadClip;
   }
 
+  // An ETag naming a take that is now known to be deleted or withdrawn no longer
+  // describes server state this tab has observed, so it must not keep Delete enabled.
+  function forgetSlotEtag(record, etag) {
+    if (etag && record.slotEtag === etag) {
+      record.slotEtag = "";
+    }
+  }
+
   // Another controller/tab may have deleted or withdrawn the take this record displays.
   // Drop it (and its blob URL) as soon as the shared tombstone is visible here.
   function reconcileSharedTombstones(record) {
@@ -564,6 +572,7 @@ export function createPronunciationController(options = {}) {
       (sharedStore.isDeleted(cardId, { takeId: clip.takeId, etag: clip.etag }) ||
         sharedStore.isWithdrawn(cardId, { takeId: clip.takeId, etag: clip.etag }))
     ) {
+      forgetSlotEtag(record, clip.etag);
       clearDisplayedClip(record, { clearLastKnownGood: true, notifyChange: false });
       if (isCardActive(cardId)) {
         invalidateRecordedCompare({ notifyChange: false });
@@ -640,11 +649,12 @@ export function createPronunciationController(options = {}) {
             ((item.takeId && record.displayedClip.takeId === item.takeId) ||
               (item.etag && record.displayedClip.etag === item.etag))
           ) {
+            forgetSlotEtag(record, record.displayedClip.etag);
             clearDisplayedClip(record, { clearLastKnownGood: true, notifyChange: false });
           }
-          if (res.etag && !record.displayedClip) {
-            record.slotEtag = res.etag;
-          }
+          // The cleanup response ETag describes whatever the server holds now (possibly
+          // another tab's take C, which this tab never loaded). It must never authorize a
+          // user Delete, so slotEtag only comes from this tab's own GET, upload or delete.
         } else if (res.status === 404) {
           sharedStore.markWithdrawnCleaned(cardId, item.takeId, { etag: item.etag });
           anyDeletedOrCleared = true;
