@@ -30,6 +30,7 @@ export const SUPPORTED_RECORDING_MIME_TYPES = [
 
 const DEFINITIVE_UPLOAD_REJECTION_STATUSES = new Set([400, 403, 404, 409, 413, 415, 422]);
 const DEFAULT_DEFERRED_CHECK_DELAYS_MS = [120, 350, 900, 1800];
+const DEFAULT_UNCERTAIN_POLL_INTERVAL_MS = 3000;
 
 export function isPronunciationEligible(card) {
   if (!card || !card.kind) return false;
@@ -218,6 +219,7 @@ export function createPronunciationController(options = {}) {
     setTimeoutFn = (fn, ms) => globalThis.setTimeout(fn, ms),
     clearTimeoutFn = (id) => globalThis.clearTimeout(id),
     deferredCheckDelaysMs = DEFAULT_DEFERRED_CHECK_DELAYS_MS,
+    uncertainPollIntervalMs = DEFAULT_UNCERTAIN_POLL_INTERVAL_MS,
   } = options;
 
   // Real-mode per-card records persist across navigation, bfcache, and Demo mode toggles.
@@ -345,7 +347,11 @@ export function createPronunciationController(options = {}) {
     let anyFailed = false;
     let lastErr = "";
     for (const w of record.withdrawnTakes.values()) {
-      if (w.status === "verifying" || w.status === "pending" || w.inFlight) {
+      if (
+        w.status === "verifying" ||
+        w.status === "pending" ||
+        (w.inFlight && w.status !== "watching")
+      ) {
         anyVerifying = true;
       } else if (w.status === "failed") {
         anyFailed = true;
@@ -371,6 +377,15 @@ export function createPronunciationController(options = {}) {
     }
   }
 
+  function pauseWatchingTimers(record) {
+    if (!record) return;
+    for (const w of record.withdrawnTakes.values()) {
+      if (w.status === "watching") {
+        clearWithdrawnTimer(w);
+      }
+    }
+  }
+
   function scheduleNextDeferredCheck(record, withdrawn) {
     clearWithdrawnTimer(withdrawn);
     const delayIdx = deferredCheckDelaysMs.length - withdrawn.deferredChecksRemaining;
@@ -389,11 +404,34 @@ export function createPronunciationController(options = {}) {
     }, delay);
   }
 
+  function scheduleUncertainWatchCheck(record, withdrawn) {
+    clearWithdrawnTimer(withdrawn);
+    withdrawn.abortUncertain = true;
+    withdrawn.status = "watching";
+    updateCleanupSummary(record);
+    notify();
+
+    // Keep resilient periodic re-verification running while the learner stays on
+    // this card in real mode; if they leave the card, activateCard / handlePageShow
+    // will immediately re-verify when they return.
+    if (demoMode || !activeCard || String(activeCard.card_id) !== record.cardId) {
+      return;
+    }
+
+    withdrawn.deferredTimerId = setTimeoutFn(() => {
+      withdrawn.deferredTimerId = null;
+      if (!record.withdrawnTakes.has(withdrawn.uploadId)) return;
+      if (demoMode || !activeCard || String(activeCard.card_id) !== record.cardId) return;
+      void runWithdrawnVerificationPass(record, withdrawn, { isManualRetry: false });
+    }, uncertainPollIntervalMs);
+  }
+
   /**
    * Safe signature-verified cleanup for a withdrawn upload.
    *
    * NEVER sends a blind DELETE! Always fetches GET first, hashes the returned
-   * bytes, and ONLY sends DELETE when the server clip matches a withdrawn hash.
+   * bytes, and ONLY sends a conditional DELETE (If-Match: <hash>) when the
+   * server clip matches a withdrawn hash.
    */
   async function runWithdrawnVerificationPass(record, withdrawn, { isManualRetry = false } = {}) {
     if (!record.withdrawnTakes.has(withdrawn.uploadId)) return;
@@ -402,12 +440,17 @@ export function createPronunciationController(options = {}) {
       return;
     }
 
+    const isBackgroundWatch = withdrawn.status === "watching" && !isManualRetry;
+    const startEpoch = record.mutationEpoch;
     clearWithdrawnTimer(withdrawn);
     withdrawn.inFlight = true;
-    withdrawn.status = "verifying";
-    updateCleanupSummary(record);
-    notify();
+    if (!isBackgroundWatch) {
+      withdrawn.status = "verifying";
+      updateCleanupSummary(record);
+      notify();
+    }
 
+    let reconcileAfter412 = false;
     try {
       const getRes = await api.getPronunciationRecording(record.cardId);
 
@@ -417,11 +460,16 @@ export function createPronunciationController(options = {}) {
           serverHash === withdrawn.hash || record.withdrawnHashes.has(serverHash);
 
         if (matchesWithdrawn) {
-          // Confirmed withdrawn clip on server: never display it as saved; delete it.
+          // Confirmed withdrawn clip on server: never display it as saved; delete it
+          // atomically using If-Match so a concurrent consented take C cannot be deleted.
+          withdrawn.status = "verifying";
+          updateCleanupSummary(record);
           clearServerClipDisplay(record);
           notify();
 
-          const delRes = await api.deletePronunciationRecording(record.cardId);
+          const delRes = await api.deletePronunciationRecording(record.cardId, {
+            ifMatch: serverHash,
+          });
           if (delRes.ok) {
             record.mutationEpoch += 1;
             record.lastDeleteCompletedEpoch = record.mutationEpoch;
@@ -429,6 +477,13 @@ export function createPronunciationController(options = {}) {
             clearWithdrawnTimer(withdrawn);
             withdrawn.status = "resolved";
             record.withdrawnTakes.delete(withdrawn.uploadId);
+          } else if (delRes.status === 412) {
+            // Another consented take (e.g. from another tab) replaced or removed
+            // the withdrawn clip before DELETE executed. Preserve it via GET.
+            clearWithdrawnTimer(withdrawn);
+            withdrawn.status = "resolved";
+            record.withdrawnTakes.delete(withdrawn.uploadId);
+            reconcileAfter412 = true;
           } else {
             withdrawn.status = "failed";
             withdrawn.error =
@@ -437,19 +492,28 @@ export function createPronunciationController(options = {}) {
           }
         } else {
           // Server clip does NOT match any withdrawn hash (e.g. previously saved take A).
-          // NEVER delete take A! Restore/preserve take A in the UI.
-          if (record.pendingDeletes.size === 0) {
+          // NEVER delete take A! Restore/preserve take A in the UI unless a newer
+          // DELETE or POST already superseded this verification GET.
+          if (
+            record.pendingDeletes.size === 0 &&
+            record.lastDeleteCompletedEpoch <= startEpoch &&
+            record.lastUploadCompletedEpoch <= startEpoch
+          ) {
             setServerClipDisplay(record, getRes.blob, serverHash, getRes.mediaType);
           }
 
-          if (withdrawn.aborted && withdrawn.deferredChecksRemaining > 0 && !isManualRetry) {
+          if (withdrawn.aborted && !isManualRetry) {
             // Aborted upload could still commit late on the server; keep verifying.
             withdrawn.inFlight = false;
-            scheduleNextDeferredCheck(record, withdrawn);
+            if (withdrawn.deferredChecksRemaining > 0) {
+              scheduleNextDeferredCheck(record, withdrawn);
+            } else {
+              scheduleUncertainWatchCheck(record, withdrawn);
+            }
             return;
           }
 
-          // Either not aborted or deferred checks completed with take A intact.
+          // Not aborted (or manual retry confirmed A): resolve this withdrawn op.
           // Keep withdrawn.hash in record.withdrawnHashes so any even-later commit
           // is still caught on reopen/reconcile.
           clearWithdrawnTimer(withdrawn);
@@ -457,13 +521,20 @@ export function createPronunciationController(options = {}) {
           record.withdrawnTakes.delete(withdrawn.uploadId);
         }
       } else if (getRes.status === 404) {
-        if (record.pendingUploads.size === 0) {
+        if (
+          record.pendingUploads.size === 0 &&
+          record.lastUploadCompletedEpoch <= startEpoch
+        ) {
           clearServerClipDisplay(record);
         }
-        if (withdrawn.aborted && withdrawn.deferredChecksRemaining > 0 && !isManualRetry) {
+        if (withdrawn.aborted && !isManualRetry) {
           // Early 404 or early DELETE 204 before a late-committing aborted POST.
           withdrawn.inFlight = false;
-          scheduleNextDeferredCheck(record, withdrawn);
+          if (withdrawn.deferredChecksRemaining > 0) {
+            scheduleNextDeferredCheck(record, withdrawn);
+          } else {
+            scheduleUncertainWatchCheck(record, withdrawn);
+          }
           return;
         }
         clearWithdrawnTimer(withdrawn);
@@ -471,6 +542,12 @@ export function createPronunciationController(options = {}) {
         record.withdrawnTakes.delete(withdrawn.uploadId);
       } else {
         // Transient GET failure (e.g. 503 or network error): NEVER send blind DELETE!
+        if (isBackgroundWatch) {
+          withdrawn.inFlight = false;
+          scheduleUncertainWatchCheck(record, withdrawn);
+          return;
+        }
+
         withdrawn.sawTransientError = true;
         withdrawn.error =
           getRes.error || "No se pudo verificar el estado de la grabación retirada.";
@@ -486,6 +563,11 @@ export function createPronunciationController(options = {}) {
       withdrawn.inFlight = false;
       updateCleanupSummary(record);
       notify();
+    }
+
+    if (reconcileAfter412) {
+      await restoreRecording(record.cardId, { isDemo: false });
+      return;
     }
 
     if (withdrawn.rerunRequested && record.withdrawnTakes.has(withdrawn.uploadId)) {
@@ -508,6 +590,7 @@ export function createPronunciationController(options = {}) {
         hash,
         settled: true,
         aborted: false,
+        abortUncertain: false,
         committed: true,
         status: "verifying",
         error: "",
@@ -522,13 +605,20 @@ export function createPronunciationController(options = {}) {
     updateCleanupSummary(record);
     notify();
 
-    const delRes = await api.deletePronunciationRecording(record.cardId);
+    const delRes = await api.deletePronunciationRecording(record.cardId, {
+      ifMatch: hash,
+    });
+    let reconcileAfter412 = false;
     if (delRes.ok) {
       record.mutationEpoch += 1;
       record.lastDeleteCompletedEpoch = record.mutationEpoch;
       clearServerClipDisplay(record);
       withdrawn.status = "resolved";
       record.withdrawnTakes.delete(syntheticId);
+    } else if (delRes.status === 412) {
+      withdrawn.status = "resolved";
+      record.withdrawnTakes.delete(syntheticId);
+      reconcileAfter412 = true;
     } else {
       withdrawn.status = "failed";
       withdrawn.error = delRes.error || "No se pudo eliminar la grabación retirada.";
@@ -536,6 +626,9 @@ export function createPronunciationController(options = {}) {
     }
     updateCleanupSummary(record);
     notify();
+    if (reconcileAfter412) {
+      await restoreRecording(record.cardId, { isDemo: false });
+    }
   }
 
   async function restoreRecording(cardId, { isDemo = demoMode } = {}) {
@@ -553,14 +646,22 @@ export function createPronunciationController(options = {}) {
     const res = await api.getPronunciationRecording(record.cardId);
     if (seq !== record.restoreSeq || res.aborted) return;
 
-    // A DELETE 204 completed after this GET started: never resurrect deleted audio.
-    if (record.lastDeleteCompletedEpoch > startEpoch) {
+    // A DELETE 204 or POST 201 completed after this GET started: never overwrite
+    // the newer mutation's state with a stale GET response.
+    if (
+      record.lastDeleteCompletedEpoch > startEpoch ||
+      record.lastUploadCompletedEpoch > startEpoch
+    ) {
       return;
     }
 
     if (res.ok && res.blob) {
       const hash = await computeBlobSha256(res.blob, cryptoObj);
-      if (seq !== record.restoreSeq || record.lastDeleteCompletedEpoch > startEpoch) {
+      if (
+        seq !== record.restoreSeq ||
+        record.lastDeleteCompletedEpoch > startEpoch ||
+        record.lastUploadCompletedEpoch > startEpoch
+      ) {
         return;
       }
 
@@ -774,6 +875,14 @@ export function createPronunciationController(options = {}) {
       record.captureError = "";
       // User intentionally uploaded this clip with consent on.
       record.withdrawnHashes.delete(hash);
+      for (const [wId, w] of record.withdrawnTakes.entries()) {
+        if (w.abortUncertain && w.status === "watching") {
+          clearWithdrawnTimer(w);
+          w.status = "resolved";
+          record.withdrawnTakes.delete(wId);
+        }
+      }
+      updateCleanupSummary(record);
 
       if (record.pendingDeletes.size > 0) {
         record.needsReconcile = true;
@@ -817,6 +926,7 @@ export function createPronunciationController(options = {}) {
       if (prev && (!card || String(card.card_id) !== prev.cardId)) {
         abortLocalCapture(prev);
         invalidateInFlightCompare(prev);
+        pauseWatchingTimers(prev);
       }
 
       activeCard = card && isPronunciationEligible(card) ? card : null;
@@ -850,6 +960,7 @@ export function createPronunciationController(options = {}) {
       if (prev) {
         abortLocalCapture(prev);
         invalidateInFlightCompare(prev);
+        pauseWatchingTimers(prev);
       }
       activeCard = null;
       notify();
@@ -862,6 +973,7 @@ export function createPronunciationController(options = {}) {
       if (prev) {
         abortLocalCapture(prev);
         invalidateInFlightCompare(prev);
+        pauseWatchingTimers(prev);
       }
       if (!next) {
         // Leaving Demo mode: clear ephemeral demo blob URLs, but NEVER clear realRecords!
@@ -1044,6 +1156,7 @@ export function createPronunciationController(options = {}) {
               hash: uploadOp.hash,
               settled: false,
               aborted: false,
+              abortUncertain: false,
               committed: false,
               status: "verifying",
               error: "",
@@ -1225,6 +1338,7 @@ export function createPronunciationController(options = {}) {
             hash: uploadOp.hash,
             settled: false,
             aborted: false,
+            abortUncertain: false,
             committed: false,
             status: "verifying",
             error: "",
@@ -1261,11 +1375,16 @@ export function createPronunciationController(options = {}) {
       if (!rec) return;
 
       // Deleting immediately aborts any in-progress local capture (including
-      // stopping & hashing phases) so its stop/hash callback can never upload (#142, #146).
+      // stopping & hashing phases) and invalidates any in-flight Compare so
+      // stale recorded-mode feedback or callbacks can never surface (#142, #146).
       abortLocalCapture(rec);
+      invalidateInFlightCompare(rec);
 
       if (demoMode) {
         clearServerClipDisplay(rec);
+        if (rec.compareResult && rec.compareResult.recording_status === "recorded") {
+          rec.compareResult = null;
+        }
         rec.serverClipError = "";
         notify();
         return;
@@ -1291,6 +1410,12 @@ export function createPronunciationController(options = {}) {
       if (res.ok) {
         rec.mutationEpoch += 1;
         rec.lastDeleteCompletedEpoch = rec.mutationEpoch;
+        // Invalidate any Compare started before or during DELETE 204 and clear
+        // stale recorded-mode comparison results.
+        invalidateInFlightCompare(rec);
+        if (rec.compareResult && rec.compareResult.recording_status === "recorded") {
+          rec.compareResult = null;
+        }
         // Immediately clear any saved clip & playback URL so deleted audio is
         // never left playable (including bfcache restore & overlapping POST cases).
         clearServerClipDisplay(rec);
@@ -1361,6 +1486,7 @@ export function createPronunciationController(options = {}) {
 
       invalidateInFlightCompare(rec);
       const seq = rec.compareSeq;
+      const startDeleteEpoch = rec.lastDeleteCompletedEpoch;
       const abortCtrl = new AbortController();
       rec.compareAbort = abortCtrl;
       rec.compareLoading = true;
@@ -1371,7 +1497,9 @@ export function createPronunciationController(options = {}) {
         signal: abortCtrl.signal,
       });
 
-      if (seq !== rec.compareSeq || res.aborted) return;
+      if (seq !== rec.compareSeq || res.aborted || rec.lastDeleteCompletedEpoch > startDeleteEpoch) {
+        return;
+      }
       rec.compareAbort = null;
       rec.compareLoading = false;
       if (res.ok && res.data) {

@@ -234,6 +234,7 @@ function createHarness(apiOverrides = {}, opts = {}) {
     setTimeoutFn: timers.setTimeoutFn,
     clearTimeoutFn: timers.clearTimeoutFn,
     deferredCheckDelaysMs: opts.deferredCheckDelaysMs ?? [10, 20, 30],
+    uncertainPollIntervalMs: opts.uncertainPollIntervalMs ?? 50,
   });
 
   return {
@@ -1370,4 +1371,347 @@ test("switching cards tears down active local capture without leaking state to c
   assert.equal(controller.getViewState().cardId, "43");
   assert.equal(controller.getViewState().capturePhase, "idle");
   assert.equal(calls.post.length, 0);
+});
+
+/* ==========================================================================
+   Sol Round 1 (#147) Blocking Findings Regressions
+   ========================================================================== */
+
+test("Sol #147 (1) withdrawn B committing after all initial deferred GETs returned A is cleaned up while staying on card", async () => {
+  const blobA = makeBlob("saved-take-A-stay");
+  const blobB = makeBlob("late-withdrawn-B-stay");
+  const hashA = await computeBlobSha256(blobA);
+  const hashB = await computeBlobSha256(blobB);
+  let serverState = "A";
+
+  const { controller, calls, timers } = createHarness(
+    {
+      getPronunciationRecording: async () => {
+        if (serverState === "A") {
+          return { ok: true, status: 200, blob: blobA, mediaType: "audio/webm", error: "" };
+        }
+        if (serverState === "B") {
+          return { ok: true, status: 200, blob: blobB, mediaType: "audio/webm", error: "" };
+        }
+        return { ok: false, status: 404, blob: null, mediaType: "", error: "Not found" };
+      },
+      uploadPronunciationRecording: (_cardId, _blob, { signal }) =>
+        new Promise((resolve) => {
+          signal.addEventListener("abort", () => {
+            resolve({ ok: false, status: -1, data: null, error: "Solicitud cancelada", aborted: true });
+          });
+        }),
+      deletePronunciationRecording: async (_cardId, reqOpts) => {
+        assert.equal(reqOpts?.ifMatch, hashB);
+        serverState = "404";
+        return { ok: true, status: 204, data: null, error: "" };
+      },
+    },
+    { deferredCheckDelaysMs: [10, 20], uncertainPollIntervalMs: 50 }
+  );
+
+  controller.activateCard(CARD_1);
+  await flushMicrotasks();
+  assert.equal(controller.getViewState().serverClipHash, hashA);
+
+  // Start upload B and withdraw consent mid-upload -> AbortError
+  controller.setConsent(true);
+  await controller.startRecording();
+  const rec = ControllableMediaRecorder.instances.at(-1);
+  rec.emitData(blobB);
+  controller.stopRecording();
+  rec.emitStop();
+  await flushMicrotasks();
+
+  controller.setConsent(false);
+  await flushMicrotasks();
+
+  // Exhaust all initial deferred checks while server still returns A
+  await timers.runNext(); // deferred check 1 -> A
+  await timers.runNext(); // deferred check 2 -> A (transitions to resilient watch)
+  assert.equal(calls.delete.length, 0);
+  assert.equal(controller.getViewState().serverClipStatus, "saved");
+  assert.equal(controller.getViewState().serverClipHash, hashA);
+  assert.equal(controller.getViewState().cleanupStatus, "none");
+  assert.equal(timers.pendingCount(), 1);
+
+  // Learner STAYS on the card (NO deactivateCard / activateCard!) when B commits late!
+  serverState = "B";
+  await timers.runNext();
+
+  assert.equal(calls.delete.length, 1);
+  assert.equal(calls.delete[0].reqOpts?.ifMatch, hashB);
+  assert.equal(serverState, "404");
+  assert.equal(controller.getViewState().serverClipStatus, "none");
+  assert.equal(controller.getViewState().serverClipUrl, "");
+  assert.equal(controller.getViewState().cleanupStatus, "none");
+  assert.equal(timers.pendingCount(), 0);
+});
+
+test("Sol #147 (2) cleanup sends If-Match and 412 preserves consented take C saved by another tab", async () => {
+  const blobB = makeBlob("withdrawn-take-B-race");
+  const blobC = makeBlob("other-tab-consented-C");
+  const hashB = await computeBlobSha256(blobB);
+  const hashC = await computeBlobSha256(blobC);
+  const deleteGate = deferred();
+  let serverClip = { blob: blobB, hash: hashB };
+  let getCount = 0;
+
+  const { controller, calls } = createHarness({
+    getPronunciationRecording: async () => {
+      getCount += 1;
+      if (getCount === 1) {
+        return { ok: false, status: 404, blob: null, mediaType: "", error: "Not found" };
+      }
+      if (!serverClip) {
+        return { ok: false, status: 404, blob: null, mediaType: "", error: "Not found" };
+      }
+      return { ok: true, status: 200, blob: serverClip.blob, mediaType: "audio/webm", error: "" };
+    },
+    uploadPronunciationRecording: (_cardId, _blob, { signal }) =>
+      new Promise((resolve) => {
+        signal.addEventListener("abort", () => {
+          resolve({ ok: false, status: -1, data: null, error: "Solicitud cancelada", aborted: true });
+        });
+      }),
+    deletePronunciationRecording: async (_cardId, reqOpts) => {
+      await deleteGate.promise;
+      if (reqOpts?.ifMatch && (!serverClip || serverClip.hash !== reqOpts.ifMatch)) {
+        return { ok: false, status: 412, data: { detail: "Precondition failed" }, error: "Error 412" };
+      }
+      serverClip = null;
+      return { ok: true, status: 204, data: null, error: "" };
+    },
+  });
+
+  controller.activateCard(CARD_1);
+  await flushMicrotasks();
+
+  controller.setConsent(true);
+  await controller.startRecording();
+  const rec = ControllableMediaRecorder.instances.at(-1);
+  rec.emitData(blobB);
+  controller.stopRecording();
+  rec.emitStop();
+  await flushMicrotasks();
+
+  // Withdraw B -> cleanup GET reads B and dispatches DELETE with If-Match: hashB
+  controller.setConsent(false);
+  await flushMicrotasks();
+  assert.equal(calls.delete.length, 1);
+  assert.equal(calls.delete[0].reqOpts?.ifMatch, hashB);
+
+  // Another tab saves consented take C BEFORE the server handles DELETE!
+  serverClip = { blob: blobC, hash: hashC };
+  deleteGate.resolve();
+  await flushMicrotasks();
+
+  // Server returned 412 -> C is preserved, NOT deleted, and reconciled into view state!
+  assert.equal(serverClip?.hash, hashC);
+  assert.equal(controller.getViewState().cleanupStatus, "none");
+  assert.equal(controller.getViewState().serverClipStatus, "saved");
+  assert.equal(controller.getViewState().serverClipHash, hashC);
+});
+
+test("Sol #147 (2b) real api.deletePronunciationRecording forwards If-Match header", async () => {
+  const originalFetch = globalThis.fetch;
+  let capturedHeaders = null;
+  globalThis.fetch = async (_url, init) => {
+    capturedHeaders = init.headers;
+    return new Response(null, { status: 204 });
+  };
+
+  try {
+    const res = await api.deletePronunciationRecording("42", { ifMatch: "abc123" });
+    assert.equal(res.ok, true);
+    assert.equal(res.status, 204);
+    assert.equal(capturedHeaders["If-Match"], "abc123");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Sol #147 (3) delayed restore GET reading stale A cannot overwrite newly saved take B after POST 201", async () => {
+  const restoreGetDef = deferred();
+  const blobA = makeBlob("stale-take-A");
+  const blobB = makeBlob("newly-saved-B");
+  const hashB = await computeBlobSha256(blobB);
+
+  const { controller } = createHarness({
+    getPronunciationRecording: () => restoreGetDef.promise,
+    uploadPronunciationRecording: async (_cardId, blob) => ({
+      ok: true,
+      status: 201,
+      data: { card_id: "42", media_type: "audio/webm", size_bytes: blob.size, expires_in_seconds: 3600 },
+      error: "",
+    }),
+  });
+
+  // Open card -> restore GET (which read A on server) is held in flight
+  controller.activateCard(CARD_1);
+
+  // Learner records and saves B -> POST 201 completes
+  controller.setConsent(true);
+  await controller.startRecording();
+  const rec = ControllableMediaRecorder.instances.at(-1);
+  rec.emitData(blobB);
+  controller.stopRecording();
+  rec.emitStop();
+  await flushMicrotasks();
+
+  assert.equal(controller.getViewState().serverClipStatus, "saved");
+  assert.equal(controller.getViewState().serverClipHash, hashB);
+
+  // Now release the delayed restore GET that read stale A -> MUST NOT overwrite B!
+  restoreGetDef.resolve({
+    ok: true,
+    status: 200,
+    blob: blobA,
+    mediaType: "audio/webm",
+    error: "",
+  });
+  await flushMicrotasks();
+
+  assert.equal(controller.getViewState().serverClipStatus, "saved");
+  assert.equal(controller.getViewState().serverClipHash, hashB);
+});
+
+test("Sol #147 (4) delayed withdrawal verification GET reading A cannot resurrect deleted audio after DELETE 204", async () => {
+  const verifyGetDef = deferred();
+  const blobA = makeBlob("saved-A-before-delete");
+  const blobB = makeBlob("withdrawn-B-verify-race");
+  const hashA = await computeBlobSha256(blobA);
+  let getCount = 0;
+
+  const { controller, calls } = createHarness({
+    getPronunciationRecording: () => {
+      getCount += 1;
+      if (getCount === 1) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          blob: blobA,
+          mediaType: "audio/webm",
+          error: "",
+        });
+      }
+      return verifyGetDef.promise;
+    },
+    uploadPronunciationRecording: (_cardId, _blob, { signal }) =>
+      new Promise((resolve) => {
+        signal.addEventListener("abort", () => {
+          resolve({ ok: false, status: -1, data: null, error: "Solicitud cancelada", aborted: true });
+        });
+      }),
+    deletePronunciationRecording: async () => ({
+      ok: true,
+      status: 204,
+      data: null,
+      error: "",
+    }),
+  });
+
+  controller.activateCard(CARD_1);
+  await flushMicrotasks();
+  assert.equal(controller.getViewState().serverClipStatus, "saved");
+  assert.equal(controller.getViewState().serverClipHash, hashA);
+
+  // Upload B and withdraw consent -> verification GET starts and is held
+  controller.setConsent(true);
+  await controller.startRecording();
+  const rec = ControllableMediaRecorder.instances.at(-1);
+  rec.emitData(blobB);
+  controller.stopRecording();
+  rec.emitStop();
+  await flushMicrotasks();
+
+  controller.setConsent(false);
+  await flushMicrotasks();
+  assert.equal(getCount, 2);
+
+  // User explicitly deletes A -> DELETE 204 completes while verification GET is still held!
+  await controller.deleteRecording();
+  assert.equal(calls.delete.length, 1);
+  assert.equal(controller.getViewState().serverClipStatus, "none");
+  assert.equal(controller.getViewState().serverClipUrl, "");
+
+  // Release the stale verification GET that read A -> MUST NOT resurrect A!
+  verifyGetDef.resolve({
+    ok: true,
+    status: 200,
+    blob: blobA,
+    mediaType: "audio/webm",
+    error: "",
+  });
+  await flushMicrotasks();
+
+  assert.equal(controller.getViewState().serverClipStatus, "none");
+  assert.equal(controller.getViewState().serverClipUrl, "");
+});
+
+test("Sol #147 (5) DELETE 204 invalidates in-flight Compare so stale recorded feedback is discarded", async () => {
+  const compareDef = deferred();
+  const blobA = makeBlob("saved-A-compare-race");
+
+  const { controller, calls } = createHarness({
+    getPronunciationRecording: async () => ({
+      ok: true,
+      status: 200,
+      blob: blobA,
+      mediaType: "audio/webm",
+      error: "",
+    }),
+    comparePronunciation: () => compareDef.promise,
+    deletePronunciationRecording: async () => ({
+      ok: true,
+      status: 204,
+      data: null,
+      error: "",
+    }),
+  });
+
+  controller.activateCard(CARD_1);
+  await flushMicrotasks();
+  assert.equal(controller.getViewState().serverClipStatus, "saved");
+
+  // Start Compare while A exists (response is held in flight)
+  controller.setTranscript("deploy service");
+  const comparePromise = controller.compare();
+  await flushMicrotasks();
+  assert.equal(calls.compare.length, 1);
+  assert.equal(controller.getViewState().compareLoading, true);
+
+  // Complete Delete (DELETE 204) before Compare responds
+  await controller.deleteRecording();
+  assert.equal(calls.delete.length, 1);
+  assert.equal(controller.getViewState().serverClipStatus, "none");
+  assert.equal(controller.getViewState().compareLoading, false);
+
+  // Now deliver the stale Compare response that read A -> MUST be discarded!
+  compareDef.resolve({
+    ok: true,
+    status: 200,
+    data: {
+      card_id: "42",
+      deck_id: "1",
+      kind: "pronunciation",
+      reference_text: "Deploy the service",
+      card_explanation: null,
+      has_recording: true,
+      recording_status: "recorded",
+      matched_terms: ["deploy", "service"],
+      missing_terms: ["the"],
+      extra_terms: [],
+      intelligibility_focus: "Listen for clear content words and natural phrase breaks.",
+      pronunciation_notes: ["Stress the words that carry meaning. Pause between clauses."],
+      workflow_steps: ["Listen", "Shadow", "Record or repeat aloud", "Compare and self-grade"],
+      evaluation_disclaimer: "Term matching uses your transcript. Audio is for self-review.",
+    },
+    error: "",
+  });
+  await comparePromise;
+  await flushMicrotasks();
+
+  assert.equal(controller.getViewState().serverClipStatus, "none");
+  assert.equal(controller.getViewState().compareResult, null);
 });

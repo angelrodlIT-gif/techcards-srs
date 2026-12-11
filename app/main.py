@@ -46,7 +46,16 @@ from app.models import Card, Deck, ErrorLog, GeneratedApproval, Review, Source
 from app.personal_data import delete_rows
 from app.personal_data import router as personal_data_router
 from app.progress import ProgressSummary, summarize_progress
-from app.pronunciation import MAX_BYTES, MEDIA_TYPES, TTL, comparison, recordings, require_loopback
+from app.pronunciation import (
+    MAX_BYTES,
+    MEDIA_TYPES,
+    TTL,
+    clip_sha256,
+    comparison,
+    parse_if_match,
+    recordings,
+    require_loopback,
+)
 from app.remediation import STAR_PREFIX, build_remediation_draft
 from app.review_body import BoundedReviewRoute
 from app.schemas import (
@@ -617,12 +626,38 @@ def get_pronunciation_recording(card_id: int, db: DB, request: Request):
     if clip is None:
         raise HTTPException(404, "Recording not found")
     media_type, audio = clip
-    return Response(audio, media_type=media_type, headers={"Cache-Control": "no-store"})
+    return Response(
+        audio,
+        media_type=media_type,
+        headers={"Cache-Control": "no-store", "ETag": f'"{clip_sha256(audio)}"'},
+    )
 
 
 @app.delete("/study/{card_id}/pronunciation/recording", status_code=204)
-def delete_pronunciation_recording(card_id: int, db: DB, request: Request):
+def delete_pronunciation_recording(
+    card_id: int,
+    db: DB,
+    request: Request,
+    if_match: Annotated[str | None, Header()] = None,
+):
     key = recording_key(pronunciation_card(db, card_id, request))
+    if if_match is not None:
+        expected = parse_if_match(if_match)
+        try:
+            # Lock the matching revision through the conditional cache delete so
+            # a concurrent upload of another consented take cannot be deleted.
+            result = db.execute(
+                update(Card)
+                .where(Card.id == key[0], Card.pronunciation_revision == key[1])
+                .values(pronunciation_revision=Card.pronunciation_revision)
+            )
+            if result.rowcount != 1:
+                raise HTTPException(412, "Recording changed before conditional delete")
+            if not recordings.delete_if_match(key, expected):
+                raise HTTPException(412, "Recording does not match If-Match")
+        finally:
+            db.rollback()
+        return Response(status_code=204)
     result = db.execute(
         update(Card)
         .where(Card.id == key[0], Card.pronunciation_revision == key[1])

@@ -1,3 +1,4 @@
+import hashlib
 import re
 from collections import OrderedDict
 from threading import Lock, Timer
@@ -25,6 +26,23 @@ PROXY_HEADERS = frozenset(
     }
 )
 RecordingKey = tuple[int, str | None]
+
+
+def clip_sha256(audio: bytes) -> str:
+    return hashlib.sha256(audio).hexdigest()
+
+
+def parse_if_match(header: str) -> set[str]:
+    tokens: set[str] = set()
+    for part in header.split(","):
+        token = part.strip()
+        if token.startswith("W/"):
+            token = token[2:].strip()
+        if len(token) >= 2 and token[0] == '"' and token[-1] == '"':
+            token = token[1:-1]
+        if token:
+            tokens.add(token.lower())
+    return tokens
 
 
 class RecordingStore:
@@ -73,6 +91,16 @@ class RecordingStore:
     def delete(self, key: RecordingKey):
         with self._lock:
             self._delete(key)
+
+    def delete_if_match(self, key: RecordingKey, expected_etags: set[str]) -> bool:
+        with self._lock:
+            clip = self._clips.get(key)
+            if clip is None:
+                return False
+            if "*" not in expected_etags and clip_sha256(clip[1]) not in expected_etags:
+                return False
+            self._delete(key)
+            return True
 
     def clear(self):
         with self._lock:

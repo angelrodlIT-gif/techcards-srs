@@ -332,7 +332,8 @@ export const api = {
         .split(";")[0]
         .trim()
         .toLowerCase();
-      return { ok: true, status: 200, blob, mediaType, error: "" };
+      const etag = res.headers.get("etag") || "";
+      return { ok: true, status: 200, blob, mediaType, etag, error: "" };
     } catch (err) {
       if (err?.name === "AbortError") {
         return {
@@ -390,9 +391,11 @@ export const api = {
       return { ok: false, status: 0, data: null, error: formatApiError(0, null) };
     }
   },
-  deletePronunciationRecording(cardId, { signal } = {}) {
+  deletePronunciationRecording(cardId, { signal, ifMatch } = {}) {
+    const headers = ifMatch ? { "If-Match": ifMatch } : {};
     return apiRequest(`/study/${encodeURIComponent(cardId)}/pronunciation/recording`, {
       method: "DELETE",
+      headers,
       signal,
     });
   },

@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import os
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Semaphore
@@ -268,3 +269,43 @@ def test_recording_controls_reject_proxy_headers(client, header, method):
         else "/personal-data/recordings/1"
     )
     assert client.request(method, path, headers={header: "proxy"}).status_code == 403
+
+
+def test_conditional_delete_with_if_match_protects_newer_recording(client):
+    deck = client.post("/decks", json={"name": "Practice"}).json()
+    card = client.post(
+        "/cards",
+        json={"deck_id": deck["id"], "front": "Repeat", "back": "Deploy the service"},
+    ).json()
+    recording = f"/study/{card['id']}/pronunciation/recording"
+
+    hash_b = hashlib.sha256(b"take-B").hexdigest()
+    hash_c = hashlib.sha256(b"take-C").hexdigest()
+
+    assert client.post(recording, content=b"take-B", headers=HEADERS).status_code == 201
+    replay_b = client.get(recording)
+    assert replay_b.status_code == 200
+    assert replay_b.headers["etag"] == f'"{hash_b}"'
+
+    # Another tab saves consented take C between cleanup's GET(B) and DELETE(If-Match: B).
+    assert client.post(recording, content=b"take-C", headers=HEADERS).status_code == 201
+    assert client.get(recording).headers["etag"] == f'"{hash_c}"'
+
+    # Conditional DELETE with B's hash (unquoted or quoted) MUST return 412 and preserve C.
+    assert client.delete(recording, headers={"If-Match": hash_b}).status_code == 412
+    assert client.delete(recording, headers={"If-Match": f'"{hash_b}"'}).status_code == 412
+    replay_c = client.get(recording)
+    assert replay_c.status_code == 200
+    assert replay_c.content == b"take-C"
+
+    # Conditional DELETE with matching hash C deletes C.
+    assert client.delete(recording, headers={"If-Match": hash_c}).status_code == 204
+    assert client.get(recording).status_code == 404
+
+    # Conditional DELETE when no clip exists returns 412.
+    assert client.delete(recording, headers={"If-Match": hash_c}).status_code == 412
+
+    # Unconditional DELETE without If-Match keeps working as before.
+    assert client.post(recording, content=b"take-D", headers=HEADERS).status_code == 201
+    assert client.delete(recording).status_code == 204
+    assert client.get(recording).status_code == 404
