@@ -272,7 +272,7 @@ test("#22 eligibility rules and core listen/shadow/record/compare/fallback workf
   assert.equal(ctrl.getSnapshot().compareResult.recording_status, "microphone_denied_fallback");
 });
 
-test("#136: preserve server clip A when take B starts before restore GET resolves + transient GET recovery", async () => {
+test("#136: preserve server clip A when take B starts before refresh restore GET resolves + transient GET recovery", async () => {
   const media = createFakeMediaHarness();
   const restoreGate = deferred();
   let getCount = 0;
@@ -280,7 +280,10 @@ test("#136: preserve server clip A when take B starts before restore GET resolve
   const api = {
     async pronunciationRecordingGet() {
       getCount += 1;
-      if (getCount === 1) return restoreGate.promise;
+      if (getCount === 1) {
+        return { ok: false, status: 404, blob: null, etag: '"r0:none"', error: "", aborted: false };
+      }
+      if (getCount === 2) return restoreGate.promise;
       return { ok: false, status: 503, blob: null, etag: "", error: "Unavailable", aborted: false };
     },
   };
@@ -294,13 +297,14 @@ test("#136: preserve server clip A when take B starts before restore GET resolve
   });
 
   ctrl.setConsent(true);
-  const openPromise = ctrl.openCard(makeCard("10"));
+  await ctrl.openCard(makeCard("10"));
 
-  // Start recording take B before restore GET resolves
+  // Start a refresh restore GET and start recording take B before it resolves
+  const refreshPromise = ctrl.restoreRecording("10");
   await ctrl.startRecording();
   assert.equal(ctrl.getSnapshot().captureState, "recording");
 
-  // Now restore GET resolves with take A
+  // Now refresh restore GET resolves with take A
   restoreGate.resolve({
     ok: true,
     status: 200,
@@ -310,7 +314,7 @@ test("#136: preserve server clip A when take B starts before restore GET resolve
     error: "",
     aborted: false,
   });
-  await openPromise;
+  await refreshPromise;
   await flushMicrotasks();
 
   // Cancel B -> A must still be saved and deletable!
@@ -811,7 +815,6 @@ test("#144 & #146 & #158: real AbortController withdrawal never deletes take A, 
 
 test("#144 Finding 4: reopen while replacement B is pending -> GET returns A before B fails 503 -> preserves A", async () => {
   const media = createFakeMediaHarness();
-  const get1 = deferred();
   const get2 = deferred();
   const postB = deferred();
   let getIdx = 0;
@@ -819,7 +822,18 @@ test("#144 Finding 4: reopen while replacement B is pending -> GET returns A bef
   const api = {
     pronunciationRecordingGet() {
       getIdx += 1;
-      return getIdx === 1 ? get1.promise : get2.promise;
+      if (getIdx === 1) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          blob: makeBlob("A"),
+          mediaType: "audio/webm",
+          etag: '"r0:A"',
+          error: "",
+          aborted: false,
+        });
+      }
+      return get2.promise;
     },
     pronunciationRecordingUpload() {
       return postB.promise;
@@ -835,7 +849,7 @@ test("#144 Finding 4: reopen while replacement B is pending -> GET returns A bef
   });
 
   ctrl.setConsent(true);
-  const open1 = ctrl.openCard(makeCard("55"));
+  await ctrl.openCard(makeCard("55"));
   await ctrl.startRecording();
   media.recorders[0].emitData("B");
   ctrl.stopRecording();
@@ -857,8 +871,6 @@ test("#144 Finding 4: reopen while replacement B is pending -> GET returns A bef
   // B now fails with 503 -> A must remain saved and playable!
   postB.resolve({ ok: false, status: 503, data: null, etag: "", error: "503", aborted: false });
   await flushMicrotasks();
-  get1.resolve({ ok: false, status: 404, blob: null, etag: '"r0:none"', error: "", aborted: false });
-  await open1;
 
   assert.equal(ctrl.getSnapshot().recordingStatus, "saved");
   assert.equal(ctrl.getSnapshot().displayedEtag, '"r0:A"');
@@ -1402,4 +1414,339 @@ test("#150 Findings 2 & 3 + #156 Finding 2: pre-DELETE GET cannot republish, wit
   cleanupGetGate.resolve({ ok: false, status: 404, blob: null, etag: '"r0:none"', error: "", aborted: false });
   await flushMicrotasks();
   assert.ok(timers2.activeCount >= 1);
+});
+
+test("#159 Finding 1: block recording while initial restore is pending/failed, require If-Match, and ignore delayed restore after 201", async () => {
+  const media = createFakeMediaHarness();
+  const initialGetGate = deferred();
+  const retryGetGate = deferred();
+  const delayedRefreshGate = deferred();
+  let getIdx = 0;
+  const uploadIfMatches = [];
+
+  const api = {
+    pronunciationRecordingGet() {
+      getIdx += 1;
+      if (getIdx === 1) return initialGetGate.promise;
+      if (getIdx === 2) return retryGetGate.promise;
+      return delayedRefreshGate.promise;
+    },
+    async pronunciationRecordingUpload(_id, _blob, opts) {
+      uploadIfMatches.push(opts.ifMatch || "");
+      return { ok: true, status: 201, data: {}, etag: '"r0:new"', error: "", aborted: false };
+    },
+  };
+
+  const ctrl = new PronunciationController({
+    api,
+    storage: createMemoryStorage(),
+    urlApi: createFakeUrlApi(),
+    mediaDevices: media.mediaDevices,
+    MediaRecorderCtor: media.MediaRecorderCtor,
+  });
+
+  ctrl.setConsent(true);
+  const openP = ctrl.openCard(makeCard("101"));
+
+  // While initial restore GET is pending, recording must be blocked
+  assert.equal(ctrl.getSnapshot().canRecord, false);
+  await ctrl.startRecording();
+  assert.equal(ctrl.getSnapshot().captureState, "idle");
+  assert.equal(media.recorders.length, 0);
+  assert.equal(uploadIfMatches.length, 0);
+
+  // If initial restore fails with 503 (unknown server state), recording remains blocked
+  initialGetGate.resolve({ ok: false, status: 503, blob: null, etag: "", error: "503", aborted: false });
+  await openP;
+  assert.equal(ctrl.getSnapshot().recordingStatus, "error");
+  assert.equal(ctrl.getSnapshot().canRecord, false);
+  await ctrl.startRecording();
+  assert.equal(ctrl.getSnapshot().captureState, "idle");
+  assert.equal(media.recorders.length, 0);
+
+  // Retry restore succeeds with 404 + ETag -> recording is now allowed with known If-Match
+  const retryP = ctrl.restoreRecording("101");
+  retryGetGate.resolve({ ok: false, status: 404, blob: null, etag: '"r0:none"', error: "", aborted: false });
+  await retryP;
+  assert.equal(ctrl.getSnapshot().canRecord, true);
+
+  // Start a slow refresh GET, then record & upload -> POST sends If-Match and wins with 201
+  const delayedRefresh = ctrl.restoreRecording("101");
+  await ctrl.startRecording();
+  media.recorders[0].emitData("new-take");
+  ctrl.stopRecording();
+  await flushMicrotasks();
+
+  assert.deepEqual(uploadIfMatches, ['"r0:none"']);
+  assert.equal(ctrl.getSnapshot().recordingStatus, "saved");
+  assert.equal(ctrl.getSnapshot().displayedEtag, '"r0:new"');
+
+  // Delayed refresh GET resolves late with an old take -> MUST NOT overwrite newly saved take!
+  delayedRefreshGate.resolve({
+    ok: true,
+    status: 200,
+    blob: makeBlob("old-take"),
+    mediaType: "audio/webm",
+    etag: '"r0:old"',
+    error: "",
+    aborted: false,
+  });
+  await delayedRefresh;
+  assert.equal(ctrl.getSnapshot().recordingStatus, "saved");
+  assert.equal(ctrl.getSnapshot().displayedEtag, '"r0:new"');
+});
+
+test("#159 Finding 2: withdrawing consent in Demo mode aborts real upload, writes cleanup marker, and never exposes late 201", async () => {
+  const media = createFakeMediaHarness();
+  const timers = createFakeTimers();
+  const storage = createMemoryStorage();
+  const uploadGate = deferred();
+  let uploadAborted = false;
+  const deleteCalls = [];
+  let serverClip = null;
+
+  const api = {
+    async pronunciationRecordingGet() {
+      if (!serverClip) {
+        return { ok: false, status: 404, blob: null, etag: '"r0:none"', error: "", aborted: false };
+      }
+      return {
+        ok: true,
+        status: 200,
+        blob: serverClip.blob,
+        mediaType: "audio/webm",
+        etag: serverClip.etag,
+        error: "",
+        aborted: false,
+      };
+    },
+    async pronunciationRecordingUpload(_id, _blob, { signal }) {
+      signal.addEventListener("abort", () => {
+        uploadAborted = true;
+      });
+      return uploadGate.promise;
+    },
+    async pronunciationRecordingDelete(_id, opts) {
+      deleteCalls.push(opts.ifMatch || "");
+      serverClip = null;
+      return { ok: true, status: 204, etag: '"r1:none"', error: "", aborted: false };
+    },
+  };
+
+  const ctrl = new PronunciationController({
+    api,
+    storage,
+    urlApi: createFakeUrlApi(),
+    mediaDevices: media.mediaDevices,
+    MediaRecorderCtor: media.MediaRecorderCtor,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+  });
+
+  await ctrl.openCard(makeCard("102"));
+  ctrl.setConsent(true);
+  await ctrl.startRecording();
+  media.recorders[0].emitData("withdrawn-in-demo");
+  ctrl.stopRecording();
+  await flushMicrotasks();
+
+  // Switch to Demo mode while real upload is in flight, then withdraw consent
+  ctrl.setDemoMode(true);
+  await ctrl.openCard(makeCard("102"));
+  ctrl.setConsent(false);
+  await flushMicrotasks();
+
+  assert.equal(uploadAborted, true);
+  assert.equal(ctrl.storage.hasPendingWithdrawals("102"), true);
+
+  // Late 201 arrives despite abort -> must tombstone & DELETE, never expose as saved!
+  serverClip = { blob: makeBlob("withdrawn-in-demo"), etag: '"r0:late"' };
+  uploadGate.resolve({ ok: true, status: 201, data: {}, etag: '"r0:late"', error: "", aborted: false });
+  await flushMicrotasks();
+
+  assert.deepEqual(deleteCalls, ['"r0:late"']);
+
+  // Returning to real mode must NOT expose the withdrawn take
+  ctrl.setDemoMode(false);
+  await ctrl.openCard(makeCard("102"));
+  await flushMicrotasks();
+  assert.notEqual(ctrl.getSnapshot().recordingStatus, "saved");
+  assert.equal(ctrl.getSnapshot().recordingUrl, "");
+});
+
+test("#159 Finding 3: withdrawing consent during definitive 412 reconciliation never deletes another tab's byte-identical take", async () => {
+  const media = createFakeMediaHarness();
+  const storage = createMemoryStorage();
+  const reconcileGetGate = deferred();
+  const deleteCalls = [];
+  let getIdx = 0;
+
+  const api = {
+    pronunciationRecordingGet() {
+      getIdx += 1;
+      if (getIdx === 1) {
+        return Promise.resolve({
+          ok: false,
+          status: 404,
+          blob: null,
+          etag: '"r0:none"',
+          error: "",
+          aborted: false,
+        });
+      }
+      return reconcileGetGate.promise;
+    },
+    async pronunciationRecordingUpload() {
+      return {
+        ok: false,
+        status: 412,
+        data: { detail: "Precondition failed" },
+        etag: '"r0:tabB"',
+        error: "412",
+        aborted: false,
+      };
+    },
+    async pronunciationRecordingDelete(_id, opts) {
+      deleteCalls.push(opts.ifMatch || "");
+      return { ok: true, status: 204, etag: '"r1:none"', error: "", aborted: false };
+    },
+  };
+
+  const ctrl = new PronunciationController({
+    api,
+    storage,
+    urlApi: createFakeUrlApi(),
+    mediaDevices: media.mediaDevices,
+    MediaRecorderCtor: media.MediaRecorderCtor,
+  });
+
+  await ctrl.openCard(makeCard("103"));
+  ctrl.setConsent(true);
+  await ctrl.startRecording();
+  media.recorders[0].emitData("same-bytes-as-tab-B");
+  ctrl.stopRecording();
+  await flushMicrotasks();
+
+  // POST got definitive 412 and reconciliation GET is pending; withdraw consent now
+  ctrl.setConsent(false);
+  assert.equal(ctrl.storage.hasPendingWithdrawals("103"), false);
+
+  // Reconciliation GET resolves with Tab B's byte-identical consented take
+  reconcileGetGate.resolve({
+    ok: true,
+    status: 200,
+    blob: makeBlob("same-bytes-as-tab-B"),
+    mediaType: "audio/webm",
+    etag: '"r0:tabB"',
+    error: "",
+    aborted: false,
+  });
+  await flushMicrotasks();
+
+  assert.equal(deleteCalls.length, 0);
+  assert.equal(ctrl.getSnapshot().recordingStatus, "saved");
+  assert.equal(ctrl.getSnapshot().displayedEtag, '"r0:tabB"');
+});
+
+test("#159 Finding 4: 404 refresh clears lastKnownGoodClip so subsequent 503 upload failure cannot resurrect deleted/evicted audio", async () => {
+  const media = createFakeMediaHarness();
+  let getIdx = 0;
+
+  const api = {
+    async pronunciationRecordingGet() {
+      getIdx += 1;
+      if (getIdx === 1) {
+        return {
+          ok: true,
+          status: 200,
+          blob: makeBlob("evicted-A"),
+          mediaType: "audio/webm",
+          etag: '"r0:A"',
+          error: "",
+          aborted: false,
+        };
+      }
+      return { ok: false, status: 404, blob: null, etag: '"r1:none"', error: "", aborted: false };
+    },
+    async pronunciationRecordingUpload() {
+      return { ok: false, status: 503, data: null, etag: "", error: "Unavailable (503)", aborted: false };
+    },
+  };
+
+  const ctrl = new PronunciationController({
+    api,
+    storage: createMemoryStorage(),
+    urlApi: createFakeUrlApi(),
+    mediaDevices: media.mediaDevices,
+    MediaRecorderCtor: media.MediaRecorderCtor,
+  });
+
+  await ctrl.openCard(makeCard("104"));
+  assert.equal(ctrl.getSnapshot().recordingStatus, "saved");
+  assert.equal(ctrl.getSnapshot().displayedEtag, '"r0:A"');
+
+  // Refresh receives 404 (A deleted or evicted)
+  await ctrl.handlePageShow();
+  assert.equal(ctrl.getSnapshot().recordingStatus, "none");
+  assert.equal(ctrl.getSnapshot().recordingUrl, "");
+
+  // Next upload fails with 503 -> must NOT resurrect A!
+  ctrl.setConsent(true);
+  await ctrl.startRecording();
+  media.recorders[0].emitData("failed-B");
+  ctrl.stopRecording();
+  await flushMicrotasks();
+
+  assert.equal(ctrl.getSnapshot().recordingStatus, "none");
+  assert.equal(ctrl.getSnapshot().recordingUrl, "");
+  assert.equal(ctrl.getSnapshot().displayedEtag, "");
+  assert.match(ctrl.getSnapshot().recordingError, /503/);
+});
+
+test("#159 Finding 5: typing a transcript notifies snapshot to enable Compare and clearing it disables Compare", async () => {
+  const snapshots = [];
+
+  const ctrl = new PronunciationController({
+    api: {
+      async pronunciationRecordingGet() {
+        return { ok: false, status: 404, blob: null, etag: '"r0:none"', error: "", aborted: false };
+      },
+    },
+    storage: createMemoryStorage(),
+    urlApi: createFakeUrlApi(),
+    onChange: (snap) => {
+      snapshots.push(snap);
+    },
+  });
+
+  await ctrl.openCard(makeCard("105"));
+  assert.equal(ctrl.getSnapshot().recordingStatus, "none");
+  assert.equal(ctrl.getSnapshot().fallbackMode, false);
+  assert.equal(ctrl.getSnapshot().canCompare, false);
+
+  snapshots.length = 0;
+
+  // Whitespace-only does not enable Compare or notify
+  ctrl.setSpokenTranscript("   ");
+  assert.equal(ctrl.getSnapshot().canCompare, false);
+  assert.equal(snapshots.length, 0);
+
+  // Typing non-empty transcript flips canCompare false -> true and notifies once
+  ctrl.setSpokenTranscript("D");
+  assert.equal(ctrl.getSnapshot().canCompare, true);
+  assert.equal(snapshots.length, 1);
+  assert.equal(snapshots[0].canCompare, true);
+  assert.equal(snapshots[0].spokenTranscript, "D");
+
+  // Further keystrokes while canCompare stays true do NOT trigger redundant full re-renders
+  ctrl.setSpokenTranscript("Deploy");
+  assert.equal(ctrl.getSnapshot().canCompare, true);
+  assert.equal(ctrl.getSnapshot().spokenTranscript, "Deploy");
+  assert.equal(snapshots.length, 1);
+
+  // Clearing transcript flips canCompare true -> false and notifies once
+  ctrl.setSpokenTranscript("");
+  assert.equal(ctrl.getSnapshot().canCompare, false);
+  assert.equal(snapshots.length, 2);
+  assert.equal(snapshots[1].canCompare, false);
 });

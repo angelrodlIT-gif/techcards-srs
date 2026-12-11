@@ -295,6 +295,20 @@ function hasUnsavedMainFormInput() {
 }
 
 function render() {
+  const activeEl = document.activeElement;
+  const focusState =
+    activeEl &&
+    mainEl.contains(activeEl) &&
+    activeEl.id &&
+    (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA")
+      ? {
+          id: activeEl.id,
+          start: activeEl.selectionStart,
+          end: activeEl.selectionEnd,
+          dir: activeEl.selectionDirection,
+        }
+      : null;
+
   updateChrome();
   const ctx = { state, actions };
   let content;
@@ -316,6 +330,24 @@ function render() {
       break;
   }
   mainEl.replaceChildren(content);
+
+  if (focusState) {
+    const nextEl = document.getElementById(focusState.id);
+    if (nextEl && mainEl.contains(nextEl)) {
+      nextEl.focus({ preventScroll: true });
+      if (
+        typeof nextEl.setSelectionRange === "function" &&
+        focusState.start !== null &&
+        focusState.end !== null
+      ) {
+        try {
+          nextEl.setSelectionRange(focusState.start, focusState.end, focusState.dir || "none");
+        } catch {
+          // Ignore selection range errors on unsupported input types
+        }
+      }
+    }
+  }
 }
 
 /* ==========================================================================
@@ -1105,9 +1137,11 @@ const actions = {
   },
   pronunciationSetTranscript(value) {
     pronunciation.setSpokenTranscript(value);
+    state.pronunciation = pronunciation.getSnapshot();
   },
   pronunciationSetNotes(value) {
     pronunciation.setLearnerNotes(value);
+    state.pronunciation = pronunciation.getSnapshot();
   },
   pronunciationCompare() {
     return pronunciation.compare();

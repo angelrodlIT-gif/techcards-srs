@@ -430,6 +430,7 @@ export class PronunciationController {
         compareError: "",
         hasPendingUploads: false,
         hasPendingWithdrawals: false,
+        canRecord: false,
         canDelete: false,
         canRetryRestore: false,
         canCompare: false,
@@ -442,6 +443,10 @@ export class PronunciationController {
         : true;
     const hasPendingWithdrawals = !this.demoMode && this.storage.hasPendingWithdrawals(cardId);
     const hasSavedClip = record.recordingStatus === "saved" && Boolean(record.recordingUrl);
+    const hasKnownServerState =
+      this.demoMode || Boolean(record.displayedEtag || record.serverEtag);
+    const canRecord =
+      this.consentGranted && record.captureState === "idle" && hasKnownServerState;
     const canDelete =
       hasSavedClip ||
       record.recordingStatus === "error" ||
@@ -477,6 +482,7 @@ export class PronunciationController {
       compareError: record.compareError,
       hasPendingUploads: record.activeUploads.size > 0,
       hasPendingWithdrawals,
+      canRecord,
       canDelete,
       canRetryRestore,
       canCompare,
@@ -497,9 +503,12 @@ export class PronunciationController {
   setSpokenTranscript(value) {
     if (this.activeCardId === null) return;
     const record = this._getRecord(this.activeCardId);
+    const prevCanCompare = this.getSnapshot(this.activeCardId).canCompare;
     record.spokenTranscript = String(value ?? "");
-    // Don't force full re-render on every keystroke unless caller wants it;
-    // inputs in views.js bind value directly.
+    const nextCanCompare = this.getSnapshot(this.activeCardId).canCompare;
+    if (prevCanCompare !== nextCanCompare) {
+      this._notify();
+    }
   }
 
   setLearnerNotes(value) {
@@ -566,10 +575,19 @@ export class PronunciationController {
       return;
     }
 
-    // Consent withdrawn! Abort any active capture (including stopping) AND every
-    // active upload across all phases (hashing, POST, conflict-GET, etc.).
+    // Consent withdrawn! Abort any active capture in Demo mode AND always abort
+    // active captures and in-flight uploads on real records even while in Demo mode (#159 Finding 2).
+    if (this.demoMode && this.activeCardId !== null) {
+      this._abortActiveCapture(this._getRecord(this.activeCardId, { demo: true }));
+    }
+    for (const demoRec of this.demoRecords.values()) {
+      if (demoRec.activeCapture) {
+        this._abortActiveCapture(demoRec);
+      }
+    }
+
     const targets = new Set();
-    if (this.activeCardId !== null) targets.add(this.activeCardId);
+    if (!this.demoMode && this.activeCardId !== null) targets.add(String(this.activeCardId));
     for (const [cid, rec] of this.records.entries()) {
       if (rec.activeCapture || rec.activeUploads.size > 0) {
         targets.add(cid);
@@ -577,10 +595,8 @@ export class PronunciationController {
     }
 
     for (const cardId of targets) {
-      const record = this._getRecord(cardId, { demo: this.demoMode });
+      const record = this._getRecord(cardId, { demo: false });
       this._abortActiveCapture(record);
-
-      if (this.demoMode) continue;
 
       let addedWithdrawal = false;
       for (const upload of record.activeUploads.values()) {
@@ -590,8 +606,9 @@ export class PronunciationController {
         } catch {
           // Ignore abort errors
         }
-        // Only persist a server-cleanup withdrawal if POST actually started (or might have)
-        if (upload.phase !== "hashing") {
+        // Only persist a server-cleanup withdrawal if POST is actively in flight
+        // (uncertain commit). Never for "hashing" or after a definitive 412 (#159 Finding 3).
+        if (upload.phase === "uploading") {
           this.storage.addWithdrawal(cardId, {
             id: upload.id,
             blobHash: upload.blobHash,
@@ -652,6 +669,7 @@ export class PronunciationController {
 
       const hadDisplayed = Boolean(record.recordingUrl || record.displayedEtag);
       this._clearDisplayedClip(record);
+      record.lastKnownGoodClip = null;
       if (this.storage.hasPendingWithdrawals(key)) {
         record.recordingStatus = "cleanup_pending";
         this._ensureCleanupScheduled(key, { immediate: false });
@@ -681,6 +699,9 @@ export class PronunciationController {
 
     // Re-check shared storage tombstones AFTER async hash (#156 Finding 3)
     if (etag && this.storage.isTombstoned(key, etag)) {
+      if (record.lastKnownGoodClip?.etag === etag) {
+        record.lastKnownGoodClip = null;
+      }
       if (record.displayedEtag === etag) {
         this._clearDisplayedClip(record);
         record.recordingStatus = "none";
@@ -714,9 +735,14 @@ export class PronunciationController {
       }
     }
 
-    // If a local DELETE completed after this GET started (and this is not a newer pageshow refresh),
-    // never let a pre-DELETE GET republish a deleted clip (#150 Finding 2).
-    if (!fromPageShow && record.lastDeleteCompletedSeq > startMutationSeq) {
+    // If a local DELETE or UPLOAD completed after this GET started, or a newer restore
+    // superseded this GET (unless pageshow refresh), never republish stale audio (#150 Finding 2, #159 Finding 1).
+    if (
+      !fromPageShow &&
+      (record.lastDeleteCompletedSeq > startMutationSeq ||
+        record.lastUploadCompletedSeq > startMutationSeq ||
+        reqSeq !== record.restoreSeq)
+    ) {
       return;
     }
 
@@ -839,6 +865,16 @@ export class PronunciationController {
       return;
     }
     if (record.captureState === "requesting_mic" || record.captureState === "recording") {
+      return;
+    }
+    // Require a resolved server ETag before capturing in real mode so an upload
+    // can never omit If-Match and overwrite an unseen saved take (#159 Finding 1).
+    if (!demo && !record.displayedEtag && !record.serverEtag) {
+      record.captureError =
+        record.recordingStatus === "error"
+          ? "Reintenta verificar la grabación guardada antes de grabar."
+          : "Espera a que termine de verificarse la grabación guardada antes de grabar.";
+      this._notifyIfActive(cardId, { demo });
       return;
     }
 
@@ -1044,13 +1080,23 @@ export class PronunciationController {
       return;
     }
 
+    // Never send POST without a known If-Match precondition (#159 Finding 1)
+    if (!upload.captureBase.etag) {
+      record.activeUploads.delete(uploadId);
+      record.recordingError =
+        "No se pudo verificar el estado previo de la grabación. Revisa el estado actual antes de volver a grabar.";
+      await this.restoreRecording(key);
+      this._notifyIfActive(key, { demo: false });
+      return;
+    }
+
     upload.phase = "uploading";
     record.mutationSeq += 1;
     const postStartSeq = record.mutationSeq;
 
     const res = await this.api.pronunciationRecordingUpload(key, blob, {
       mediaType,
-      ifMatch: upload.captureBase.etag || undefined,
+      ifMatch: upload.captureBase.etag,
       signal: upload.abortController.signal,
     });
 
@@ -1093,17 +1139,14 @@ export class PronunciationController {
       return;
     }
 
-    // CASE 2: 412 Precondition Failed — NEVER auto-retry over unseen/changed state (#150-#158)
+    // CASE 2: 412 Precondition Failed — definite rejection (never committed on server).
+    // Remove from activeUploads BEFORE reconciling so withdrawing consent during the
+    // reconciliation GET never marks it as an uncertain commit or deletes another tab's take (#159 Finding 3).
     if (res.status === 412) {
-      // Keep upload tracked in activeUploads while reconciling so consent withdrawal is respected (#150)
-      upload.phase = "reconciling";
-      try {
-        record.recordingError =
-          res.error || "La grabación cambió en otra pestaña. Revisa el audio actual antes de volver a grabar.";
-        await this.restoreRecording(key);
-      } finally {
-        record.activeUploads.delete(uploadId);
-      }
+      record.activeUploads.delete(uploadId);
+      record.recordingError =
+        res.error || "La grabación cambió en otra pestaña. Revisa el audio actual antes de volver a grabar.";
+      await this.restoreRecording(key);
       this._notifyIfActive(key, { demo: false });
       return;
     }
@@ -1157,7 +1200,11 @@ export class PronunciationController {
       this._notifyIfActive(key, { demo: false });
       return;
     }
-    if (record.lastKnownGoodClip) {
+    if (
+      record.lastKnownGoodClip &&
+      (!record.lastKnownGoodClip.etag ||
+        !this.storage.isTombstoned(key, record.lastKnownGoodClip.etag))
+    ) {
       this._setDisplayedClip(record, {
         ...record.lastKnownGoodClip,
         markConsented: true,
@@ -1343,6 +1390,7 @@ export class PronunciationController {
 
       if (res.status === 404) {
         if (res.etag) record.serverEtag = res.etag;
+        record.lastKnownGoodClip = null;
         // Keep polling while withdrawal is unresolved — NEVER archive after 2 404s (#144, #158 Finding 1)
         if (record.displayedEtag) {
           this._clearDisplayedClip(record);
@@ -1412,6 +1460,9 @@ export class PronunciationController {
 
     // Record tombstone immediately so other tabs/delayed 201s never expose it
     this.storage.addTombstone(key, { etag, blobHash, reason: "withdrawn" });
+    if (record.lastKnownGoodClip?.etag === etag) {
+      record.lastKnownGoodClip = null;
+    }
     if (record.displayedEtag === etag) {
       this._clearDisplayedClip(record);
       record.recordingStatus = "cleanup_pending";

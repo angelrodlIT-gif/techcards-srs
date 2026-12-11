@@ -368,7 +368,7 @@ function renderPronunciationPanel(pron, actions, isRevealed, reveal) {
             {
               type: "button",
               className: "btn btn-secondary btn-sm",
-              disabled: !pron.consentGranted,
+              disabled: !pron.canRecord,
               onClick: actions.pronunciationStartRecording,
             },
             "Grabar intento"
@@ -494,6 +494,7 @@ function renderPronunciationPanel(pron, actions, isRevealed, reveal) {
       { className: "pronunciation-compare-form" },
       h("input", {
         type: "text",
+        id: "pron-transcript-input",
         className: "input",
         placeholder: "Transcripción de lo que dijiste (opcional)",
         "aria-label": "Transcripción hablada",
@@ -502,6 +503,7 @@ function renderPronunciationPanel(pron, actions, isRevealed, reveal) {
       }),
       h("input", {
         type: "text",
+        id: "pron-notes-input",
         className: "input",
         placeholder: "Notas personales de pronunciación (opcional)",
         "aria-label": "Notas personales de pronunciación",
@@ -512,6 +514,7 @@ function renderPronunciationPanel(pron, actions, isRevealed, reveal) {
         "button",
         {
           type: "button",
+          id: "pron-compare-btn",
           className: "btn btn-primary btn-sm",
           disabled: !pron.canCompare,
           onClick: actions.pronunciationCompare,
