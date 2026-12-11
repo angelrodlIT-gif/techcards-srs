@@ -1694,6 +1694,203 @@ select {
   max-width: 100%;
 }
 
+/* Pronunciation & Shadowing Practice Panel */
+.pronunciation-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px;
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+}
+
+.pronunciation-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pronunciation-steps-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pronunciation-step-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  font-size: 0.75rem;
+  color: var(--fg-secondary);
+}
+
+.pronunciation-ref-row,
+.pronunciation-actions,
+.pronunciation-saved-clip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.pronunciation-record-box,
+.pronunciation-compare-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.pronunciation-consent-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  color: var(--fg-secondary);
+  cursor: pointer;
+}
+
+.pronunciation-consent-row input[type="checkbox"] {
+  margin-top: 3px;
+  flex-shrink: 0;
+  accent-color: var(--accent);
+}
+
+.pronunciation-rec-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--danger-surface);
+  border: 1px solid var(--danger-border);
+  color: var(--danger-text);
+  font-size: 0.78125rem;
+  font-weight: 600;
+}
+
+.pronunciation-status-text,
+.pronunciation-clip-meta {
+  margin: 0;
+  font-size: 0.8125rem;
+  color: var(--fg-muted);
+}
+
+.pronunciation-notice,
+.pronunciation-fallback-box {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-surface);
+  border: 1px solid var(--accent-border);
+  color: var(--fg-secondary);
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pronunciation-fallback-box {
+  background: var(--warning-surface);
+  border-color: var(--warning-border);
+}
+
+.pronunciation-feedback {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+}
+
+.pronunciation-feedback-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pronunciation-focus-line {
+  margin: 0;
+  font-size: 0.875rem;
+  color: var(--fg);
+  line-height: 1.5;
+}
+
+.pronunciation-terms-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pronunciation-term-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.term-chip {
+  padding: 3px 9px;
+  border-radius: var(--radius-sm);
+  font-size: 0.78125rem;
+  border: 1px solid var(--border);
+  background: var(--bg-raised);
+  color: var(--fg-secondary);
+}
+
+.term-chip-matched {
+  background: var(--success-surface);
+  border-color: var(--success-border);
+  color: var(--success-text);
+}
+
+.term-chip-missing {
+  background: var(--warning-surface);
+  border-color: var(--warning-border);
+  color: var(--warning-text);
+}
+
+.term-chip-extra {
+  background: var(--accent-surface);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.pronunciation-notes-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pronunciation-notes-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.84375rem;
+  color: var(--fg-secondary);
+  line-height: 1.45;
+}
+
+.pronunciation-disclaimer {
+  margin: 0;
+  font-size: 0.75rem;
+  color: var(--fg-muted);
+  line-height: 1.4;
+}
+
 .study-reveal-prompt {
   padding-top: 8px;
   border-top: 1px solid var(--border);

@@ -13,6 +13,7 @@ import {
   hydrateIcons,
 } from "./components.js";
 import { buildDemoDataset, buildWorstCaseDataset } from "./fixtures.js";
+import { createPronunciationController } from "./pronunciation.js";
 import {
   addDaysToKey,
   computeDeckMastery,
@@ -156,6 +157,14 @@ const modal = createModalManager({
   closeBtn: document.getElementById("modal-close-btn"),
 });
 
+const pronunciation = createPronunciationController({
+  api,
+  onChange: () => {
+    if (state.view === "study") render();
+  },
+  getDemoCard: (cardId) => state.demoData?.cards?.find((c) => c.id === cardId) || null,
+});
+
 /* ==========================================================================
    Theme Management (Dark default, persisted in localStorage)
    ========================================================================== */
@@ -282,7 +291,11 @@ function hasUnsavedMainFormInput() {
 
 function render() {
   updateChrome();
-  const ctx = { state, actions };
+  const ctx = {
+    state,
+    actions,
+    pronunciation: state.view === "study" ? pronunciation.getViewState(state.study.card) : null,
+  };
   let content;
   switch (state.view) {
     case "study":
@@ -346,6 +359,8 @@ function loadDemoDataset(variant = "demo") {
   studyRequestSeq += 1;
   modal.close({ immediate: true });
   clearStudyAudio();
+  pronunciation.setDemoMode(true);
+  pronunciation.resetDemoState();
 
   state.demoMode = true;
   state.demoVariant = variant;
@@ -611,6 +626,7 @@ async function loadNextStudyCard() {
   if (!study.deckId) {
     study.card = null;
     study.loading = false;
+    pronunciation.deactivateCard();
     render();
     return;
   }
@@ -639,10 +655,12 @@ async function loadNextStudyCard() {
         }
       : null;
     study.loading = false;
+    pronunciation.activateCard(study.card);
     render();
     return;
   }
 
+  pronunciation.deactivateCard();
   study.loading = true;
   render();
   const res = await api.studyNext(study.deckId, {
@@ -653,11 +671,14 @@ async function loadNextStudyCard() {
   study.loading = false;
   if (res.status === 204) {
     study.card = null;
+    pronunciation.deactivateCard();
   } else if (res.ok) {
     study.card = res.data;
+    pronunciation.activateCard(study.card);
   } else {
     study.card = null;
     study.error = res.error;
+    pronunciation.deactivateCard();
   }
   render();
 }
@@ -835,6 +856,7 @@ const actions = {
   navigate(view, opts = {}) {
     if (state.view === "study" && view !== "study") {
       clearStudyAudio();
+      pronunciation.deactivateCard();
     }
     state.view = view;
     if (opts.tab) state.createTab = opts.tab;
@@ -890,6 +912,7 @@ const actions = {
       studyRequestSeq += 1;
       modal.close({ immediate: true });
       clearStudyAudio();
+      pronunciation.setDemoMode(false);
       state.demoMode = false;
       state.demoData = null;
       state.loadingInitial = true;
@@ -1019,7 +1042,7 @@ const actions = {
     render();
   },
 
-  async loadListeningAudio() {
+  loadListeningAudio: async function loadListeningAudio() {
     const study = state.study;
     if (!study.card || study.audioLoading || study.loading) return;
     if (state.demoMode) {
@@ -1854,6 +1877,21 @@ const actions = {
     });
   },
 
+  // Pronunciation & Shadowing actions
+  loadPronunciationAudio: () => pronunciation.loadReferenceAudio(),
+  togglePronunciationShadowing: () => pronunciation.toggleShadowing(),
+  setPronunciationConsent: (granted) => pronunciation.setConsent(granted),
+  startPronunciationRecording: () => pronunciation.startRecording(),
+  stopPronunciationRecording: () => pronunciation.stopRecording(),
+  cancelPronunciationCapture: () => pronunciation.cancelCapture(),
+  restorePronunciationRecording: () => pronunciation.restoreCurrentRecording(),
+  deletePronunciationRecording: () => pronunciation.deleteRecording(),
+  retryPronunciationCleanup: () => pronunciation.retryCleanup(),
+  retryPronunciationMic: () => pronunciation.retryMicrophone(),
+  setPronunciationTranscript: (value) => pronunciation.setTranscript(value),
+  setPronunciationNotes: (value) => pronunciation.setLearnerNotes(value),
+  comparePronunciation: () => pronunciation.compare(),
+
   // Analytics filters
   applyAnalyticsPreset(preset) {
     state.analytics.preset = preset;
@@ -1947,6 +1985,7 @@ document.addEventListener("keydown", (e) => {
     }
     if (
       e.code === "Space" &&
+      !(tag === "BUTTON" && document.activeElement?.closest(".pronunciation-panel")) &&
       state.study.card &&
       !state.study.reveal &&
       !state.study.loading &&
@@ -1969,6 +2008,16 @@ document.addEventListener("keydown", (e) => {
       e.preventDefault();
       actions.gradeStudyCard(Number(e.key));
     }
+  }
+});
+
+window.addEventListener("pagehide", () => {
+  pronunciation.handlePageHide();
+});
+
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted && state.view === "study" && state.study.card && !state.demoMode) {
+    pronunciation.handlePageShow();
   }
 });
 
