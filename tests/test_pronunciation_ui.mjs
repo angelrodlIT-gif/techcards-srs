@@ -1020,3 +1020,159 @@ test("#162 finding 3: MediaRecorder constructor failure stops acquired stream tr
   assert.equal(stream.track.stopped, true, "acquired microphone track must be stopped immediately");
   assert.equal(ctrl.getState().captureState, "microphone_denied_fallback");
 });
+
+test("#163 Sol R1 finding 1: Delete after a 503 restore never sends an unguarded DELETE", async () => {
+  const deleteCalls = [];
+  let getCalls = 0;
+  const apiClient = {
+    getPronunciationRecording: async () => {
+      getCalls += 1;
+      return { ok: false, status: 503, blob: null, etag: "", takeId: "", error: "503" };
+    },
+    uploadPronunciationRecording: async () => ({ ok: true, status: 201, etag: '"r0:x"', takeId: "x" }),
+    deletePronunciationRecording: async (cardId, opts) => {
+      deleteCalls.push(opts);
+      return { ok: true, status: 204, etag: '"r1:none"', clipDeleted: true };
+    },
+    comparePronunciation: async () => ({ ok: true, status: 200, data: {} }),
+  };
+  const ctrl = createPronunciationController({
+    apiClient,
+    storage: makeMemoryStorage(),
+    ...makeUrlTracker(),
+  });
+  ctrl.setConsent(true);
+  ctrl.openCard(SAMPLE_CARD);
+  await flushMicrotasks(10);
+  assert.equal(ctrl.getState().recordingStatus, "error");
+  assert.equal(ctrl.getState().canDeleteRecording, false);
+
+  const pending = ctrl.deleteRecording();
+  assert.match(ctrl.getState().recordingError, /Recarga la grabación/);
+  await pending;
+  await flushMicrotasks(10);
+  assert.equal(deleteCalls.length, 0, "no DELETE without a known ETag");
+  assert.equal(getCalls, 2, "Delete triggers a refresh instead");
+});
+
+test("#163 Sol R1 finding 1: Delete after a 404 restore is guarded by the empty-slot ETag", async () => {
+  const deleteCalls = [];
+  const apiClient = {
+    getPronunciationRecording: async () => ({
+      ok: false,
+      status: 404,
+      blob: null,
+      etag: '"r0:none"',
+      takeId: "",
+      error: "",
+    }),
+    uploadPronunciationRecording: async () => ({ ok: true, status: 201, etag: '"r0:x"', takeId: "x" }),
+    deletePronunciationRecording: async (cardId, opts) => {
+      deleteCalls.push(opts);
+      return { ok: false, status: 412, etag: '"r0:C"', clipDeleted: false, error: "412" };
+    },
+    comparePronunciation: async () => ({ ok: true, status: 200, data: {} }),
+  };
+  const ctrl = createPronunciationController({
+    apiClient,
+    storage: makeMemoryStorage(),
+    ...makeUrlTracker(),
+  });
+  ctrl.setConsent(true);
+  ctrl.openCard(SAMPLE_CARD);
+  await flushMicrotasks(10);
+  assert.equal(ctrl.getState().canDeleteRecording, true);
+  await ctrl.deleteRecording();
+  await flushMicrotasks(10);
+  assert.equal(deleteCalls.length, 1);
+  assert.equal(deleteCalls[0].ifMatch, '"r0:none"');
+});
+
+test("#163 Sol R1 finding 2: an older 404 cannot clear take C loaded by a newer pageshow restore", async () => {
+  const first = deferred();
+  let getCalls = 0;
+  const apiClient = {
+    getPronunciationRecording() {
+      getCalls += 1;
+      if (getCalls === 1) return first.promise;
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        blob: new Blob(["clip-C"], { type: "audio/webm" }),
+        etag: '"r0:take-C"',
+        takeId: "take-C",
+      });
+    },
+    uploadPronunciationRecording: async () => ({ ok: true, status: 201, etag: '"r0:x"', takeId: "x" }),
+    deletePronunciationRecording: async () => ({ ok: true, status: 204, etag: '"r1:none"', clipDeleted: true }),
+    comparePronunciation: async () => ({ ok: true, status: 200, data: {} }),
+  };
+  const ctrl = createPronunciationController({
+    apiClient,
+    storage: makeMemoryStorage(),
+    ...makeUrlTracker(),
+  });
+  ctrl.setConsent(true);
+  ctrl.openCard(SAMPLE_CARD);
+  ctrl.handlePageShow();
+  await flushMicrotasks(10);
+  assert.equal(ctrl.getState().recordingStatus, "saved");
+  assert.equal(ctrl.getState().recordingTakeId, "take-C");
+
+  first.resolve({ ok: false, status: 404, blob: null, etag: '"r0:none"', takeId: "", error: "" });
+  await flushMicrotasks(10);
+  const s = ctrl.getState();
+  assert.equal(s.recordingStatus, "saved");
+  assert.equal(s.hasRecording, true);
+  assert.equal(s.recordingTakeId, "take-C");
+  assert.ok(s.recordingUrl);
+});
+
+test("#163 Sol R1 finding 3: deleting a take in one controller drops it from another sharing storage", async () => {
+  const storage = makeMemoryStorage();
+  const urlsA = makeUrlTracker();
+  const urlsB = makeUrlTracker();
+  let serverHasClip = true;
+  const makeApi = () => ({
+    getPronunciationRecording: async () =>
+      serverHasClip
+        ? {
+            ok: true,
+            status: 200,
+            blob: new Blob(["clip-A"], { type: "audio/webm" }),
+            etag: '"r0:take-A"',
+            takeId: "take-A",
+          }
+        : { ok: false, status: 404, blob: null, etag: '"r1:none"', takeId: "", error: "" },
+    uploadPronunciationRecording: async () => ({ ok: true, status: 201, etag: '"r0:x"', takeId: "x" }),
+    deletePronunciationRecording: async () => {
+      serverHasClip = false;
+      return { ok: true, status: 204, etag: '"r1:none"', clipDeleted: true };
+    },
+    comparePronunciation: async () => ({ ok: true, status: 200, data: {} }),
+  });
+  const ctrlA = createPronunciationController({ apiClient: makeApi(), storage, ...urlsA });
+  const ctrlB = createPronunciationController({ apiClient: makeApi(), storage, ...urlsB });
+  for (const ctrl of [ctrlA, ctrlB]) {
+    ctrl.setConsent(true);
+    ctrl.openCard(SAMPLE_CARD);
+  }
+  await flushMicrotasks(10);
+  assert.equal(ctrlB.getState().hasRecording, true);
+  const urlB = ctrlB.getState().recordingUrl;
+
+  await ctrlA.deleteRecording();
+  await flushMicrotasks(10);
+  assert.equal(ctrlA.getState().hasRecording, false);
+
+  const s = ctrlB.getState();
+  assert.equal(s.hasRecording, false);
+  assert.equal(s.recordingUrl, "");
+  assert.equal(s.recordingStatus, "none");
+  assert.ok(urlsB.revoked.includes(urlB), "stale blob URL revoked");
+
+  // storage-event path also reconciles and refreshes without resurrecting A
+  ctrlB.handleSharedStoreChange();
+  await flushMicrotasks(10);
+  assert.equal(ctrlB.getState().hasRecording, false);
+});

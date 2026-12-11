@@ -5,7 +5,7 @@
  */
 
 import { api, fetchRealHeatmap } from "./api.js";
-import { createPronunciationController } from "./pronunciation.js";
+import { SHARED_STORAGE_KEY, createPronunciationController } from "./pronunciation.js";
 import {
   createIcon,
   createModalManager,
@@ -2064,6 +2064,14 @@ function init() {
 window.addEventListener("pageshow", () => {
   if (state.view === "study" && state.study.card && !state.demoMode) {
     pronunciation.handlePageShow();
+  }
+});
+
+// Another tab deleted or withdrawn a take: drop it here instead of keeping it playable.
+window.addEventListener("storage", (event) => {
+  if (event.key !== null && event.key !== SHARED_STORAGE_KEY) return;
+  if (state.view === "study" && state.study.card && !state.demoMode) {
+    pronunciation.handleSharedStoreChange();
   }
 });
 

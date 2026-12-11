@@ -18,7 +18,7 @@ export const PRONUNCIATION_ELIGIBLE_KINDS = new Set([
 ]);
 
 export const MAX_PRONUNCIATION_CHARS = 1000;
-const SHARED_STORAGE_KEY = "techcards:pronunciation:shared:v1";
+export const SHARED_STORAGE_KEY = "techcards:pronunciation:shared:v1";
 const MAX_SHARED_ENTRIES = 32;
 const TOMBSTONE_TTL_MS = 10 * 60 * 1000;
 const DEFINITE_REJECTION_STATUSES = new Set([403, 404, 409, 412, 413, 415, 422]);
@@ -392,6 +392,7 @@ export function createPronunciationController(options = {}) {
         lastUploadCompletedSeq: 0,
         lastDeleteCompletedSeq: 0,
         restoreSeq: 0,
+        lastSettledRestoreSeq: 0,
         hashEpoch: 0,
         activeUploads: new Map(),
         activeDeletes: new Set(),
@@ -544,6 +545,48 @@ export function createPronunciationController(options = {}) {
     return hadClip;
   }
 
+  // Another controller/tab may have deleted or withdrawn the take this record displays.
+  // Drop it (and its blob URL) as soon as the shared tombstone is visible here.
+  function reconcileSharedTombstones(record) {
+    const cardId = record.cardId;
+    let changed = false;
+    const lkg = record.lastKnownGoodClip;
+    if (
+      lkg &&
+      (sharedStore.isDeleted(cardId, { takeId: lkg.takeId, etag: lkg.etag }) ||
+        sharedStore.isWithdrawn(cardId, { takeId: lkg.takeId, etag: lkg.etag }))
+    ) {
+      record.lastKnownGoodClip = null;
+    }
+    const clip = record.displayedClip;
+    if (
+      clip &&
+      (sharedStore.isDeleted(cardId, { takeId: clip.takeId, etag: clip.etag }) ||
+        sharedStore.isWithdrawn(cardId, { takeId: clip.takeId, etag: clip.etag }))
+    ) {
+      clearDisplayedClip(record, { clearLastKnownGood: true, notifyChange: false });
+      if (isCardActive(cardId)) {
+        invalidateRecordedCompare({ notifyChange: false });
+      }
+      if (record.activeUploads.size === 0 && record.activeDeletes.size === 0) {
+        record.recordingStatus =
+          sharedStore.getPendingWithdrawn(cardId).length > 0 ? "cleanup_pending" : "none";
+        record.recordingError = "";
+      }
+      changed = true;
+    }
+    return changed;
+  }
+
+  function handleSharedStoreChange() {
+    if (!activeCard || demoMode) return;
+    const record = getOrCreateRecord(activeCard.cardId);
+    if (reconcileSharedTombstones(record)) {
+      notify();
+      void restoreRecording(activeCard.cardId, { reason: "reconcile" });
+    }
+  }
+
   function scheduleCleanupRetry(record) {
     if (record.cleanupTimer !== null) return;
     if (sharedStore.getPendingWithdrawn(record.cardId).length === 0) return;
@@ -684,6 +727,13 @@ export function createPronunciationController(options = {}) {
     }
 
     if (res.status === 404) {
+      // A newer restore already settled (e.g. pageshow loaded take C): this older 404
+      // describes a superseded server state and must not clear the newer clip.
+      if (reason !== "conflict" && record.lastSettledRestoreSeq > myRestoreSeq) {
+        ensureCleanupScheduled();
+        return { status: 404, superseded: true };
+      }
+      record.lastSettledRestoreSeq = Math.max(record.lastSettledRestoreSeq, myRestoreSeq);
       // Unconditionally clear lastKnownGoodClip AND any previously displayed evicted clip
       // even while a replacement upload is in flight, so a subsequent 503 upload failure
       // never resurrects evicted/deleted audio.
@@ -750,6 +800,7 @@ export function createPronunciationController(options = {}) {
         ensureCleanupScheduled();
         return { status: 200, superseded: true };
       }
+      record.lastSettledRestoreSeq = Math.max(record.lastSettledRestoreSeq, myRestoreSeq);
 
       const clipPayload = {
         blob: res.blob,
@@ -1431,8 +1482,18 @@ export function createPronunciationController(options = {}) {
     // Invalidate any paused blob hashing!
     record.hashEpoch += 1;
 
-    const targetEtag = record.displayedEtag || "";
+    // Always target the server state this tab has actually observed. Without a known
+    // ETag (e.g. the restore GET failed with 503) an unguarded DELETE could erase a take
+    // another tab saved that this tab never saw, so refresh instead of deleting.
+    const targetEtag = record.displayedEtag || record.slotEtag || "";
     const targetTakeId = record.displayedClip?.takeId || "";
+    if (!targetEtag) {
+      record.recordingError =
+        "No se pudo confirmar qué grabación eliminar. Recarga la grabación e inténtalo de nuevo.";
+      if (isCardActive(cardId)) notify();
+      void restoreRecording(cardId, { reason: "reconcile" });
+      return;
+    }
     const overlappedUpload = record.activeUploads.size > 0;
     for (const uploadCtx of record.activeUploads.values()) {
       uploadCtx.deletedDuringUpload = true;
@@ -1454,7 +1515,7 @@ export function createPronunciationController(options = {}) {
     if (isCardActive(cardId)) notify();
 
     const res = await apiClient.deletePronunciationRecording(cardId, {
-      ifMatch: targetEtag || undefined,
+      ifMatch: targetEtag,
     });
 
     record.activeDeletes.delete(deleteCtx);
@@ -1605,6 +1666,7 @@ export function createPronunciationController(options = {}) {
         recordingEtag: "",
         recordingTakeId: "",
         hasRecording: false,
+        canDeleteRecording: false,
         hasPendingCleanup: false,
         referenceAudio: {
           loading: referenceAudio.loading,
@@ -1636,6 +1698,7 @@ export function createPronunciationController(options = {}) {
         recordingEtag: demoClip?.etag || "",
         recordingTakeId: demoClip?.takeId || "",
         hasRecording: Boolean(demoClip),
+        canDeleteRecording: Boolean(demoClip),
         hasPendingCleanup: false,
         referenceAudio: {
           loading: referenceAudio.loading,
@@ -1653,6 +1716,7 @@ export function createPronunciationController(options = {}) {
     }
 
     const record = getOrCreateRecord(activeCard.cardId);
+    reconcileSharedTombstones(record);
     const hasPendingCleanup = sharedStore.getPendingWithdrawn(activeCard.cardId).length > 0;
     return {
       eligible: true,
@@ -1667,6 +1731,7 @@ export function createPronunciationController(options = {}) {
       recordingEtag: record.displayedEtag || "",
       recordingTakeId: record.displayedClip?.takeId || "",
       hasRecording: Boolean(record.displayedClip),
+      canDeleteRecording: Boolean(record.displayedEtag || record.slotEtag),
       hasPendingCleanup,
       referenceAudio: {
         loading: referenceAudio.loading,
@@ -1736,6 +1801,7 @@ export function createPronunciationController(options = {}) {
     retryCleanup,
     compare,
     handlePageShow,
+    handleSharedStoreChange,
     destroy,
     // Exposed for deterministic test inspection
     _getRecord: (cardId) => realCardRecords.get(String(cardId)) || null,
