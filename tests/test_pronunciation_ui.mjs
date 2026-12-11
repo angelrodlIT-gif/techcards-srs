@@ -658,9 +658,14 @@ test("#144 demo-mode switch preserves cleanup_failed withdrawn state", async () 
   const media = makeFakeMedia(true);
   const timers = makeFakeTimers();
   const uploadDef = deferred();
+  let getCount = 0;
 
   const api = {
     async pronunciationGetRecording() {
+      getCount += 1;
+      if (getCount === 1) {
+        return { ok: false, status: 404, blob: null, etag: '"r0:none"', error: "404" };
+      }
       return { ok: false, status: 503, blob: null, etag: null, error: "503" };
     },
     pronunciationUploadRecording(cardId, blob, { signal }) {
@@ -1301,4 +1306,373 @@ test("#152 persisted withdrawn-take markers prevent a fresh controller from expo
   assert.equal(freshCtrl.getState("82").hasSavedClip, false);
   assert.equal(deletedIfMatch, '"r0:b"');
   assert.equal(storage.getItem(WITHDRAWN_STORAGE_KEY), null);
+});
+
+// ============================================================================
+// Sol Round 1 regressions:
+// 1. Late-committing withdrawn take after 2 empty GETs is never exposed
+// 2. Saving before initial restore establishes ETag never omits If-Match or overwrites unseen clip
+// 3. Leaving Study (openCard(null)) or switching cards stops active/pending mic capture
+// ============================================================================
+
+test("Sol-R1 #1: late-committing withdrawn take after two empty GETs is never exposed on reopen (same & fresh controller)", async () => {
+  const urls = makeUrlTracker();
+  const media = makeFakeMedia(true);
+  const timers = makeFakeTimers();
+  const storage = makeMemoryStorage();
+  const uploadDef = deferred();
+
+  let serverClip = null;
+  let serverEtag = '"r0:none"';
+  const deletedIfMatches = [];
+
+  const api = {
+    async pronunciationGetRecording() {
+      if (!serverClip) {
+        return { ok: false, status: 404, blob: null, etag: serverEtag, error: "404" };
+      }
+      return {
+        ok: true,
+        status: 200,
+        blob: serverClip,
+        mediaType: "audio/webm",
+        etag: serverEtag,
+        error: "",
+      };
+    },
+    pronunciationUploadRecording(cardId, blob, { signal }) {
+      signal.addEventListener("abort", () => {
+        uploadDef.resolve({ ok: false, status: -1, aborted: true, etag: null, error: "Aborted" });
+      });
+      return uploadDef.promise;
+    },
+    async pronunciationDeleteRecording(cardId, { ifMatch }) {
+      deletedIfMatches.push(ifMatch);
+      serverClip = null;
+      serverEtag = '"r1:none"';
+      return { ok: true, status: 204, etag: serverEtag, error: "" };
+    },
+  };
+
+  const ctrl = createPronunciationController({
+    api,
+    mediaDevices: media.mediaDevices,
+    MediaRecorderCtor: media.MediaRecorderCtor,
+    createObjectURL: urls.createObjectURL,
+    revokeObjectURL: urls.revokeObjectURL,
+    storage,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+    requiredCleanChecks: 2,
+  });
+
+  ctrl.openCard("90");
+  await flushMicrotasks(10);
+
+  ctrl.setConsent("90", true);
+  await ctrl.startRecording("90");
+  media.recorders[0].chunkText = "late-withdrawn-clip";
+  ctrl.stopAndSaveRecording("90");
+  await flushMicrotasks(10);
+
+  // Abort upload by withdrawing consent; run 2 empty 404 cleanup GETs
+  ctrl.setConsent("90", false);
+  await flushMicrotasks(15);
+  timers.runAll();
+  await flushMicrotasks(15);
+
+  // Active polling has stopped (cleanupStatus is idle), zero deletes so far,
+  // but the dormant tombstone MUST still be persisted in storage.
+  assert.equal(ctrl.getState("90").cleanupStatus, "idle");
+  assert.deepEqual(deletedIfMatches, []);
+  assert.ok(storage.getItem(WITHDRAWN_STORAGE_KEY));
+
+  // Server commits the aborted withdrawn upload LATE after the two empty GETs!
+  serverClip = makeBlob("late-withdrawn-clip");
+  serverEtag = '"r0:late-b"';
+
+  // Reopening in a fresh controller (reload) MUST NOT expose the withdrawn clip and MUST delete it with If-Match
+  const freshCtrl = createPronunciationController({
+    api,
+    createObjectURL: urls.createObjectURL,
+    revokeObjectURL: urls.revokeObjectURL,
+    storage,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+  });
+  freshCtrl.openCard("90");
+  await flushMicrotasks(20);
+
+  assert.equal(freshCtrl.getState("90").hasSavedClip, false);
+  assert.equal(freshCtrl.getState("90").savedClipUrl, "");
+  assert.deepEqual(deletedIfMatches, ['"r0:late-b"']);
+  assert.equal(storage.getItem(WITHDRAWN_STORAGE_KEY), null);
+});
+
+test("Sol-R1 #1b: dormant withdrawn tombstone catches late commit on same-controller reopen without deleting newer consented take", async () => {
+  const urls = makeUrlTracker();
+  const media = makeFakeMedia(true);
+  const timers = makeFakeTimers();
+  const storage = makeMemoryStorage();
+  const uploadDef = deferred();
+
+  let serverClip = null;
+  let serverEtag = '"r0:none"';
+  const deletedIfMatches = [];
+
+  const api = {
+    async pronunciationGetRecording() {
+      if (!serverClip) {
+        return { ok: false, status: 404, blob: null, etag: serverEtag, error: "404" };
+      }
+      return {
+        ok: true,
+        status: 200,
+        blob: serverClip,
+        mediaType: "audio/webm",
+        etag: serverEtag,
+        error: "",
+      };
+    },
+    pronunciationUploadRecording(cardId, blob, { signal }) {
+      signal.addEventListener("abort", () => {
+        uploadDef.resolve({ ok: false, status: -1, aborted: true, etag: null, error: "Aborted" });
+      });
+      return uploadDef.promise;
+    },
+    async pronunciationDeleteRecording(cardId, { ifMatch }) {
+      deletedIfMatches.push(ifMatch);
+      serverClip = null;
+      serverEtag = '"r1:none"';
+      return { ok: true, status: 204, etag: serverEtag, error: "" };
+    },
+  };
+
+  const ctrl = createPronunciationController({
+    api,
+    mediaDevices: media.mediaDevices,
+    MediaRecorderCtor: media.MediaRecorderCtor,
+    createObjectURL: urls.createObjectURL,
+    revokeObjectURL: urls.revokeObjectURL,
+    storage,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+    requiredCleanChecks: 2,
+  });
+
+  ctrl.openCard("91");
+  await flushMicrotasks(10);
+
+  ctrl.setConsent("91", true);
+  await ctrl.startRecording("91");
+  media.recorders[0].chunkText = "late-withdrawn-91";
+  ctrl.stopAndSaveRecording("91");
+  await flushMicrotasks(10);
+
+  ctrl.setConsent("91", false);
+  await flushMicrotasks(15);
+  timers.runAll();
+  await flushMicrotasks(15);
+  assert.equal(ctrl.getState("91").cleanupStatus, "idle");
+
+  // Leave card, then server commits a NEWER consented take C from another tab
+  ctrl.openCard(null);
+  serverClip = makeBlob("consented-take-C");
+  serverEtag = '"r0:c"';
+
+  // Reopening exposes take C and does NOT delete it
+  ctrl.openCard("91");
+  await flushMicrotasks(20);
+  assert.equal(ctrl.getState("91").hasSavedClip, true);
+  assert.equal(ctrl.getState("91").savedClipEtag, '"r0:c"');
+  assert.deepEqual(deletedIfMatches, []);
+
+  // Now leave card again; suppose withdrawn clip somehow lands on server
+  ctrl.openCard(null);
+  serverClip = makeBlob("late-withdrawn-91");
+  serverEtag = '"r0:late-91"';
+
+  // Same-controller reopen catches the dormant tombstone and cleans it up safely
+  ctrl.openCard("91");
+  await flushMicrotasks(20);
+  assert.equal(ctrl.getState("91").hasSavedClip, false);
+  assert.deepEqual(deletedIfMatches, ['"r0:late-91"']);
+});
+
+test("Sol-R1 #2a: saving while initial restore GET is pending never omits If-Match and preserves another tab's unseen recording", async () => {
+  const urls = makeUrlTracker();
+  const media = makeFakeMedia(true);
+  const restoreDef = deferred();
+  const uploadIfMatches = [];
+
+  const api = {
+    pronunciationGetRecording: () => restoreDef.promise,
+    async pronunciationUploadRecording(cardId, blob, { ifMatch }) {
+      uploadIfMatches.push(ifMatch);
+      return { ok: true, status: 201, data: {}, etag: '"r0:overwritten"', error: "" };
+    },
+  };
+
+  const ctrl = createPronunciationController({
+    api,
+    mediaDevices: media.mediaDevices,
+    MediaRecorderCtor: media.MediaRecorderCtor,
+    createObjectURL: urls.createObjectURL,
+    revokeObjectURL: urls.revokeObjectURL,
+    storage: makeMemoryStorage(),
+  });
+
+  ctrl.openCard("92");
+  assert.equal(ctrl.getState("92").restoreStatus, "loading");
+
+  // Learner records and saves before initial restore GET resolves
+  ctrl.setConsent("92", true);
+  await ctrl.startRecording("92");
+  media.recorders[0].chunkText = "local-take";
+  ctrl.stopAndSaveRecording("92");
+  await flushMicrotasks(10);
+
+  // POST must NOT have fired yet while initial GET is pending
+  assert.deepEqual(uploadIfMatches, []);
+
+  // Initial GET resolves revealing another tab's unseen recording
+  restoreDef.resolve({
+    ok: true,
+    status: 200,
+    blob: makeBlob("other-tab-take"),
+    mediaType: "audio/webm",
+    etag: '"r0:other-tab"',
+    error: "",
+  });
+  await flushMicrotasks(15);
+
+  // Must NEVER send POST overwriting the unseen recording
+  assert.deepEqual(uploadIfMatches, []);
+  const st = ctrl.getState("92");
+  assert.equal(st.hasSavedClip, true);
+  assert.equal(st.savedClipEtag, '"r0:other-tab"');
+  assert.match(st.uploadError, /grabación guardada en el servidor/i);
+});
+
+test("Sol-R1 #2b: saving while initial restore GET is pending waits for 404 ETag and sends POST with If-Match", async () => {
+  const urls = makeUrlTracker();
+  const media = makeFakeMedia(true);
+  const restoreDef = deferred();
+  const uploadIfMatches = [];
+
+  const api = {
+    pronunciationGetRecording: () => restoreDef.promise,
+    async pronunciationUploadRecording(cardId, blob, { ifMatch }) {
+      uploadIfMatches.push(ifMatch);
+      return { ok: true, status: 201, data: {}, etag: '"r0:new-v1"', error: "" };
+    },
+  };
+
+  const ctrl = createPronunciationController({
+    api,
+    mediaDevices: media.mediaDevices,
+    MediaRecorderCtor: media.MediaRecorderCtor,
+    createObjectURL: urls.createObjectURL,
+    revokeObjectURL: urls.revokeObjectURL,
+    storage: makeMemoryStorage(),
+  });
+
+  ctrl.openCard("93");
+  ctrl.setConsent("93", true);
+  await ctrl.startRecording("93");
+  media.recorders[0].chunkText = "first-take";
+  ctrl.stopAndSaveRecording("93");
+  await flushMicrotasks(10);
+
+  assert.deepEqual(uploadIfMatches, []);
+
+  restoreDef.resolve({
+    ok: false,
+    status: 404,
+    blob: null,
+    etag: '"r0:none"',
+    error: "404",
+  });
+  await flushMicrotasks(15);
+
+  assert.deepEqual(uploadIfMatches, ['"r0:none"']);
+  assert.equal(ctrl.getState("93").hasSavedClip, true);
+  assert.equal(ctrl.getState("93").savedClipEtag, '"r0:new-v1"');
+});
+
+test("Sol-R1 #3: leaving Study (openCard(null)) and switching cards tears down active/pending capture and stops mic tracks", async () => {
+  const media = makeFakeMedia(false);
+  let uploads = 0;
+  const api = {
+    async pronunciationGetRecording() {
+      return { ok: false, status: 404, blob: null, etag: '"r0:none"', error: "404" };
+    },
+    async pronunciationUploadRecording() {
+      uploads += 1;
+      return { ok: true, status: 201, etag: '"r0:x"', error: "" };
+    },
+  };
+
+  const ctrl = createPronunciationController({
+    api,
+    mediaDevices: media.mediaDevices,
+    MediaRecorderCtor: media.MediaRecorderCtor,
+    storage: makeMemoryStorage(),
+  });
+
+  // Case A: openCard(null) while recording
+  ctrl.openCard("94");
+  await flushMicrotasks();
+  ctrl.setConsent("94", true);
+  await ctrl.startRecording("94");
+  assert.equal(ctrl.getState("94").captureState, "recording");
+  const streamA = media.streams[0];
+  const recorderA = media.recorders[0];
+  assert.equal(streamA._track.stopped, false);
+
+  ctrl.openCard(null);
+  assert.equal(ctrl.getState("94").captureState, "idle");
+  assert.equal(streamA._track.stopped, true);
+  assert.equal(recorderA.state, "inactive");
+  // Late onstop must NOT trigger an upload
+  recorderA.emitStop("should-not-upload");
+  await flushMicrotasks(10);
+  assert.equal(uploads, 0);
+
+  // Case B: openCard(null) while requesting_mic (getUserMedia resolves late)
+  const micDef = deferred();
+  const origGetUserMedia = media.mediaDevices.getUserMediaImpl;
+  media.mediaDevices.getUserMediaImpl = () => micDef.promise;
+
+  ctrl.openCard("94");
+  await flushMicrotasks();
+  const pendingStart = ctrl.startRecording("94");
+  assert.equal(ctrl.getState("94").captureState, "requesting_mic");
+
+  ctrl.openCard(null);
+  assert.equal(ctrl.getState("94").captureState, "idle");
+
+  const lateTrack = { stopped: false, stop() { this.stopped = true; } };
+  const lateStream = { getTracks: () => [lateTrack], _track: lateTrack };
+  micDef.resolve(lateStream);
+  await pendingStart;
+  assert.equal(lateTrack.stopped, true);
+  assert.equal(ctrl.getState("94").captureState, "idle");
+
+  // Case C: openCard(null) while stopping + switching to another card while recording
+  media.mediaDevices.getUserMediaImpl = origGetUserMedia;
+  ctrl.openCard("94");
+  await flushMicrotasks();
+  await ctrl.startRecording("94");
+  const streamC = media.streams[1];
+  const recorderC = media.recorders[1];
+  ctrl.stopAndSaveRecording("94");
+  assert.equal(ctrl.getState("94").captureState, "stopping");
+
+  ctrl.openCard("95");
+  assert.equal(ctrl.getState("94").captureState, "idle");
+  assert.equal(streamC._track.stopped, true);
+  recorderC.emitStop("aborted-by-switch");
+  await flushMicrotasks(10);
+  assert.equal(uploads, 0);
 });

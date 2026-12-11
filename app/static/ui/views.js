@@ -301,7 +301,12 @@ function renderPronunciationPanel(card, pronunciation, isDemo) {
     isDeleting;
 
   const canRecord =
-    !isDemo && p.recordingConsent && p.captureState === "idle" && !isUploading && !isDeleting;
+    !isDemo &&
+    p.recordingConsent &&
+    p.captureState === "idle" &&
+    p.restoreStatus === "ready" &&
+    !isUploading &&
+    !isDeleting;
   const canCompare =
     !isDemo && !p.compareLoading && p.captureState !== "requesting_mic" && !isBusy;
 
