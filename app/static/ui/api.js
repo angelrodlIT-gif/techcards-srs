@@ -320,6 +320,7 @@ export const api = {
         signal,
       });
       const etag = res.headers?.get?.("etag") || "";
+      const clientTakeId = res.headers?.get?.("x-client-take-id") || "";
       if (!res.ok) {
         const raw = await res.text();
         let data = null;
@@ -334,6 +335,7 @@ export const api = {
           blob: null,
           mediaType: "",
           etag,
+          clientTakeId,
           error: formatApiError(res.status, data),
         };
       }
@@ -342,7 +344,7 @@ export const api = {
         .split(";")[0]
         .trim()
         .toLowerCase();
-      return { ok: true, status: res.status, blob, mediaType, etag, error: "" };
+      return { ok: true, status: res.status, blob, mediaType, etag, clientTakeId, error: "" };
     } catch (err) {
       if (err?.name === "AbortError") {
         return {
@@ -351,6 +353,7 @@ export const api = {
           blob: null,
           mediaType: "",
           etag: "",
+          clientTakeId: "",
           error: "Solicitud cancelada",
           aborted: true,
         };
@@ -361,11 +364,16 @@ export const api = {
         blob: null,
         mediaType: "",
         etag: "",
+        clientTakeId: "",
         error: formatApiError(0, null),
       };
     }
   },
-  async uploadPronunciationRecording(cardId, blob, { ifMatch = "", signal } = {}) {
+  async uploadPronunciationRecording(
+    cardId,
+    blob,
+    { ifMatch = "", clientTakeId = "", signal } = {}
+  ) {
     const rawType = (blob?.type || "audio/webm").split(";")[0].trim().toLowerCase();
     const contentType = rawType || "audio/webm";
     const headers = {
@@ -373,6 +381,7 @@ export const api = {
       "Content-Type": contentType,
     };
     if (ifMatch) headers["If-Match"] = ifMatch;
+    if (clientTakeId) headers["X-Client-Take-Id"] = clientTakeId;
     try {
       const res = await fetch(`/study/${encodeURIComponent(cardId)}/pronunciation/recording`, {
         method: "POST",
@@ -381,6 +390,7 @@ export const api = {
         signal,
       });
       const etag = res.headers?.get?.("etag") || "";
+      const echoedTakeId = res.headers?.get?.("x-client-take-id") || clientTakeId || "";
       const raw = await res.text();
       let data = null;
       if (raw) {
@@ -395,6 +405,7 @@ export const api = {
         status: res.status,
         data,
         etag,
+        clientTakeId: echoedTakeId,
         error: res.ok ? "" : formatApiError(res.status, data),
       };
     } catch (err) {
@@ -404,11 +415,19 @@ export const api = {
           status: -1,
           data: null,
           etag: "",
+          clientTakeId: clientTakeId || "",
           error: "Solicitud cancelada",
           aborted: true,
         };
       }
-      return { ok: false, status: 0, data: null, etag: "", error: formatApiError(0, null) };
+      return {
+        ok: false,
+        status: 0,
+        data: null,
+        etag: "",
+        clientTakeId: clientTakeId || "",
+        error: formatApiError(0, null),
+      };
     }
   },
   async deletePronunciationRecording(cardId, { ifMatch = "", signal } = {}) {

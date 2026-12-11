@@ -50,6 +50,13 @@ export async function defaultHashBlob(blob) {
   return `${bytes.length.toString(16)}-${h1.toString(16).padStart(8, "0")}-${h2.toString(16).padStart(8, "0")}`;
 }
 
+function defaultGenerateTakeId(seq) {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return globalThis.crypto.randomUUID();
+  }
+  return `take-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}-${seq}`;
+}
+
 function createCardRecord(cardId) {
   return {
     cardId: String(cardId),
@@ -80,12 +87,16 @@ function createCardRecord(cardId) {
     // Trusted ETags belonging to consented takes
     consentedEtags: new Set(),
 
+    // Persistent withdrawn take identifiers for this card (never cleared by empty poll checks)
+    withdrawnTakeIds: new Set(),
+    withdrawnEtags: new Set(),
+
     // Withdrawn-take cleanup & watcher state
     withdrawnCleanup: {
       active: false,
       failed: false,
       error: "",
-      pendingHashes: new Set(),
+      pendingTakeIds: new Set(),
       pendingEtags: new Set(),
       abortedUnknownTakeIds: new Set(),
       preservedEtag: "",
@@ -163,6 +174,7 @@ export function createPronunciationController(deps = {}) {
       }
     },
     hashBlob = defaultHashBlob,
+    generateTakeId = defaultGenerateTakeId,
     speechSynthesis = globalThis.speechSynthesis || null,
     SpeechSynthesisUtteranceCtor = globalThis.SpeechSynthesisUtterance || null,
     setTimer = (fn, ms) => globalThis.setTimeout(fn, ms),
@@ -231,10 +243,25 @@ export function createPronunciationController(deps = {}) {
       wc.active ||
       wc.failed ||
       wc.pendingEtags.size > 0 ||
-      wc.pendingHashes.size > 0 ||
+      wc.pendingTakeIds.size > 0 ||
       wc.abortedUnknownTakeIds.size > 0 ||
       hasInFlightWithdrawnUpload(record)
     );
+  }
+
+  function isWithdrawnClip(record, { etag = "", clientTakeId = "" } = {}) {
+    if (etag && record.consentedEtags.has(etag)) return false;
+    const wc = record.withdrawnCleanup;
+    if (etag && (wc.pendingEtags.has(etag) || record.withdrawnEtags.has(etag))) {
+      return true;
+    }
+    if (
+      clientTakeId &&
+      (wc.pendingTakeIds.has(clientTakeId) || record.withdrawnTakeIds.has(clientTakeId))
+    ) {
+      return true;
+    }
+    return false;
   }
 
   function invalidateRecordedCompare(record) {
@@ -342,6 +369,27 @@ export function createPronunciationController(deps = {}) {
     }
 
     if (res.ok && res.blob) {
+      if (isWithdrawnClip(record, { etag: res.etag, clientTakeId: res.clientTakeId })) {
+        const wc = record.withdrawnCleanup;
+        if (res.etag) {
+          wc.pendingEtags.add(res.etag);
+          record.withdrawnEtags.add(res.etag);
+          record.serverEtag = res.etag;
+        }
+        if (res.clientTakeId) {
+          wc.pendingTakeIds.add(res.clientTakeId);
+          record.withdrawnTakeIds.add(res.clientTakeId);
+        }
+        wc.active = true;
+        wc.failed = false;
+        wc.cleanChecks = 0;
+        wc.attempts = 0;
+        clearSavedClip(record, "cleanup_pending");
+        record.clipError = "";
+        notify();
+        await runWithdrawnCleanup(cardId);
+        return;
+      }
       const hash = await hashBlob(res.blob);
       if (
         record.lastDeleteSeq !== startDeleteSeq ||
@@ -350,7 +398,10 @@ export function createPronunciationController(deps = {}) {
       ) {
         return;
       }
-      if (hasPendingWithdrawnWork(record)) {
+      if (
+        hasPendingWithdrawnWork(record) ||
+        isWithdrawnClip(record, { etag: res.etag, clientTakeId: res.clientTakeId })
+      ) {
         await runWithdrawnCleanup(cardId);
         return;
       }
@@ -417,6 +468,7 @@ export function createPronunciationController(deps = {}) {
         });
         if (delRes.status === 204) {
           wc.pendingEtags.delete(withdrawnEtag);
+          record.withdrawnEtags.delete(withdrawnEtag);
           record.lastDeleteSeq += 1;
           record.lastMutationSeq += 1;
           deletedWithdrawn = true;
@@ -439,6 +491,7 @@ export function createPronunciationController(deps = {}) {
         } else if (delRes.status === 412) {
           // Server already replaced or deleted the withdrawn take — preserved take C is safe!
           wc.pendingEtags.delete(withdrawnEtag);
+          record.withdrawnEtags.delete(withdrawnEtag);
           if (delRes.etag) record.serverEtag = delRes.etag;
           sawServerChangedExternally = true;
         } else {
@@ -447,10 +500,10 @@ export function createPronunciationController(deps = {}) {
         }
       }
 
-      // 2. Verify server state via GET when aborted uploads or pending hashes exist (#144, #146, #148)
+      // 2. Verify server state via GET when aborted uploads or pending take IDs exist (#144, #146, #148)
       const needsVerificationGet =
         wc.abortedUnknownTakeIds.size > 0 ||
-        wc.pendingHashes.size > 0 ||
+        wc.pendingTakeIds.size > 0 ||
         (manualRetry && wc.pendingEtags.size === 0);
 
       if (needsVerificationGet) {
@@ -458,21 +511,15 @@ export function createPronunciationController(deps = {}) {
         if (getRes.ok && getRes.blob) {
           const serverHash = await hashBlob(getRes.blob);
           const serverEtag = getRes.etag || "";
-          const isPreservedConsented = Boolean(
-            (serverEtag &&
-              (serverEtag === wc.preservedEtag || record.consentedEtags.has(serverEtag))) ||
-              (!serverEtag &&
-                record.clipState === "saved" &&
-                record.serverClipHash === serverHash &&
-                !wc.pendingHashes.has(serverHash))
-          );
-          const matchesWithdrawn =
-            (serverEtag && wc.pendingEtags.has(serverEtag)) ||
-            wc.pendingHashes.has(serverHash) ||
-            (!isPreservedConsented && wc.pendingHashes.size === 0 && wc.abortedUnknownTakeIds.size > 0);
+          const serverClientTakeId = getRes.clientTakeId || "";
+          const matchesWithdrawn = isWithdrawnClip(record, {
+            etag: serverEtag,
+            clientTakeId: serverClientTakeId,
+          });
 
-          if (isPreservedConsented || !matchesWithdrawn) {
-            // Take A (or another tab's consented take C) is on the server — NEVER delete it (#144, #146, #148)!
+          if (!matchesWithdrawn) {
+            // Take A (or another client's take, even with identical audio bytes) is on the server —
+            // NEVER delete it without an exact withdrawn ETag or X-Client-Take-Id match!
             if (serverEtag) record.serverEtag = serverEtag;
             const changed = setSavedClip(record, {
               blob: getRes.blob,
@@ -491,8 +538,14 @@ export function createPronunciationController(deps = {}) {
               record.lastMutationSeq += 1;
               deletedWithdrawn = true;
               invalidateRecordedCompare(record);
-              wc.pendingHashes.delete(serverHash);
-              if (serverEtag) wc.pendingEtags.delete(serverEtag);
+              if (serverClientTakeId) {
+                wc.pendingTakeIds.delete(serverClientTakeId);
+                record.withdrawnTakeIds.delete(serverClientTakeId);
+              }
+              if (serverEtag) {
+                wc.pendingEtags.delete(serverEtag);
+                record.withdrawnEtags.delete(serverEtag);
+              }
               if (!hasInFlightWithdrawnUpload(record)) {
                 wc.abortedUnknownTakeIds.clear();
               }
@@ -566,11 +619,11 @@ export function createPronunciationController(deps = {}) {
 
     // Definitive non-error check with no withdrawn uploads in flight
     if (deletedWithdrawn && wc.pendingEtags.size === 0 && wc.abortedUnknownTakeIds.size === 0) {
-      wc.pendingHashes.clear();
+      wc.pendingTakeIds.clear();
     }
 
     const stillWatchingForLateCommit =
-      wc.pendingEtags.size > 0 || wc.abortedUnknownTakeIds.size > 0 || wc.pendingHashes.size > 0;
+      wc.pendingEtags.size > 0 || wc.abortedUnknownTakeIds.size > 0 || wc.pendingTakeIds.size > 0;
 
     if (stillWatchingForLateCommit) {
       wc.cleanChecks += 1;
@@ -581,9 +634,11 @@ export function createPronunciationController(deps = {}) {
       }
     }
 
-    // Cleanup verified complete!
+    // Active polling burst finished — keep persistent record.withdrawnTakeIds / record.withdrawnEtags
+    // intact so any late-committing withdrawn upload seen on a future GET is still deleted and
+    // never rendered as playable.
     wc.pendingEtags.clear();
-    wc.pendingHashes.clear();
+    wc.pendingTakeIds.clear();
     wc.abortedUnknownTakeIds.clear();
     wc.preservedEtag = "";
     wc.active = false;
@@ -616,6 +671,11 @@ export function createPronunciationController(deps = {}) {
       const wc = record.withdrawnCleanup;
       if (res.ok && res.etag) {
         wc.pendingEtags.add(res.etag);
+        record.withdrawnEtags.add(res.etag);
+        if (upload.clientTakeId) {
+          wc.pendingTakeIds.add(upload.clientTakeId);
+          record.withdrawnTakeIds.add(upload.clientTakeId);
+        }
         record.consentedEtags.delete(res.etag);
         wc.abortedUnknownTakeIds.delete(upload.takeId);
         record.serverEtag = res.etag;
@@ -628,22 +688,36 @@ export function createPronunciationController(deps = {}) {
       } else if (res.status === 412) {
         // Server rejected the withdrawn take — it could not overwrite a newer take!
         wc.abortedUnknownTakeIds.delete(upload.takeId);
+        if (upload.clientTakeId) {
+          wc.pendingTakeIds.delete(upload.clientTakeId);
+          record.withdrawnTakeIds.delete(upload.clientTakeId);
+        }
         if (res.etag) record.serverEtag = res.etag;
       } else if (res.aborted) {
         // Server may have committed before TCP abort took effect
         wc.abortedUnknownTakeIds.add(upload.takeId);
-        if (upload.clipHash) wc.pendingHashes.add(upload.clipHash);
+        if (upload.clientTakeId) {
+          wc.pendingTakeIds.add(upload.clientTakeId);
+          record.withdrawnTakeIds.add(upload.clientTakeId);
+        }
         wc.active = true;
         wc.cleanChecks = 0;
       } else if (!res.ok) {
         // Server returned 4xx/5xx — still verify if 5xx/0 in case commit happened
         if (res.status === 0 || res.status >= 500) {
           wc.abortedUnknownTakeIds.add(upload.takeId);
-          if (upload.clipHash) wc.pendingHashes.add(upload.clipHash);
+          if (upload.clientTakeId) {
+            wc.pendingTakeIds.add(upload.clientTakeId);
+            record.withdrawnTakeIds.add(upload.clientTakeId);
+          }
           wc.active = true;
           wc.cleanChecks = 0;
         } else {
           wc.abortedUnknownTakeIds.delete(upload.takeId);
+          if (upload.clientTakeId) {
+            wc.pendingTakeIds.delete(upload.clientTakeId);
+            record.withdrawnTakeIds.delete(upload.clientTakeId);
+          }
         }
       }
       if (hasPendingWithdrawnWork(record)) {
@@ -734,6 +808,7 @@ export function createPronunciationController(deps = {}) {
         upload.startedMutationSeq = ++record.lastMutationSeq;
         const retryRes = await api.uploadPronunciationRecording(record.cardId, upload.blob, {
           ifMatch: freshEtag,
+          clientTakeId: upload.clientTakeId,
           signal: upload.abortController.signal,
         });
         await finalizeUploadResponse(record, upload, retryRes, { isRetry: true });
@@ -768,13 +843,15 @@ export function createPronunciationController(deps = {}) {
   }
 
   async function uploadTake(record, capture, blob) {
-    // Immediate pre-hash guard (#140, #142, #146)
+    const isDemoCapture = Boolean(capture.demo);
+    // Immediate pre-hash guard (#140, #142, #146, Demo/Real isolation)
     if (
       capture.tainted ||
       capture.canceled ||
       !record.consentGranted ||
       capture.consentSeq !== record.lastConsentSeq ||
-      capture.deleteSeq !== record.lastDeleteSeq
+      capture.deleteSeq !== record.lastDeleteSeq ||
+      Boolean(isDemoMode()) !== isDemoCapture
     ) {
       if (record.activeTakeId === capture.takeId) {
         record.activeTakeId = null;
@@ -787,6 +864,8 @@ export function createPronunciationController(deps = {}) {
 
     const upload = {
       takeId: capture.takeId,
+      clientTakeId: capture.clientTakeId || generateTakeId(capture.takeId),
+      demo: isDemoCapture,
       consentSeq: capture.consentSeq,
       deleteSeq: capture.deleteSeq,
       blob,
@@ -795,6 +874,7 @@ export function createPronunciationController(deps = {}) {
       abortController: new AbortController(),
       withdrawn: false,
       invalidatedByDelete: false,
+      canceledByModeSwitch: false,
       phase: "hashing",
       startedMutationSeq: 0,
     };
@@ -812,15 +892,17 @@ export function createPronunciationController(deps = {}) {
     }
     upload.clipHash = clipHash;
 
-    // Post-hashing guard (#146: DELETE 204 during hashing invalidates stop-to-upload transition)
+    // Post-hashing guard (#146 + strict Demo/Real isolation: NEVER upload Demo audio to real server)
     if (
       upload.withdrawn ||
       upload.invalidatedByDelete ||
+      upload.canceledByModeSwitch ||
       capture.tainted ||
       capture.canceled ||
       !record.consentGranted ||
       upload.consentSeq !== record.lastConsentSeq ||
-      upload.deleteSeq !== record.lastDeleteSeq
+      upload.deleteSeq !== record.lastDeleteSeq ||
+      Boolean(isDemoMode()) !== isDemoCapture
     ) {
       record.inFlightUploads.delete(upload.takeId);
       if (record.activeTakeId === upload.takeId) {
@@ -831,7 +913,7 @@ export function createPronunciationController(deps = {}) {
       return;
     }
 
-    if (isDemoMode()) {
+    if (isDemoCapture) {
       record.inFlightUploads.delete(upload.takeId);
       if (record.activeTakeId === upload.takeId) {
         record.activeTakeId = null;
@@ -855,6 +937,7 @@ export function createPronunciationController(deps = {}) {
 
     const res = await api.uploadPronunciationRecording(record.cardId, blob, {
       ifMatch: record.serverEtag || "",
+      clientTakeId: upload.clientTakeId,
       signal: upload.abortController.signal,
     });
     await finalizeUploadResponse(record, upload, res, { isRetry: false });
@@ -903,17 +986,29 @@ export function createPronunciationController(deps = {}) {
   function onDemoModeSwitch(enabled) {
     // Pause any active mic capture across both namespaces without clearing real withdrawnCleanup (#144)
     for (const rec of realRecords.values()) {
-      if (rec.captureState === "requesting_mic" || rec.captureState === "recording") {
+      if (
+        rec.captureState === "requesting_mic" ||
+        rec.captureState === "recording" ||
+        rec.captureState === "stopping"
+      ) {
         teardownActiveCapture(rec, { taint: true, cancel: true });
       }
       stopSpeech(rec.cardId, { demo: false });
     }
-    if (enabled) {
-      for (const rec of demoRecords.values()) {
-        if (rec.captureState === "requesting_mic" || rec.captureState === "recording") {
-          teardownActiveCapture(rec, { taint: true, cancel: true });
+    for (const rec of demoRecords.values()) {
+      if (
+        rec.captureState === "requesting_mic" ||
+        rec.captureState === "recording" ||
+        rec.captureState === "stopping"
+      ) {
+        teardownActiveCapture(rec, { taint: true, cancel: true });
+      }
+      if (!enabled) {
+        for (const upload of rec.inFlightUploads.values()) {
+          upload.canceledByModeSwitch = true;
         }
       }
+      stopSpeech(rec.cardId, { demo: true });
     }
   }
 
@@ -954,7 +1049,10 @@ export function createPronunciationController(deps = {}) {
         upload.withdrawn = true;
         if (upload.phase === "posting") {
           wc.abortedUnknownTakeIds.add(upload.takeId);
-          if (upload.clipHash) wc.pendingHashes.add(upload.clipHash);
+          if (upload.clientTakeId) {
+            wc.pendingTakeIds.add(upload.clientTakeId);
+            record.withdrawnTakeIds.add(upload.clientTakeId);
+          }
           triggeredCleanup = true;
         }
         try {
@@ -982,7 +1080,8 @@ export function createPronunciationController(deps = {}) {
   }
 
   async function startRecording(cardId) {
-    const record = getRecord(cardId);
+    const demo = Boolean(isDemoMode());
+    const record = getRecord(cardId, { demo });
     if (!record.consentGranted) return false;
     if (
       record.captureState === "requesting_mic" ||
@@ -995,8 +1094,11 @@ export function createPronunciationController(deps = {}) {
     }
 
     const takeId = ++nextTakeSeq;
+    const clientTakeId = generateTakeId(takeId);
     const capture = {
       takeId,
+      clientTakeId,
+      demo,
       consentSeq: record.lastConsentSeq,
       deleteSeq: record.lastDeleteSeq,
       tainted: false,
@@ -1034,16 +1136,23 @@ export function createPronunciationController(deps = {}) {
       return false;
     }
 
-    // Re-check guards after async getUserMedia (#140, #142)
+    // Re-check guards after async getUserMedia (#140, #142, Demo/Real isolation)
     if (
       capture.tainted ||
       capture.canceled ||
       !record.consentGranted ||
       capture.consentSeq !== record.lastConsentSeq ||
       capture.deleteSeq !== record.lastDeleteSeq ||
-      record.activeTakeId !== takeId
+      record.activeTakeId !== takeId ||
+      Boolean(isDemoMode()) !== capture.demo
     ) {
       stopMediaStream(stream);
+      if (record.activeTakeId === takeId) {
+        record.activeCapture = null;
+        record.activeTakeId = null;
+        record.captureState = "idle";
+        notify();
+      }
       return false;
     }
 
@@ -1073,15 +1182,22 @@ export function createPronunciationController(deps = {}) {
     recorder.onstop = () => {
       stopMediaStream(capture.stream);
       capture.stream = null;
-      // Ignore late stop from canceled/tainted/superseded take (#140, #142)
+      // Ignore late stop from canceled/tainted/superseded take or mode switch (#140, #142)
       if (
         capture.tainted ||
         capture.canceled ||
         !record.consentGranted ||
         capture.consentSeq !== record.lastConsentSeq ||
         capture.deleteSeq !== record.lastDeleteSeq ||
-        record.activeTakeId !== capture.takeId
+        record.activeTakeId !== capture.takeId ||
+        Boolean(isDemoMode()) !== capture.demo
       ) {
+        if (record.activeTakeId === capture.takeId) {
+          record.activeCapture = null;
+          record.activeTakeId = null;
+          record.captureState = "idle";
+          notify();
+        }
         return;
       }
       const mimeType = recorder.mimeType || capture.chunks[0]?.type || "audio/webm";
@@ -1186,7 +1302,8 @@ export function createPronunciationController(deps = {}) {
     record.inFlightDeletes += 1;
     notify();
 
-    const res = await api.deletePronunciationRecording(record.cardId);
+    const deleteOpts = deleteStartEtag ? { ifMatch: deleteStartEtag } : {};
+    const res = await api.deletePronunciationRecording(record.cardId, deleteOpts);
     record.inFlightDeletes = Math.max(0, record.inFlightDeletes - 1);
 
     if (res.ok) {
@@ -1212,6 +1329,13 @@ export function createPronunciationController(deps = {}) {
         await reconcileWithServer(cardId);
       }
       return true;
+    }
+
+    if (res.status === 412) {
+      // Another tab saved a newer take than the one displayed — never delete it; re-sync via GET
+      if (res.etag) record.serverEtag = res.etag;
+      await reconcileWithServer(cardId);
+      return false;
     }
 
     // Failed DELETE (e.g. 503) (#138): never restore stale take A over active take B!

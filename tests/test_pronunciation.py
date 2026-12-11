@@ -376,3 +376,136 @@ def test_conditional_upload_rejects_midstream_revision_change_with_412(client, m
     assert res_b.status_code == 412
     assert res_b.headers["etag"] == rev_c
     assert client.get(recording).content == b"consented-c"
+
+
+def test_recording_client_take_id_header_roundtrip_and_validation(client):
+    deck = client.post("/decks", json={"name": "Practice"}).json()
+    card = client.post(
+        "/cards",
+        json={"deck_id": deck["id"], "front": "Repeat", "back": "Deploy the service"},
+    ).json()
+    recording = f"/study/{card['id']}/pronunciation/recording"
+
+    # Invalid X-Client-Take-Id is rejected with 400
+    bad = client.post(
+        recording,
+        content=b"clip",
+        headers={**HEADERS, "X-Client-Take-Id": "bad take id with spaces"},
+    )
+    assert bad.status_code == 400
+
+    # Valid X-Client-Take-Id is echoed on POST and returned on GET
+    post_a = client.post(
+        recording,
+        content=b"identical-audio",
+        headers={**HEADERS, "X-Client-Take-Id": "client-1.take_a"},
+    )
+    assert post_a.status_code == 201
+    assert post_a.headers["x-client-take-id"] == "client-1.take_a"
+    etag_a = post_a.headers["etag"]
+
+    get_a = client.get(recording)
+    assert get_a.status_code == 200
+    assert get_a.headers["etag"] == etag_a
+    assert get_a.headers["x-client-take-id"] == "client-1.take_a"
+
+    # Another client uploading identical bytes gets a distinct ETag and X-Client-Take-Id
+    post_b = client.post(
+        recording,
+        content=b"identical-audio",
+        headers={**HEADERS, "X-Client-Take-Id": "client-2.take_b"},
+    )
+    assert post_b.status_code == 201
+    assert post_b.headers["etag"] != etag_a
+    assert post_b.headers["x-client-take-id"] == "client-2.take_b"
+
+    get_b = client.get(recording)
+    assert get_b.status_code == 200
+    assert get_b.headers["etag"] == post_b.headers["etag"]
+    assert get_b.headers["x-client-take-id"] == "client-2.take_b"
+
+
+def test_upload_without_if_match_cannot_recreate_recording_after_midstream_delete(
+    client, monkeypatch
+):
+    deck = client.post("/decks", json={"name": "Practice"}).json()
+    card = client.post(
+        "/cards",
+        json={"deck_id": deck["id"], "front": "Repeat", "back": "Deploy the service"},
+    ).json()
+    recording = f"/study/{card['id']}/pronunciation/recording"
+
+    paused, resume = Semaphore(0), Event()
+    original = Request.stream
+
+    async def stream(request):
+        if request.headers.get("x-test-pause"):
+            paused.release()
+            assert await asyncio.to_thread(resume.wait, 5)
+        async for chunk in original(request):
+            yield chunk
+
+    monkeypatch.setattr(Request, "stream", stream)
+    with ThreadPoolExecutor(max_workers=2) as jobs:
+        legacy_upload = jobs.submit(
+            client.post,
+            recording,
+            content=b"stale-after-delete",
+            headers={**HEADERS, "X-Test-Pause": "1"},
+        )
+        try:
+            assert paused.acquire(timeout=5)
+            # DELETE rotates pronunciation_revision while legacy POST (no If-Match) is streaming
+            del_res = client.delete(recording)
+            assert del_res.status_code == 204
+        finally:
+            resume.set()
+        upload_res = legacy_upload.result(timeout=5)
+
+    assert upload_res.status_code == 409
+    assert client.get(recording).status_code == 404
+
+
+def test_upload_without_if_match_cannot_recreate_recording_after_post_validation_delete(
+    client, monkeypatch
+):
+    import app.main as api
+
+    deck = client.post("/decks", json={"name": "Practice"}).json()
+    card = client.post(
+        "/cards",
+        json={"deck_id": deck["id"], "front": "Repeat", "back": "Deploy the service"},
+    ).json()
+    recording = f"/study/{card['id']}/pronunciation/recording"
+
+    validated, resume = Event(), Event()
+    original = api.run_in_threadpool
+    calls = 0
+
+    async def pause_after_second_snapshot(func, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        is_second_snapshot = calls == 2
+        result = await original(func, *args, **kwargs)
+        if is_second_snapshot:
+            validated.set()
+            assert await asyncio.to_thread(resume.wait, 5)
+        return result
+
+    monkeypatch.setattr(api, "run_in_threadpool", pause_after_second_snapshot)
+    with ThreadPoolExecutor(max_workers=1) as jobs:
+        legacy_upload = jobs.submit(
+            client.post,
+            recording,
+            content=b"stale-before-store",
+            headers=HEADERS,
+        )
+        try:
+            assert validated.wait(5)
+            assert client.delete(recording).status_code == 204
+        finally:
+            resume.set()
+        upload_res = legacy_upload.result(timeout=5)
+
+    assert upload_res.status_code == 409
+    assert client.get(recording).status_code == 404

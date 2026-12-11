@@ -704,6 +704,7 @@ test("#144: withdrawing consent during aborted replacement upload B (real AbortC
 test("#144: early DELETE 404/204 does not stop withdrawn-take watcher before late-committing B is cleaned up", async () => {
   const timers = makeFakeTimers();
   let serverClip = null;
+  let capturedTakeId = "";
   const deleteIfMatches = [];
   const stream = makeFakeStream();
   const recorder = new FakeMediaRecorder(stream, { autoStop: true, blobBytes: "late-b" });
@@ -711,21 +712,31 @@ test("#144: early DELETE 404/204 does not stop withdrawn-take watcher before lat
   const ctrl = createPronunciationController({
     api: {
       getPronunciationRecording: async () => {
-        if (!serverClip) return { ok: false, status: 404, etag: '"r0"', error: "" };
+        if (!serverClip) return { ok: false, status: 404, etag: '"r0"', clientTakeId: "", error: "" };
         return {
           ok: true,
           status: 200,
           blob: new Blob([serverClip.bytes], { type: "audio/webm" }),
           mediaType: "audio/webm",
           etag: serverClip.etag,
+          clientTakeId: serverClip.clientTakeId || "",
         };
       },
-      uploadPronunciationRecording: (_cardId, _blob, { signal }) =>
-        new Promise((resolve) => {
+      uploadPronunciationRecording: (_cardId, _blob, { clientTakeId, signal }) => {
+        capturedTakeId = clientTakeId;
+        return new Promise((resolve) => {
           signal.addEventListener("abort", () => {
-            resolve({ ok: false, status: -1, etag: "", error: "Aborted", aborted: true });
+            resolve({
+              ok: false,
+              status: -1,
+              etag: "",
+              clientTakeId,
+              error: "Aborted",
+              aborted: true,
+            });
           });
-        }),
+        });
+      },
       deletePronunciationRecording: async (_cardId, opts = {}) => {
         deleteIfMatches.push(opts.ifMatch || "");
         if (serverClip && (!opts.ifMatch || opts.ifMatch === serverClip.etag)) {
@@ -757,8 +768,8 @@ test("#144: early DELETE 404/204 does not stop withdrawn-take watcher before lat
   await ctrl.deleteRecording("13");
   assert.ok(timers.pendingCount() > 0, "watcher must remain scheduled after early DELETE");
 
-  // Now withdrawn B commits late on the server!
-  serverClip = { bytes: "late-b", etag: '"revLateB"' };
+  // Now withdrawn B commits late on the server with its X-Client-Take-Id!
+  serverClip = { bytes: "late-b", etag: '"revLateB"', clientTakeId: capturedTakeId };
   await timers.runAll();
 
   assert.equal(serverClip, null, "late-committing withdrawn B must be deleted");
@@ -1375,4 +1386,276 @@ test("#150: unknown/withdrawn ETag read during conflict-retry GET is never promo
   assert.equal(postCalls, 2);
   assert.equal(ctrl.getRecord("25").consentedEtags.has('"revUnknownWithdrawn"'), false);
   assert.equal(ctrl.getRecord("25").consentedEtags.has('"revC"'), true);
+});
+
+/* ==========================================================================
+   #151 Sol Round 1 Fixes: Demo Isolation, Cross-Client Take Identity,
+   Persistent Withdrawn Tracking, and Conditional Manual Delete
+   ========================================================================== */
+
+test("#151-F1: Demo audio is NEVER uploaded to the real server if Demo mode exits during hashing or stopping", async () => {
+  let demo = true;
+  let postCalls = 0;
+  const hashDef = deferred();
+  const stream1 = makeFakeStream();
+  const recorder1 = new FakeMediaRecorder(stream1, { autoStop: true, blobBytes: "demo-audio-1" });
+  const stream2 = makeFakeStream();
+  const recorder2 = new FakeMediaRecorder(stream2, { autoStop: false, blobBytes: "demo-audio-2" });
+  let recorderIdx = 0;
+
+  const ctrl = createPronunciationController({
+    api: {
+      getPronunciationRecording: async () => ({ ok: false, status: 404, etag: '"r0"', error: "" }),
+      uploadPronunciationRecording: async () => {
+        postCalls += 1;
+        return { ok: true, status: 201, etag: '"revReal"' };
+      },
+    },
+    hashBlob: async (blob) => {
+      const text = await blob.text();
+      if (text === "demo-audio-1") return hashDef.promise;
+      return defaultHashBlob(blob);
+    },
+    getUserMedia: async () => (recorderIdx === 0 ? stream1 : stream2),
+    createMediaRecorder: () => {
+      const r = recorderIdx === 0 ? recorder1 : recorder2;
+      recorderIdx += 1;
+      return r;
+    },
+    isDemoMode: () => demo,
+    ...makeUrlTracker(),
+  });
+
+  // Case A: Switch OUT of Demo mode while Demo recording is hashing
+  ctrl.setConsent("26", true);
+  await ctrl.startRecording("26");
+  ctrl.stopAndSaveRecording("26");
+  await flushMicrotasks();
+  assert.equal(ctrl.getRecord("26", { demo: true }).captureState, "hashing");
+
+  demo = false;
+  ctrl.onDemoModeSwitch(false);
+  hashDef.resolve("hash-demo-1");
+  await flushMicrotasks();
+
+  assert.equal(postCalls, 0, "Demo audio must NEVER be uploaded to real server after mode switch");
+  assert.equal(ctrl.getRecord("26", { demo: false }).clipState, "unknown");
+  assert.equal(ctrl.getRecord("26", { demo: true }).captureState, "idle");
+
+  // Case B: Switch OUT of Demo mode while Demo recording is stopping (before async onstop fires)
+  demo = true;
+  ctrl.setConsent("26", true);
+  await ctrl.startRecording("26");
+  ctrl.stopAndSaveRecording("26");
+  demo = false;
+  ctrl.onDemoModeSwitch(false);
+  recorder2.emitStop("demo-audio-2");
+  await flushMicrotasks();
+
+  assert.equal(postCalls, 0, "Late Demo recorder onstop must NEVER upload to real server");
+});
+
+test("#151-F2: withdrawal cleanup NEVER deletes another client's recording even with identical audio bytes", async () => {
+  const timers = makeFakeTimers();
+  let deleteCalls = 0;
+  let capturedTakeId = "";
+  const identicalBytes = "same-pronunciation-bytes";
+  const serverClip = {
+    bytes: identicalBytes,
+    etag: '"revOtherClient"',
+    clientTakeId: "other-client-take-999",
+  };
+  const stream = makeFakeStream();
+  const recorder = new FakeMediaRecorder(stream, { autoStop: true, blobBytes: identicalBytes });
+
+  const ctrl = createPronunciationController({
+    api: {
+      getPronunciationRecording: async () => ({
+        ok: true,
+        status: 200,
+        blob: new Blob([serverClip.bytes], { type: "audio/webm" }),
+        mediaType: "audio/webm",
+        etag: serverClip.etag,
+        clientTakeId: serverClip.clientTakeId,
+      }),
+      uploadPronunciationRecording: (_cardId, _blob, { clientTakeId, signal }) => {
+        capturedTakeId = clientTakeId;
+        return new Promise((resolve) => {
+          signal.addEventListener("abort", () => {
+            resolve({
+              ok: false,
+              status: -1,
+              etag: "",
+              clientTakeId,
+              error: "Aborted",
+              aborted: true,
+            });
+          });
+        });
+      },
+      deletePronunciationRecording: async () => {
+        deleteCalls += 1;
+        return { ok: true, status: 204, etag: '"revDeleted"' };
+      },
+    },
+    getUserMedia: async () => stream,
+    createMediaRecorder: () => recorder,
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+    watcherMaxCleanChecks: 3,
+    ...makeUrlTracker(),
+  });
+
+  ctrl.setConsent("27", true);
+  await ctrl.startRecording("27");
+  ctrl.stopAndSaveRecording("27");
+  await flushMicrotasks();
+  assert.ok(capturedTakeId && capturedTakeId !== serverClip.clientTakeId);
+
+  // Withdraw consent -> aborts upload; cleanup GET sees identical bytes from another client
+  ctrl.setConsent("27", false);
+  await flushMicrotasks();
+  await timers.runAll();
+
+  assert.equal(deleteCalls, 0, "must NEVER delete another client's recording based on byte hash");
+  assert.equal(ctrl.getRecord("27").clipState, "saved");
+  assert.equal(ctrl.getRecord("27").serverEtag, '"revOtherClient"');
+});
+
+test("#151-F3: withdrawn upload committing AFTER 3 empty checks is never shown playable and is deleted on reopen", async () => {
+  const timers = makeFakeTimers();
+  let serverClip = null;
+  let capturedTakeId = "";
+  const deleteIfMatches = [];
+  let everSavedWithdrawn = false;
+  const stream = makeFakeStream();
+  const recorder = new FakeMediaRecorder(stream, { autoStop: true, blobBytes: "very-late-b" });
+
+  let ctrl;
+  ctrl = createPronunciationController({
+    api: {
+      getPronunciationRecording: async () => {
+        if (!serverClip) {
+          return { ok: false, status: 404, etag: '"r0"', clientTakeId: "", error: "" };
+        }
+        return {
+          ok: true,
+          status: 200,
+          blob: new Blob([serverClip.bytes], { type: "audio/webm" }),
+          mediaType: "audio/webm",
+          etag: serverClip.etag,
+          clientTakeId: serverClip.clientTakeId,
+        };
+      },
+      uploadPronunciationRecording: (_cardId, _blob, { clientTakeId, signal }) => {
+        capturedTakeId = clientTakeId;
+        return new Promise((resolve) => {
+          signal.addEventListener("abort", () => {
+            resolve({
+              ok: false,
+              status: -1,
+              etag: "",
+              clientTakeId,
+              error: "Aborted",
+              aborted: true,
+            });
+          });
+        });
+      },
+      deletePronunciationRecording: async (_cardId, opts = {}) => {
+        deleteIfMatches.push(opts.ifMatch || "");
+        if (serverClip && opts.ifMatch === serverClip.etag) {
+          serverClip = null;
+          return { ok: true, status: 204, etag: '"revPurged"' };
+        }
+        return { ok: false, status: 412, etag: serverClip?.etag || '"r0"', error: "412" };
+      },
+    },
+    onChange: () => {
+      const rec = ctrl?.getRecord("28");
+      if (rec && rec.clipState === "saved" && rec.serverEtag === '"revVeryLateB"') {
+        everSavedWithdrawn = true;
+      }
+    },
+    getUserMedia: async () => stream,
+    createMediaRecorder: () => recorder,
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+    watcherMaxCleanChecks: 3,
+    ...makeUrlTracker(),
+  });
+
+  await ctrl.openCard("28");
+  ctrl.setConsent("28", true);
+  await ctrl.startRecording("28");
+  ctrl.stopAndSaveRecording("28");
+  await flushMicrotasks();
+
+  // Withdraw consent -> 3 empty 404 checks finish the initial polling burst
+  ctrl.setConsent("28", false);
+  await flushMicrotasks();
+  await timers.runAll();
+  assert.equal(ctrl.getRecord("28").clipState, "none");
+  assert.equal(ctrl.getRecord("28").withdrawnTakeIds.has(capturedTakeId), true);
+
+  // Much later, the aborted POST finally commits on the server!
+  serverClip = { bytes: "very-late-b", etag: '"revVeryLateB"', clientTakeId: capturedTakeId };
+
+  // Reopening the card must NEVER expose the withdrawn clip as playable and MUST delete it
+  await ctrl.openCard("28");
+  await timers.runAll();
+
+  assert.equal(everSavedWithdrawn, false, "withdrawn clip must NEVER become playable");
+  assert.equal(serverClip, null, "late-committing withdrawn clip must be deleted on reopen");
+  assert.deepEqual(deleteIfMatches, ['"revVeryLateB"']);
+  assert.equal(ctrl.getRecord("28").clipState, "none");
+  assert.equal(ctrl.getRecord("28").serverClipUrl, "");
+});
+
+test("#151-F4: Delete button sends If-Match for displayed take A and re-syncs to newer take C on 412", async () => {
+  let serverClip = { bytes: "take-a", etag: '"revA"', clientTakeId: "take-a-id" };
+  const deleteIfMatches = [];
+
+  const ctrl = createPronunciationController({
+    api: {
+      getPronunciationRecording: async () => ({
+        ok: true,
+        status: 200,
+        blob: new Blob([serverClip.bytes], { type: "audio/webm" }),
+        mediaType: "audio/webm",
+        etag: serverClip.etag,
+        clientTakeId: serverClip.clientTakeId,
+      }),
+      deletePronunciationRecording: async (_cardId, opts = {}) => {
+        deleteIfMatches.push(opts.ifMatch || "");
+        if (opts.ifMatch && opts.ifMatch !== serverClip.etag) {
+          return {
+            ok: false,
+            status: 412,
+            etag: serverClip.etag,
+            error: "Precondition failed",
+          };
+        }
+        serverClip = null;
+        return { ok: true, status: 204, etag: '"revDel"' };
+      },
+    },
+    ...makeUrlTracker(),
+  });
+
+  // Tab 1 displays take A ("revA")
+  await ctrl.openCard("29");
+  assert.equal(ctrl.getRecord("29").clipState, "saved");
+  assert.equal(ctrl.getRecord("29").serverEtag, '"revA"');
+
+  // Tab 2 saves newer take C ("revC") before user clicks Delete in Tab 1
+  serverClip = { bytes: "take-c", etag: '"revC"', clientTakeId: "take-c-id" };
+
+  const deleted = await ctrl.deleteRecording("29");
+  assert.equal(deleted, false);
+  assert.deepEqual(deleteIfMatches, ['"revA"']);
+  assert.ok(serverClip, "newer take C must NOT be deleted by stale Delete click");
+  assert.equal(serverClip.etag, '"revC"');
+  assert.equal(ctrl.getRecord("29").clipState, "saved");
+  assert.equal(ctrl.getRecord("29").serverEtag, '"revC"');
 });

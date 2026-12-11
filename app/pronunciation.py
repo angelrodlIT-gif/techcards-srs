@@ -2,6 +2,7 @@ import re
 from collections import OrderedDict
 from threading import Lock, Timer
 from typing import Literal
+from uuid import uuid4
 
 from fastapi import HTTPException, Request
 
@@ -12,6 +13,7 @@ MAX_BYTES = 512 * 1024
 MAX_CLIPS = 32
 TTL = 3600
 MEDIA_TYPES = {"audio/webm", "audio/ogg", "audio/wav", "audio/x-wav", "audio/mpeg", "audio/mp4"}
+CLIENT_TAKE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 PROXY_HEADERS = frozenset(
     {
         "forwarded",
@@ -31,9 +33,21 @@ RecordingKey = tuple[int, str | None]
 class RecordingStore:
     def __init__(self):
         self._lock = Lock()
-        self._clips: OrderedDict[RecordingKey, tuple[str, bytes, Timer]] = OrderedDict()
+        self._clips: OrderedDict[RecordingKey, tuple[str, bytes, Timer, str, str | None]] = (
+            OrderedDict()
+        )
 
-    def put(self, key: RecordingKey, media_type: str, audio: bytes):
+    def put(
+        self,
+        key: RecordingKey,
+        media_type: str,
+        audio: bytes,
+        *,
+        etag: str | None = None,
+        client_take_id: str | None = None,
+    ) -> str:
+        clip_etag = etag or uuid4().hex
+
         def expire():
             with self._lock:
                 clip = self._clips.get(key)
@@ -45,10 +59,11 @@ class RecordingStore:
         with self._lock:
             self._delete(key)
             if len(self._clips) == MAX_CLIPS:
-                _, (_, _, oldest) = self._clips.popitem(last=False)
+                _, (_, _, oldest, _, _) = self._clips.popitem(last=False)
                 oldest.cancel()
-            self._clips[key] = media_type, audio, timer
+            self._clips[key] = media_type, audio, timer, clip_etag, client_take_id
             timer.start()
+        return clip_etag
 
     def get(self, key: RecordingKey) -> tuple[str, bytes] | None:
         with self._lock:
@@ -58,11 +73,19 @@ class RecordingStore:
             self._clips.move_to_end(key)
             return clip[0], clip[1]
 
+    def get_entry(self, key: RecordingKey) -> tuple[str, bytes, str, str | None] | None:
+        with self._lock:
+            clip = self._clips.get(key)
+            if clip is None:
+                return None
+            self._clips.move_to_end(key)
+            return clip[0], clip[1], clip[3], clip[4]
+
     def snapshot(self, keys: set[RecordingKey]) -> dict[RecordingKey, tuple[str, bytes]]:
         with self._lock:
             return {
                 key: (media_type, audio)
-                for key, (media_type, audio, _) in self._clips.items()
+                for key, (media_type, audio, _, _, _) in self._clips.items()
                 if key in keys
             }
 
@@ -77,7 +100,7 @@ class RecordingStore:
 
     def clear(self):
         with self._lock:
-            for _, _, timer in self._clips.values():
+            for _, _, timer, _, _ in self._clips.values():
                 timer.cancel()
             self._clips.clear()
 
@@ -85,15 +108,28 @@ class RecordingStore:
 recordings = RecordingStore()
 
 
+def normalize_client_take_id(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    token = raw.strip()
+    if not token:
+        return None
+    if not CLIENT_TAKE_ID_RE.fullmatch(token):
+        raise HTTPException(400, "Invalid X-Client-Take-Id header")
+    return token
+
+
 def format_etag(revision: str | None) -> str | None:
     return f'"{revision}"' if revision else None
 
 
-def etag_headers(revision: str | None) -> dict[str, str]:
+def etag_headers(revision: str | None, *, client_take_id: str | None = None) -> dict[str, str]:
     headers = {"Cache-Control": "no-store"}
     etag = format_etag(revision)
     if etag is not None:
         headers["ETag"] = etag
+    if client_take_id is not None:
+        headers["X-Client-Take-Id"] = client_take_id
     return headers
 
 
