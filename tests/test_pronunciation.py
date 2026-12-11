@@ -363,3 +363,77 @@ def test_conditional_if_match_etag_concurrency(client):
         == 412
     )
     assert client.get(recording).status_code == 404
+
+
+def test_conditional_replace_does_not_evict_unrelated_lru_clip(client, monkeypatch):
+    from sqlalchemy.orm import Session
+
+    from app.pronunciation import MAX_CLIPS, recordings
+
+    deck = client.post("/decks", json={"name": "CacheCap"}).json()
+    cards = []
+    etags = []
+    for idx in range(MAX_CLIPS):
+        card = client.post(
+            "/cards",
+            json={
+                "deck_id": deck["id"],
+                "front": f"Front {idx}",
+                "back": f"Reference phrase {idx}",
+                "kind": "pronunciation",
+            },
+        ).json()
+        cards.append(card)
+        path = f"/study/{card['id']}/pronunciation/recording"
+        empty_etag = client.get(path).headers["etag"]
+        res = client.post(
+            path,
+            content=f"clip-{idx}".encode(),
+            headers={**HEADERS, "If-Match": empty_etag},
+        )
+        assert res.status_code == 201
+        etags.append(res.headers["etag"])
+
+    assert len(recordings._clips) == MAX_CLIPS
+
+    # Conditionally replace the MRU (non-LRU) card 31 -> must NOT evict LRU card 0!
+    last_path = f"/study/{cards[-1]['id']}/pronunciation/recording"
+    replaced = client.post(
+        last_path,
+        content=b"clip-last-v2",
+        headers={**HEADERS, "If-Match": etags[-1]},
+    )
+    assert replaced.status_code == 201
+    new_last_etag = replaced.headers["etag"]
+    assert len(recordings._clips) == MAX_CLIPS
+
+    first_path = f"/study/{cards[0]['id']}/pronunciation/recording"
+    first_get = client.get(first_path)
+    assert first_get.status_code == 200
+    assert first_get.content == b"clip-0"
+
+    last_get = client.get(last_path)
+    assert last_get.status_code == 200
+    assert last_get.content == b"clip-last-v2"
+
+    # Simulate db.commit() failure during conditional replace -> old clip & LRU clip stay intact!
+    original_commit = Session.commit
+    fail_once = {"armed": True}
+
+    def failing_commit(self):
+        if fail_once["armed"]:
+            fail_once["armed"] = False
+            raise RuntimeError("Simulated commit failure")
+        return original_commit(self)
+
+    monkeypatch.setattr(Session, "commit", failing_commit)
+    with pytest.raises(RuntimeError, match="Simulated commit failure"):
+        client.post(
+            last_path,
+            content=b"clip-last-v3-failed",
+            headers={**HEADERS, "If-Match": new_last_etag},
+        )
+
+    assert len(recordings._clips) == MAX_CLIPS
+    assert client.get(last_path).content == b"clip-last-v2"
+    assert client.get(f"/study/{cards[1]['id']}/pronunciation/recording").content == b"clip-1"

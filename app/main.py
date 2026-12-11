@@ -632,7 +632,9 @@ async def upload_pronunciation_recording(
                         412, "Recording state changed during upload; reload before retrying"
                     )
                 new_etag = make_clip_etag(new_rev)
-                recordings.put(new_key, media_type, bytes(audio), etag=new_etag)
+                recordings.put(
+                    new_key, media_type, bytes(audio), etag=new_etag, replace_key=initial
+                )
                 stored_new = True
                 db.commit()
                 recordings.delete(initial)

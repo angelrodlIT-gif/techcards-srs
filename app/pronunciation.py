@@ -53,7 +53,15 @@ class RecordingStore:
         self._lock = Lock()
         self._clips: OrderedDict[RecordingKey, tuple[str, bytes, str, Timer]] = OrderedDict()
 
-    def put(self, key: RecordingKey, media_type: str, audio: bytes, etag: str | None = None) -> str:
+    def put(
+        self,
+        key: RecordingKey,
+        media_type: str,
+        audio: bytes,
+        etag: str | None = None,
+        *,
+        replace_key: RecordingKey | None = None,
+    ) -> str:
         def expire():
             with self._lock:
                 clip = self._clips.get(key)
@@ -65,10 +73,40 @@ class RecordingStore:
         timer.daemon = True
         with self._lock:
             self._delete(key)
-            if len(self._clips) == MAX_CLIPS:
+            excluded = 1 if replace_key is not None and replace_key in self._clips else 0
+            while len(self._clips) - excluded >= MAX_CLIPS:
+                evict_key = next((k for k in self._clips if k != replace_key), None)
+                if evict_key is None:
+                    break
+                self._delete(evict_key)
+            self._clips[key] = media_type, audio, clip_etag, timer
+            timer.start()
+        return clip_etag
+
+    def replace(
+        self,
+        old_key: RecordingKey,
+        new_key: RecordingKey,
+        media_type: str,
+        audio: bytes,
+        etag: str | None = None,
+    ) -> str:
+        def expire():
+            with self._lock:
+                clip = self._clips.get(new_key)
+                if clip is not None and clip[3] is timer:
+                    self._clips.pop(new_key)
+
+        clip_etag = etag or make_clip_etag(new_key[1])
+        timer = Timer(TTL, expire)
+        timer.daemon = True
+        with self._lock:
+            self._delete(old_key)
+            self._delete(new_key)
+            while len(self._clips) >= MAX_CLIPS:
                 _, (_, _, _, oldest) = self._clips.popitem(last=False)
                 oldest.cancel()
-            self._clips[key] = media_type, audio, clip_etag, timer
+            self._clips[new_key] = media_type, audio, clip_etag, timer
             timer.start()
         return clip_etag
 
