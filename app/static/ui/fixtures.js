@@ -169,6 +169,21 @@ export function buildDemoDataset() {
       ease_factor: 2.7,
       due_date: nextWeek,
     },
+    {
+      id: "1008",
+      deck_id: "101",
+      front: "Shadowing: Explain how a health check protects an Auto Scaling Group.",
+      back: "The load balancer drains unhealthy targets before routing traffic to healthy instances.",
+      kind: "pronunciation",
+      source_label: "AWS Reliability Shadowing",
+      accepted_answers: [],
+      explanation: "Enfatiza 'drains', 'unhealthy targets' y 'healthy instances' con pausas claras.",
+      error_id: null,
+      repetitions: 0,
+      interval_days: 0,
+      ease_factor: 2.5,
+      due_date: today,
+    },
   ];
 
   const templates = [

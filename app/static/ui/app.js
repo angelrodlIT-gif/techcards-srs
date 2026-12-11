@@ -5,6 +5,7 @@
  */
 
 import { api, fetchRealHeatmap } from "./api.js";
+import { SHARED_STORAGE_KEY, createPronunciationController } from "./pronunciation.js";
 import {
   createIcon,
   createModalManager,
@@ -120,6 +121,7 @@ const state = {
     audioUrl: "",
     audioError: "",
   },
+  pronunciation: null,
 };
 
 /* ==========================================================================
@@ -155,6 +157,17 @@ const modal = createModalManager({
   bodyEl: document.getElementById("modal-body"),
   closeBtn: document.getElementById("modal-close-btn"),
 });
+
+const pronunciation = createPronunciationController({
+  apiClient: api,
+  onChange: (pronState) => {
+    state.pronunciation = pronState;
+    if (state.view === "study") {
+      render();
+    }
+  },
+});
+state.pronunciation = pronunciation.getState();
 
 /* ==========================================================================
    Theme Management (Dark default, persisted in localStorage)
@@ -346,6 +359,7 @@ function loadDemoDataset(variant = "demo") {
   studyRequestSeq += 1;
   modal.close({ immediate: true });
   clearStudyAudio();
+  pronunciation.setDemoMode(true);
 
   state.demoMode = true;
   state.demoVariant = variant;
@@ -639,11 +653,21 @@ async function loadNextStudyCard() {
         }
       : null;
     study.loading = false;
+    pronunciation.openCard(
+      next
+        ? {
+            ...study.card,
+            back: next.back,
+            explanation: next.explanation || null,
+          }
+        : null
+    );
     render();
     return;
   }
 
   study.loading = true;
+  pronunciation.closeCard();
   render();
   const res = await api.studyNext(study.deckId, {
     kind: study.filterKind,
@@ -653,11 +677,14 @@ async function loadNextStudyCard() {
   study.loading = false;
   if (res.status === 204) {
     study.card = null;
+    pronunciation.closeCard();
   } else if (res.ok) {
     study.card = res.data;
+    pronunciation.openCard(res.data);
   } else {
     study.card = null;
     study.error = res.error;
+    pronunciation.closeCard();
   }
   render();
 }
@@ -835,6 +862,7 @@ const actions = {
   navigate(view, opts = {}) {
     if (state.view === "study" && view !== "study") {
       clearStudyAudio();
+      pronunciation.closeCard();
     }
     state.view = view;
     if (opts.tab) state.createTab = opts.tab;
@@ -890,6 +918,7 @@ const actions = {
       studyRequestSeq += 1;
       modal.close({ immediate: true });
       clearStudyAudio();
+      pronunciation.setDemoMode(false);
       state.demoMode = false;
       state.demoData = null;
       state.loadingInitial = true;
@@ -1879,6 +1908,44 @@ const actions = {
     state.analytics.end = end;
     loadAnalytics();
   },
+
+  // Pronunciation & Shadowing actions
+  setPronunciationConsent(granted) {
+    pronunciation.setConsent(granted);
+  },
+  setPronunciationTranscript(text) {
+    pronunciation.setSpokenTranscript(text);
+  },
+  setPronunciationNotes(text) {
+    pronunciation.setLearnerNotes(text);
+  },
+  togglePronunciationFallback(enabled) {
+    pronunciation.toggleFallbackMode(enabled);
+  },
+  loadPronunciationReferenceAudio() {
+    pronunciation.loadReferenceAudio();
+  },
+  startPronunciationRecording() {
+    pronunciation.startRecording();
+  },
+  stopPronunciationRecording() {
+    pronunciation.stopRecording();
+  },
+  cancelPronunciationRecording() {
+    pronunciation.cancelRecording();
+  },
+  deletePronunciationRecording() {
+    pronunciation.deleteRecording();
+  },
+  retryPronunciationLoad() {
+    pronunciation.retryRecordingLoad();
+  },
+  retryPronunciationCleanup() {
+    pronunciation.retryCleanup();
+  },
+  comparePronunciation(opts) {
+    pronunciation.compare(opts);
+  },
 };
 
 function downloadJson(data, filename) {
@@ -1993,5 +2060,27 @@ function init() {
   render();
   refreshAll();
 }
+
+window.addEventListener("pageshow", () => {
+  if (state.view === "study" && state.study.card && !state.demoMode) {
+    pronunciation.handlePageShow();
+  }
+});
+
+// Waking a hidden tab: timers may have been paused, so drop expired clips and refresh.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible") return;
+  if (state.view === "study" && state.study.card && !state.demoMode) {
+    pronunciation.handlePageShow();
+  }
+});
+
+// Another tab deleted or withdrawn a take: drop it here instead of keeping it playable.
+window.addEventListener("storage", (event) => {
+  if (event.key !== null && event.key !== SHARED_STORAGE_KEY) return;
+  if (state.view === "study" && state.study.card && !state.demoMode) {
+    pronunciation.handleSharedStoreChange();
+  }
+});
 
 init();

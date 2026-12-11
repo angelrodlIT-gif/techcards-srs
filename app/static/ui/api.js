@@ -138,6 +138,14 @@ export function formatApiError(status, data) {
       return detailText
         ? `Conflicto de estado (409): ${detailText}`
         : "Conflicto: este elemento ya cambió de estado o está duplicado (409).";
+    case 412:
+      return detailText
+        ? `La grabación cambió en otra pestaña (412): ${detailText}`
+        : "La grabación cambió en otra pestaña. Actualiza antes de continuar (412).";
+    case 413:
+      return detailText || "La grabación supera el límite de 512 KiB (413).";
+    case 415:
+      return detailText || "Formato de audio no soportado (415).";
     case 422:
       return detailText
         ? `Datos inválidos (422): ${detailText}`
@@ -214,6 +222,13 @@ export async function fetchAllPages(basePath, { limit = 100, maxPages = 10, sign
   return { ok: true, status: 200, data: items, hasMore, error: "" };
 }
 
+// Seconds until the server drops the clip (X-Pronunciation-Expires-In), or null if unknown.
+function parseExpiresIn(res, data = null) {
+  const raw = res?.headers?.get?.("x-pronunciation-expires-in");
+  const value = raw !== null && raw !== undefined && raw !== "" ? Number(raw) : Number(data?.expires_in_seconds);
+  return Number.isFinite(value) && value >= 0 ? value : null;
+}
+
 export const api = {
   health: (signal) => apiRequest("/health", { signal }),
 
@@ -274,6 +289,299 @@ export const api = {
       return { ok: false, status: 0, blob: null, error: formatApiError(0, null) };
     }
   },
+
+  // Pronunciation & Shadowing
+  async pronunciationAudio(cardId, { signal } = {}) {
+    let res;
+    try {
+      res = await fetch(`/study/${encodeURIComponent(cardId)}/pronunciation/audio`, {
+        method: "POST",
+        headers: { "polly-opt-in": "true" },
+        signal,
+      });
+    } catch (err) {
+      if (err?.name === "AbortError") {
+        return { ok: false, status: -1, blob: null, error: "Solicitud cancelada", aborted: true };
+      }
+      return { ok: false, status: 0, blob: null, error: formatApiError(0, null) };
+    }
+    const status = res.status;
+    if (!res.ok) {
+      let raw = "";
+      let bodyAborted = false;
+      try {
+        raw = await res.text();
+      } catch (err) {
+        if (err?.name === "AbortError") bodyAborted = true;
+      }
+      let data = null;
+      try {
+        data = raw ? parseJsonPreservingIds(raw) : null;
+      } catch {
+        data = { detail: raw };
+      }
+      return {
+        ok: false,
+        status,
+        blob: null,
+        error: formatApiError(status, data),
+        aborted: bodyAborted,
+      };
+    }
+    try {
+      const blob = await res.blob();
+      return { ok: true, status, blob, error: "" };
+    } catch (err) {
+      if (err?.name === "AbortError") {
+        return { ok: false, status, blob: null, error: "Solicitud cancelada", aborted: true };
+      }
+      return { ok: false, status: 0, blob: null, error: formatApiError(0, null) };
+    }
+  },
+
+  async uploadPronunciationRecording(
+    cardId,
+    blob,
+    { takeId = "", ifMatch = "", ifNoneMatch = "", signal } = {}
+  ) {
+    const rawType = (blob?.type || "audio/webm").split(";")[0].trim().toLowerCase() || "audio/webm";
+    const headers = {
+      "Recording-Consent": "true",
+      "Content-Type": rawType,
+    };
+    if (takeId) headers["X-Pronunciation-Take-Id"] = takeId;
+    if (ifMatch) headers["If-Match"] = ifMatch;
+    if (ifNoneMatch) headers["If-None-Match"] = ifNoneMatch;
+
+    let res;
+    try {
+      res = await fetch(`/study/${encodeURIComponent(cardId)}/pronunciation/recording`, {
+        method: "POST",
+        headers,
+        body: blob,
+        signal,
+      });
+    } catch (err) {
+      if (err?.name === "AbortError") {
+        return {
+          ok: false,
+          status: -1,
+          data: null,
+          etag: "",
+          takeId: takeId || "",
+          error: "Solicitud cancelada",
+          aborted: true,
+        };
+      }
+      return {
+        ok: false,
+        status: 0,
+        data: null,
+        etag: "",
+        takeId: takeId || "",
+        error: formatApiError(0, null),
+      };
+    }
+
+    // Response headers arrived: preserve definite HTTP status even if body read aborts.
+    const status = res.status;
+    const headerEtag = res.headers?.get?.("etag") || "";
+    const headerTakeId = res.headers?.get?.("x-pronunciation-take-id") || "";
+    let raw = "";
+    let bodyAborted = false;
+    try {
+      raw = await res.text();
+    } catch (err) {
+      if (err?.name === "AbortError") bodyAborted = true;
+    }
+    let data = null;
+    if (raw) {
+      try {
+        data = parseJsonPreservingIds(raw);
+      } catch {
+        data = { detail: raw };
+      }
+    }
+    return {
+      ok: res.ok,
+      status,
+      data,
+      etag: headerEtag || data?.etag || "",
+      takeId: headerTakeId || data?.take_id || takeId || "",
+      expiresIn: res.ok ? parseExpiresIn(res, data) : null,
+      error: res.ok ? "" : formatApiError(status, data),
+      aborted: bodyAborted,
+    };
+  },
+
+  async getPronunciationRecording(cardId, { ifNoneMatch = "", signal } = {}) {
+    const headers = {};
+    if (ifNoneMatch) headers["If-None-Match"] = ifNoneMatch;
+    let res;
+    try {
+      res = await fetch(`/study/${encodeURIComponent(cardId)}/pronunciation/recording`, {
+        method: "GET",
+        headers,
+        signal,
+      });
+    } catch (err) {
+      if (err?.name === "AbortError") {
+        return {
+          ok: false,
+          status: -1,
+          blob: null,
+          etag: "",
+          takeId: "",
+          error: "Solicitud cancelada",
+          aborted: true,
+        };
+      }
+      return {
+        ok: false,
+        status: 0,
+        blob: null,
+        etag: "",
+        takeId: "",
+        error: formatApiError(0, null),
+      };
+    }
+
+    const status = res.status;
+    const etag = res.headers?.get?.("etag") || "";
+    const takeId = res.headers?.get?.("x-pronunciation-take-id") || "";
+    if (status === 304) {
+      return {
+        ok: true,
+        status: 304,
+        blob: null,
+        etag,
+        takeId,
+        expiresIn: parseExpiresIn(res),
+        error: "",
+        notModified: true,
+      };
+    }
+    if (!res.ok) {
+      let raw = "";
+      let bodyAborted = false;
+      try {
+        raw = await res.text();
+      } catch (err) {
+        if (err?.name === "AbortError") bodyAborted = true;
+      }
+      let data = null;
+      if (raw) {
+        try {
+          data = parseJsonPreservingIds(raw);
+        } catch {
+          data = { detail: raw };
+        }
+      }
+      return {
+        ok: false,
+        status,
+        blob: null,
+        etag,
+        takeId,
+        error: formatApiError(status, data),
+        aborted: bodyAborted,
+      };
+    }
+    try {
+      const blob = await res.blob();
+      return { ok: true, status, blob, etag, takeId, expiresIn: parseExpiresIn(res), error: "" };
+    } catch (err) {
+      if (err?.name === "AbortError") {
+        return {
+          ok: false,
+          status,
+          blob: null,
+          etag,
+          takeId,
+          error: "Solicitud cancelada",
+          aborted: true,
+        };
+      }
+      return {
+        ok: false,
+        status: 0,
+        blob: null,
+        etag,
+        takeId,
+        error: formatApiError(0, null),
+      };
+    }
+  },
+
+  async deletePronunciationRecording(cardId, { takeId = "", ifMatch = "", signal } = {}) {
+    const headers = {};
+    if (takeId) headers["X-Pronunciation-Take-Id"] = takeId;
+    if (ifMatch) headers["If-Match"] = ifMatch;
+    let res;
+    try {
+      res = await fetch(`/study/${encodeURIComponent(cardId)}/pronunciation/recording`, {
+        method: "DELETE",
+        headers,
+        signal,
+      });
+    } catch (err) {
+      if (err?.name === "AbortError") {
+        return {
+          ok: false,
+          status: -1,
+          etag: "",
+          clipDeleted: false,
+          error: "Solicitud cancelada",
+          aborted: true,
+        };
+      }
+      return {
+        ok: false,
+        status: 0,
+        etag: "",
+        clipDeleted: false,
+        error: formatApiError(0, null),
+      };
+    }
+
+    const status = res.status;
+    const etag = res.headers?.get?.("etag") || "";
+    const clipDeletedHeader = res.headers?.get?.("x-pronunciation-clip-deleted");
+    const clipDeleted = clipDeletedHeader === null ? status === 204 : clipDeletedHeader === "true";
+    if (status === 204) {
+      return { ok: true, status: 204, etag, clipDeleted, error: "" };
+    }
+    let raw = "";
+    let bodyAborted = false;
+    try {
+      raw = await res.text();
+    } catch (err) {
+      if (err?.name === "AbortError") bodyAborted = true;
+    }
+    let data = null;
+    if (raw) {
+      try {
+        data = parseJsonPreservingIds(raw);
+      } catch {
+        data = { detail: raw };
+      }
+    }
+    return {
+      ok: false,
+      status,
+      etag,
+      clipDeleted: false,
+      error: formatApiError(status, data),
+      aborted: bodyAborted,
+    };
+  },
+
+  comparePronunciation: (cardId, payload, { signal } = {}) =>
+    apiRequest(`/study/${encodeURIComponent(cardId)}/pronunciation/compare`, {
+      method: "POST",
+      body: payload,
+      signal,
+    }),
 
   // Templates
   listTemplates: (signal) => apiRequest("/templates", { signal }),

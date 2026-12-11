@@ -3112,3 +3112,153 @@ select {
     --border: var(--border-strong);
   }
 }
+
+/* ==========================================================================
+   Pronunciation & Shadowing Practice Panel
+   ========================================================================== */
+
+.pronunciation-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px;
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+}
+
+.pronunciation-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.pronunciation-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.pron-step-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  color: var(--fg-secondary);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+}
+
+.pronunciation-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.pronunciation-controls,
+.pronunciation-playback-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.pronunciation-hint,
+.pronunciation-disclaimer {
+  margin: 0;
+  font-size: 0.8125rem;
+  color: var(--fg-muted);
+  line-height: 1.45;
+}
+
+.pronunciation-consent-row {
+  font-size: 0.84375rem;
+  color: var(--fg-secondary);
+}
+
+.pronunciation-fallback-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--warning-surface);
+  border: 1px solid var(--warning-border);
+  font-size: 0.84375rem;
+}
+
+.pronunciation-compare-results {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+}
+
+.pronunciation-compare-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.pronunciation-focus-text {
+  font-size: 0.84375rem;
+  color: var(--fg-secondary);
+}
+
+.pronunciation-terms-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+}
+
+.pronunciation-term-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.term-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.78125rem;
+  border: 1px solid var(--border);
+}
+
+.term-chip-matched {
+  background: var(--success-surface);
+  border-color: var(--success-border);
+  color: var(--success-text);
+}
+
+.term-chip-missing {
+  background: var(--warning-surface);
+  border-color: var(--warning-border);
+  color: var(--warning-text);
+}
+
+.term-chip-extra {
+  background: var(--bg-subtle);
+  color: var(--fg-secondary);
+}
+
+.pronunciation-notes-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 0.84375rem;
+  color: var(--fg-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
