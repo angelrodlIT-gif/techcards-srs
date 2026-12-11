@@ -312,6 +312,8 @@ class PronunciationRecordingOut(BaseModel):
     media_type: str
     size_bytes: int
     expires_in_seconds: int
+    take_id: str | None = None
+    etag: str | None = None
 
 
 class PronunciationCompareInput(BaseModel):

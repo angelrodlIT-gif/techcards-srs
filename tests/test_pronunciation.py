@@ -268,3 +268,113 @@ def test_recording_controls_reject_proxy_headers(client, header, method):
         else "/personal-data/recordings/1"
     )
     assert client.request(method, path, headers={header: "proxy"}).status_code == 403
+
+
+def test_recording_etag_preconditions_and_take_id_withdrawal(client):
+    deck = client.post("/decks", json={"name": "Practice"}).json()
+    card = client.post(
+        "/cards",
+        json={"deck_id": deck["id"], "front": "Repeat", "back": "Deploy the service"},
+    ).json()
+    recording = f"/study/{card['id']}/pronunciation/recording"
+
+    # Empty slot returns 404 with authoritative empty-slot ETag.
+    empty = client.get(recording)
+    assert empty.status_code == 404
+    empty_etag = empty.headers["etag"]
+    assert empty_etag.endswith(':none"')
+
+    # First upload succeeds with If-Match matching empty-slot ETag.
+    take_a = client.post(
+        recording,
+        content=b"same-bytes",
+        headers={**HEADERS, "X-Pronunciation-Take-Id": "take-a", "If-Match": empty_etag},
+    )
+    assert take_a.status_code == 201
+    etag_a = take_a.headers["etag"]
+    assert take_a.headers["x-pronunciation-take-id"] == "take-a"
+    assert take_a.json()["etag"] == etag_a
+    assert take_a.json()["take_id"] == "take-a"
+
+    # GET returns ETag and supports 304 Not Modified via If-None-Match.
+    fetched = client.get(recording)
+    assert fetched.status_code == 200
+    assert fetched.headers["etag"] == etag_a
+    assert fetched.headers["x-pronunciation-take-id"] == "take-a"
+    assert client.get(recording, headers={"If-None-Match": etag_a}).status_code == 304
+
+    # Another tab attempting first save with stale empty-slot ETag gets 412.
+    stale_first = client.post(
+        recording,
+        content=b"other-bytes",
+        headers={**HEADERS, "X-Pronunciation-Take-Id": "take-stale", "If-Match": empty_etag},
+    )
+    assert stale_first.status_code == 412
+    assert stale_first.headers["etag"] == etag_a
+
+    # Targeted withdrawal of take-b before take-b arrives records tombstone without deleting take-a.
+    withdraw_b = client.delete(recording, headers={"X-Pronunciation-Take-Id": "take-b"})
+    assert withdraw_b.status_code == 204
+    assert withdraw_b.headers["x-pronunciation-clip-deleted"] == "false"
+    assert client.get(recording).headers["etag"] == etag_a
+
+    # Late-arriving POST for withdrawn take-b is rejected with 409 and never overwrites take-a.
+    late_b = client.post(
+        recording,
+        content=b"same-bytes",
+        headers={**HEADERS, "X-Pronunciation-Take-Id": "take-b", "If-Match": etag_a},
+    )
+    assert late_b.status_code == 409
+    assert client.get(recording).headers["etag"] == etag_a
+
+    # Replacing take-a with byte-identical take-c produces a distinct ETag.
+    take_c = client.post(
+        recording,
+        content=b"same-bytes",
+        headers={**HEADERS, "X-Pronunciation-Take-Id": "take-c", "If-Match": etag_a},
+    )
+    assert take_c.status_code == 201
+    etag_c = take_c.headers["etag"]
+    assert etag_c != etag_a
+
+    # Conditional DELETE with stale etag_a returns 412 and preserves take-c.
+    stale_delete = client.delete(recording, headers={"If-Match": etag_a})
+    assert stale_delete.status_code == 412
+    assert stale_delete.headers["etag"] == etag_c
+    assert client.get(recording).headers["etag"] == etag_c
+
+    # Targeted DELETE for take-c removes take-c.
+    del_c = client.delete(
+        recording, headers={"X-Pronunciation-Take-Id": "take-c", "If-Match": etag_c}
+    )
+    assert del_c.status_code == 204
+    assert del_c.headers["x-pronunciation-clip-deleted"] == "true"
+    assert client.get(recording).status_code == 404
+
+
+def test_recording_store_atomic_replacement_at_capacity(monkeypatch):
+    import app.pronunciation as pron
+
+    monkeypatch.setattr(pron, "MAX_CLIPS", 3)
+    store = pron.RecordingStore()
+    try:
+        store.put((1, "r1"), "audio/webm", b"c1", take_id="t1")
+        store.put((2, "r2"), "audio/webm", b"c2", take_id="t2")
+        store.put((3, "r3"), "audio/webm", b"c3", take_id="t3")
+        assert len(store._clips) == 3
+
+        # Replacing card 1 at capacity must not evict card 2 or card 3.
+        store.put((1, "r1"), "audio/webm", b"c1-v2", take_id="t1-v2")
+        assert len(store._clips) == 3
+        assert store.get((1, "r1")) == ("audio/webm", b"c1-v2")
+        assert store.get((2, "r2")) == ("audio/webm", b"c2")
+        assert store.get((3, "r3")) == ("audio/webm", b"c3")
+
+        # Replacing card 1 with a rotated key via replace_key is also atomic at capacity.
+        store.put((1, "r1-new"), "audio/webm", b"c1-v3", take_id="t1-v3", replace_key=(1, "r1"))
+        assert len(store._clips) == 3
+        assert store.get((1, "r1-new")) == ("audio/webm", b"c1-v3")
+        assert store.get((2, "r2")) == ("audio/webm", b"c2")
+        assert store.get((3, "r3")) == ("audio/webm", b"c3")
+    finally:
+        store.clear()
