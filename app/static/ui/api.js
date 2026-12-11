@@ -138,6 +138,14 @@ export function formatApiError(status, data) {
       return detailText
         ? `Conflicto de estado (409): ${detailText}`
         : "Conflicto: este elemento ya cambió de estado o está duplicado (409).";
+    case 412:
+      return detailText
+        ? `Estado desactualizado (412): ${detailText}`
+        : "La grabación cambió en el servidor o en otra pestaña (412).";
+    case 413:
+      return detailText || "La grabación supera el límite máximo permitido de 512 KiB (413).";
+    case 415:
+      return detailText || "Formato de audio no compatible para la grabación (415).";
     case 422:
       return detailText
         ? `Datos inválidos (422): ${detailText}`
@@ -274,6 +282,187 @@ export const api = {
       return { ok: false, status: 0, blob: null, error: formatApiError(0, null) };
     }
   },
+
+  // Pronunciation & shadowing practice
+  async pronunciationAudio(cardId, { signal } = {}) {
+    try {
+      const res = await fetch(`/study/${encodeURIComponent(cardId)}/pronunciation/audio`, {
+        method: "POST",
+        headers: { "Polly-Opt-In": "true" },
+        signal,
+      });
+      if (!res.ok) {
+        const raw = await res.text();
+        let data = null;
+        try {
+          data = raw ? parseJsonPreservingIds(raw) : null;
+        } catch {
+          data = { detail: raw };
+        }
+        return {
+          ok: false,
+          status: res.status,
+          blob: null,
+          error: formatApiError(res.status, data),
+          aborted: false,
+        };
+      }
+      const blob = await res.blob();
+      return { ok: true, status: 200, blob, error: "", aborted: false };
+    } catch (err) {
+      if (err?.name === "AbortError") {
+        return { ok: false, status: -1, blob: null, error: "Solicitud cancelada", aborted: true };
+      }
+      return { ok: false, status: 0, blob: null, error: formatApiError(0, null), aborted: false };
+    }
+  },
+
+  async uploadPronunciationRecording(cardId, blob, { mediaType, ifMatch, signal } = {}) {
+    const headers = {
+      "Recording-Consent": "true",
+      "Content-Type": (mediaType || blob?.type || "audio/webm").split(";", 1)[0].trim().toLowerCase(),
+    };
+    if (ifMatch) headers["If-Match"] = ifMatch;
+    try {
+      const res = await fetch(`/study/${encodeURIComponent(cardId)}/pronunciation/recording`, {
+        method: "POST",
+        headers,
+        body: blob,
+        signal,
+      });
+      const etag = res.headers?.get("etag") || null;
+      const raw = await res.text();
+      let data = null;
+      if (raw) {
+        try {
+          data = parseJsonPreservingIds(raw);
+        } catch {
+          data = { detail: raw };
+        }
+      }
+      return {
+        ok: res.ok,
+        status: res.status,
+        data,
+        etag,
+        error: res.ok ? "" : formatApiError(res.status, data),
+        aborted: false,
+      };
+    } catch (err) {
+      if (err?.name === "AbortError") {
+        return {
+          ok: false,
+          status: -1,
+          data: null,
+          etag: null,
+          error: "Solicitud cancelada",
+          aborted: true,
+        };
+      }
+      return {
+        ok: false,
+        status: 0,
+        data: null,
+        etag: null,
+        error: formatApiError(0, null),
+        aborted: false,
+      };
+    }
+  },
+
+  async getPronunciationRecording(cardId, { signal } = {}) {
+    try {
+      const res = await fetch(`/study/${encodeURIComponent(cardId)}/pronunciation/recording`, {
+        method: "GET",
+        signal,
+      });
+      const etag = res.headers?.get("etag") || null;
+      if (!res.ok) {
+        const raw = await res.text();
+        let data = null;
+        if (raw) {
+          try {
+            data = parseJsonPreservingIds(raw);
+          } catch {
+            data = { detail: raw };
+          }
+        }
+        return {
+          ok: false,
+          status: res.status,
+          blob: null,
+          etag,
+          error: formatApiError(res.status, data),
+          aborted: false,
+        };
+      }
+      const blob = await res.blob();
+      return { ok: true, status: res.status, blob, etag, error: "", aborted: false };
+    } catch (err) {
+      if (err?.name === "AbortError") {
+        return {
+          ok: false,
+          status: -1,
+          blob: null,
+          etag: null,
+          error: "Solicitud cancelada",
+          aborted: true,
+        };
+      }
+      return {
+        ok: false,
+        status: 0,
+        blob: null,
+        etag: null,
+        error: formatApiError(0, null),
+        aborted: false,
+      };
+    }
+  },
+
+  async deletePronunciationRecording(cardId, { ifMatch, signal } = {}) {
+    const headers = {};
+    if (ifMatch) headers["If-Match"] = ifMatch;
+    try {
+      const res = await fetch(`/study/${encodeURIComponent(cardId)}/pronunciation/recording`, {
+        method: "DELETE",
+        headers,
+        signal,
+      });
+      const etag = res.headers?.get("etag") || null;
+      if (res.status === 204) {
+        return { ok: true, status: 204, etag, error: "", aborted: false };
+      }
+      const raw = await res.text();
+      let data = null;
+      if (raw) {
+        try {
+          data = parseJsonPreservingIds(raw);
+        } catch {
+          data = { detail: raw };
+        }
+      }
+      return {
+        ok: res.ok,
+        status: res.status,
+        etag,
+        error: res.ok ? "" : formatApiError(res.status, data),
+        aborted: false,
+      };
+    } catch (err) {
+      if (err?.name === "AbortError") {
+        return { ok: false, status: -1, etag: null, error: "Solicitud cancelada", aborted: true };
+      }
+      return { ok: false, status: 0, etag: null, error: formatApiError(0, null), aborted: false };
+    }
+  },
+
+  comparePronunciation: (cardId, payload, { signal } = {}) =>
+    apiRequest(`/study/${encodeURIComponent(cardId)}/pronunciation/compare`, {
+      method: "POST",
+      body: payload,
+      signal,
+    }),
 
   // Templates
   listTemplates: (signal) => apiRequest("/templates", { signal }),

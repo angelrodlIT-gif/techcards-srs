@@ -1,6 +1,7 @@
 import re
 from collections import OrderedDict
 from threading import Lock, Timer
+from uuid import uuid4
 
 from fastapi import HTTPException, Request
 
@@ -27,48 +28,83 @@ PROXY_HEADERS = frozenset(
 RecordingKey = tuple[int, str | None]
 
 
+def empty_recording_etag(revision: str | None) -> str:
+    return f'"empty-{revision or "none"}"'
+
+
+def make_clip_etag(revision: str | None, token: str | None = None) -> str:
+    return f'"{revision or "none"}-{token or uuid4().hex[:16]}"'
+
+
+def etag_matches(if_match: str | None, current_etag: str) -> bool:
+    if if_match is None:
+        return True
+    raw = if_match.strip()
+    if not raw:
+        return False
+    if raw == "*":
+        return True
+    candidates = [part.strip() for part in raw.split(",") if part.strip()]
+    return current_etag in candidates
+
+
 class RecordingStore:
     def __init__(self):
         self._lock = Lock()
-        self._clips: OrderedDict[RecordingKey, tuple[str, bytes, Timer]] = OrderedDict()
+        self._clips: OrderedDict[RecordingKey, tuple[str, bytes, str, Timer]] = OrderedDict()
 
-    def put(self, key: RecordingKey, media_type: str, audio: bytes):
+    def put(self, key: RecordingKey, media_type: str, audio: bytes, etag: str | None = None) -> str:
         def expire():
             with self._lock:
                 clip = self._clips.get(key)
-                if clip is not None and clip[2] is timer:
+                if clip is not None and clip[3] is timer:
                     self._clips.pop(key)
 
+        clip_etag = etag or make_clip_etag(key[1])
         timer = Timer(TTL, expire)
         timer.daemon = True
         with self._lock:
             self._delete(key)
             if len(self._clips) == MAX_CLIPS:
-                _, (_, _, oldest) = self._clips.popitem(last=False)
+                _, (_, _, _, oldest) = self._clips.popitem(last=False)
                 oldest.cancel()
-            self._clips[key] = media_type, audio, timer
+            self._clips[key] = media_type, audio, clip_etag, timer
             timer.start()
+        return clip_etag
 
     def get(self, key: RecordingKey) -> tuple[str, bytes] | None:
+        clip = self.get_with_etag(key)
+        if clip is None:
+            return None
+        return clip[0], clip[1]
+
+    def get_with_etag(self, key: RecordingKey) -> tuple[str, bytes, str] | None:
         with self._lock:
             clip = self._clips.get(key)
             if clip is None:
                 return None
             self._clips.move_to_end(key)
-            return clip[0], clip[1]
+            return clip[0], clip[1], clip[2]
+
+    def etag_for(self, key: RecordingKey) -> str:
+        with self._lock:
+            clip = self._clips.get(key)
+            if clip is not None:
+                return clip[2]
+            return empty_recording_etag(key[1])
 
     def snapshot(self, keys: set[RecordingKey]) -> dict[RecordingKey, tuple[str, bytes]]:
         with self._lock:
             return {
                 key: (media_type, audio)
-                for key, (media_type, audio, _) in self._clips.items()
+                for key, (media_type, audio, _, _) in self._clips.items()
                 if key in keys
             }
 
     def _delete(self, key: RecordingKey):
         clip = self._clips.pop(key, None)
         if clip is not None:
-            clip[2].cancel()
+            clip[3].cancel()
 
     def delete(self, key: RecordingKey):
         with self._lock:
@@ -76,7 +112,7 @@ class RecordingStore:
 
     def clear(self):
         with self._lock:
-            for _, _, timer in self._clips.values():
+            for _, _, _, timer in self._clips.values():
                 timer.cancel()
             self._clips.clear()
 

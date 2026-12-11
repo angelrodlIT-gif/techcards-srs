@@ -46,7 +46,17 @@ from app.models import Card, Deck, ErrorLog, GeneratedApproval, Review, Source
 from app.personal_data import delete_rows
 from app.personal_data import router as personal_data_router
 from app.progress import ProgressSummary, summarize_progress
-from app.pronunciation import MAX_BYTES, MEDIA_TYPES, TTL, comparison, recordings, require_loopback
+from app.pronunciation import (
+    MAX_BYTES,
+    MEDIA_TYPES,
+    TTL,
+    comparison,
+    empty_recording_etag,
+    etag_matches,
+    make_clip_etag,
+    recordings,
+    require_loopback,
+)
 from app.remediation import STAR_PREFIX, build_remediation_draft
 from app.review_body import BoundedReviewRoute
 from app.schemas import (
@@ -569,7 +579,12 @@ def pronunciation_audio(
     status_code=201,
 )
 async def upload_pronunciation_recording(
-    card_id: int, db: DB, request: Request, recording_consent: Annotated[Literal["true"], Header()]
+    card_id: int,
+    db: DB,
+    request: Request,
+    response: Response,
+    recording_consent: Annotated[Literal["true"], Header()],
+    if_match: Annotated[str | None, Header()] = None,
 ):
     def snapshot():
         try:
@@ -589,9 +604,45 @@ async def upload_pronunciation_recording(
     if not audio:
         raise HTTPException(422, "Recording audio must not be empty")
     if await run_in_threadpool(snapshot) != initial:
+        if if_match is not None:
+            raise HTTPException(
+                412, "Recording state changed during upload; reload before retrying"
+            )
         raise HTTPException(409, "Card changed during recording upload; retry recording")
 
-    def store_if_current() -> None:
+    def store_if_current() -> str:
+        if if_match is not None:
+            new_rev = uuid4().hex
+            new_key = (initial[0], new_rev)
+            stored_new = False
+            try:
+                # Lock and rotate revision atomically so conditional uploads serialize cleanly.
+                result = db.execute(
+                    update(Card)
+                    .where(Card.id == initial[0], Card.pronunciation_revision == initial[1])
+                    .values(pronunciation_revision=new_rev)
+                )
+                if result.rowcount != 1:
+                    raise HTTPException(
+                        412, "Recording state changed during upload; reload before retrying"
+                    )
+                current_etag = recordings.etag_for(initial)
+                if not etag_matches(if_match, current_etag):
+                    raise HTTPException(
+                        412, "Recording state changed during upload; reload before retrying"
+                    )
+                new_etag = make_clip_etag(new_rev)
+                recordings.put(new_key, media_type, bytes(audio), etag=new_etag)
+                stored_new = True
+                db.commit()
+                recordings.delete(initial)
+                return new_etag
+            except Exception:
+                db.rollback()
+                if stored_new:
+                    recordings.delete(new_key)
+                raise
+
         try:
             # Lock the matching revision through the cache write on both PostgreSQL and SQLite.
             result = db.execute(
@@ -601,11 +652,13 @@ async def upload_pronunciation_recording(
             )
             if result.rowcount != 1:
                 raise HTTPException(409, "Card changed during recording upload; retry recording")
-            recordings.put(initial, media_type, bytes(audio))
+            return recordings.put(initial, media_type, bytes(audio))
         finally:
             db.rollback()
 
-    await run_in_threadpool(store_if_current)
+    stored_etag = await run_in_threadpool(store_if_current)
+    response.headers["ETag"] = stored_etag
+    response.headers["Cache-Control"] = "no-store"
     return PronunciationRecordingOut(
         card_id=card_id, media_type=media_type, size_bytes=len(audio), expires_in_seconds=TTL
     )
@@ -613,26 +666,50 @@ async def upload_pronunciation_recording(
 
 @app.get("/study/{card_id}/pronunciation/recording", response_class=Response)
 def get_pronunciation_recording(card_id: int, db: DB, request: Request):
-    clip = recordings.get(recording_key(pronunciation_card(db, card_id, request)))
+    key = recording_key(pronunciation_card(db, card_id, request))
+    clip = recordings.get_with_etag(key)
     if clip is None:
-        raise HTTPException(404, "Recording not found")
-    media_type, audio = clip
-    return Response(audio, media_type=media_type, headers={"Cache-Control": "no-store"})
+        raise HTTPException(
+            404,
+            "Recording not found",
+            headers={"Cache-Control": "no-store", "ETag": empty_recording_etag(key[1])},
+        )
+    media_type, audio, clip_etag = clip
+    return Response(
+        audio, media_type=media_type, headers={"Cache-Control": "no-store", "ETag": clip_etag}
+    )
 
 
 @app.delete("/study/{card_id}/pronunciation/recording", status_code=204)
-def delete_pronunciation_recording(card_id: int, db: DB, request: Request):
+def delete_pronunciation_recording(
+    card_id: int,
+    db: DB,
+    request: Request,
+    if_match: Annotated[str | None, Header()] = None,
+):
     key = recording_key(pronunciation_card(db, card_id, request))
+    new_rev = uuid4().hex
     result = db.execute(
         update(Card)
         .where(Card.id == key[0], Card.pronunciation_revision == key[1])
-        .values(pronunciation_revision=uuid4().hex)
+        .values(pronunciation_revision=new_rev)
     )
-    db.commit()
     if result.rowcount != 1:
+        db.rollback()
+        if if_match is not None:
+            raise HTTPException(412, "Recording changed during deletion; reload before retrying")
         raise HTTPException(409, "Card changed during recording deletion; retry deletion")
+    if if_match is not None:
+        current_etag = recordings.etag_for(key)
+        if not etag_matches(if_match, current_etag):
+            db.rollback()
+            raise HTTPException(412, "Recording changed during deletion; reload before retrying")
+    db.commit()
     recordings.delete(key)
-    return Response(status_code=204)
+    return Response(
+        status_code=204,
+        headers={"Cache-Control": "no-store", "ETag": empty_recording_etag(new_rev)},
+    )
 
 
 @app.post("/study/{card_id}/pronunciation/compare", response_model=PronunciationCompareOut)

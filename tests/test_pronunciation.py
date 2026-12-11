@@ -268,3 +268,98 @@ def test_recording_controls_reject_proxy_headers(client, header, method):
         else "/personal-data/recordings/1"
     )
     assert client.request(method, path, headers={header: "proxy"}).status_code == 403
+
+
+def test_conditional_if_match_etag_concurrency(client):
+    deck = client.post("/decks", json={"name": "Pronunciation"}).json()
+    card = client.post(
+        "/cards",
+        json={
+            "deck_id": deck["id"],
+            "front": "Shadow the phrase",
+            "back": "Deploy the service cleanly",
+            "kind": "pronunciation",
+        },
+    ).json()
+    recording = f"/study/{card['id']}/pronunciation/recording"
+
+    # Initial 404 exposes an empty-slot ETag
+    empty_res = client.get(recording)
+    assert empty_res.status_code == 404
+    empty_etag_0 = empty_res.headers["etag"]
+    assert empty_etag_0.startswith('"empty-')
+
+    # Conditional POST with wrong If-Match is rejected with 412
+    assert (
+        client.post(
+            recording,
+            content=b"wrong-base",
+            headers={**HEADERS, "If-Match": '"stale-etag"'},
+        ).status_code
+        == 412
+    )
+
+    # Conditional POST with matching empty ETag succeeds and returns clip ETag
+    post_a = client.post(
+        recording,
+        content=b"take-A",
+        headers={**HEADERS, "If-Match": empty_etag_0},
+    )
+    assert post_a.status_code == 201
+    etag_a = post_a.headers["etag"]
+    assert etag_a and etag_a != empty_etag_0
+
+    get_a = client.get(recording)
+    assert get_a.status_code == 200
+    assert get_a.content == b"take-A"
+    assert get_a.headers["etag"] == etag_a
+
+    # Late upload using old empty ETag gets 412 and preserves take A
+    late_b = client.post(
+        recording,
+        content=b"late-B",
+        headers={**HEADERS, "If-Match": empty_etag_0},
+    )
+    assert late_b.status_code == 412
+    assert client.get(recording).content == b"take-A"
+
+    # Replacement upload with matching etag_a rotates revision and ETag
+    post_c = client.post(
+        recording,
+        content=b"take-C",
+        headers={**HEADERS, "If-Match": etag_a},
+    )
+    assert post_c.status_code == 201
+    etag_c = post_c.headers["etag"]
+    assert etag_c != etag_a
+
+    # Stale DELETE with etag_a gets 412 and preserves take C
+    stale_del = client.delete(recording, headers={"If-Match": etag_a})
+    assert stale_del.status_code == 412
+    assert client.get(recording).content == b"take-C"
+
+    # Matching DELETE with etag_c succeeds with 204 and returns a rotated empty ETag
+    del_c = client.delete(recording, headers={"If-Match": etag_c})
+    assert del_c.status_code == 204
+    empty_etag_1 = del_c.headers["etag"]
+    assert empty_etag_1.startswith('"empty-')
+    assert empty_etag_1 != empty_etag_0
+
+    # Stale POST using empty_etag_0 or etag_c after delete gets 412
+    assert (
+        client.post(
+            recording,
+            content=b"resurrected",
+            headers={**HEADERS, "If-Match": empty_etag_0},
+        ).status_code
+        == 412
+    )
+    assert (
+        client.post(
+            recording,
+            content=b"resurrected-c",
+            headers={**HEADERS, "If-Match": etag_c},
+        ).status_code
+        == 412
+    )
+    assert client.get(recording).status_code == 404
