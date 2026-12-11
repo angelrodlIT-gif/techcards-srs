@@ -268,3 +268,110 @@ def test_recording_controls_reject_proxy_headers(client, header, method):
         else "/personal-data/recordings/1"
     )
     assert client.request(method, path, headers={header: "proxy"}).status_code == 403
+
+
+def test_recording_etag_and_conditional_post_and_delete(client):
+    deck = client.post("/decks", json={"name": "Practice"}).json()
+    card = client.post(
+        "/cards",
+        json={"deck_id": deck["id"], "front": "Repeat", "back": "Deploy the service"},
+    ).json()
+    recording = f"/study/{card['id']}/pronunciation/recording"
+
+    # Conditional DELETE on empty card returns 412.
+    assert client.delete(recording, headers={"If-Match": '"missing"'}).status_code == 412
+
+    # First upload with If-None-Match: * succeeds and returns an ETag.
+    first = client.post(recording, content=b"take-A", headers={**HEADERS, "If-None-Match": "*"})
+    assert first.status_code == 201
+    etag_a = first.headers["etag"]
+    assert etag_a.startswith('"') and etag_a.endswith('"')
+
+    # GET returns the same ETag.
+    replay = client.get(recording)
+    assert replay.status_code == 200
+    assert replay.content == b"take-A"
+    assert replay.headers["etag"] == etag_a
+
+    # Second upload with If-None-Match: * fails with 412 and keeps take-A.
+    dup = client.post(recording, content=b"take-B", headers={**HEADERS, "If-None-Match": "*"})
+    assert dup.status_code == 412
+    assert client.get(recording).content == b"take-A"
+
+    # Conditional DELETE with wrong ETag fails with 412 and keeps take-A.
+    bad_del = client.delete(recording, headers={"If-Match": '"wrong-etag"'})
+    assert bad_del.status_code == 412
+    assert client.get(recording).content == b"take-A"
+
+    # Replacement upload with matching If-Match succeeds with a new ETag.
+    second = client.post(recording, content=b"take-B", headers={**HEADERS, "If-Match": etag_a})
+    assert second.status_code == 201
+    etag_b = second.headers["etag"]
+    assert etag_b != etag_a
+    assert client.get(recording).content == b"take-B"
+
+    # Stale If-Match from take-A is rejected on both POST and DELETE.
+    assert (
+        client.post(
+            recording, content=b"stale", headers={**HEADERS, "If-Match": etag_a}
+        ).status_code
+        == 412
+    )
+    assert client.delete(recording, headers={"If-Match": etag_a}).status_code == 412
+    assert client.get(recording).content == b"take-B"
+
+    # Matching If-Match deletes take-B cleanly.
+    assert client.delete(recording, headers={"If-Match": etag_b}).status_code == 204
+    assert client.get(recording).status_code == 404
+
+
+def test_late_withdrawn_upload_cannot_overwrite_newer_consented_upload(client, monkeypatch):
+    deck = client.post("/decks", json={"name": "Practice"}).json()
+    card = client.post(
+        "/cards",
+        json={"deck_id": deck["id"], "front": "Repeat", "back": "Deploy the service"},
+    ).json()
+    recording = f"/study/{card['id']}/pronunciation/recording"
+
+    # Save take A first.
+    first = client.post(recording, content=b"take-A", headers={**HEADERS, "If-None-Match": "*"})
+    assert first.status_code == 201
+    etag_a = first.headers["etag"]
+
+    paused, resume = Event(), Event()
+    original = Request.stream
+
+    async def pause_withdrawn_b(request):
+        if request.headers.get("x-test-pause-b"):
+            paused.set()
+            assert await asyncio.to_thread(resume.wait, 5)
+        async for chunk in original(request):
+            yield chunk
+
+    monkeypatch.setattr(Request, "stream", pause_withdrawn_b)
+    with ThreadPoolExecutor(max_workers=2) as jobs:
+        withdrawn_b = jobs.submit(
+            client.post,
+            recording,
+            content=b"take-B-withdrawn",
+            headers={**HEADERS, "If-Match": etag_a, "X-Test-Pause-B": "1"},
+        )
+        try:
+            assert paused.wait(5)
+            # Newer consented upload C commits while B is still paused in flight.
+            consented_c = client.post(
+                recording,
+                content=b"take-C-consented",
+                headers={**HEADERS, "If-Match": etag_a},
+            )
+            assert consented_c.status_code == 201
+            assert consented_c.headers["etag"] != etag_a
+        finally:
+            resume.set()
+        b_res = withdrawn_b.result(timeout=5)
+
+    # Late B must be rejected (409 after revision rotation) and C must remain stored.
+    assert b_res.status_code in {409, 412}
+    replay = client.get(recording)
+    assert replay.status_code == 200
+    assert replay.content == b"take-C-consented"

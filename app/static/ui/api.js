@@ -138,6 +138,14 @@ export function formatApiError(status, data) {
       return detailText
         ? `Conflicto de estado (409): ${detailText}`
         : "Conflicto: este elemento ya cambió de estado o está duplicado (409).";
+    case 412:
+      return detailText
+        ? `Estado desactualizado (412): ${detailText}`
+        : "La grabación cambió en el servidor; recargando estado (412).";
+    case 413:
+      return detailText || "La grabación supera el límite máximo de 512 KiB (413).";
+    case 415:
+      return detailText || "Formato de audio no compatible (415).";
     case 422:
       return detailText
         ? `Datos inválidos (422): ${detailText}`
@@ -274,6 +282,164 @@ export const api = {
       return { ok: false, status: 0, blob: null, error: formatApiError(0, null) };
     }
   },
+
+  // Pronunciation & Shadowing
+  async pronunciationAudio(cardId, { signal } = {}) {
+    try {
+      const res = await fetch(`/study/${encodeURIComponent(cardId)}/pronunciation/audio`, {
+        method: "POST",
+        headers: { "polly-opt-in": "true" },
+        signal,
+      });
+      if (!res.ok) {
+        const raw = await res.text();
+        let data = null;
+        try {
+          data = raw ? parseJsonPreservingIds(raw) : null;
+        } catch {
+          data = { detail: raw };
+        }
+        return { ok: false, status: res.status, blob: null, error: formatApiError(res.status, data) };
+      }
+      const blob = await res.blob();
+      return { ok: true, status: 200, blob, error: "" };
+    } catch (err) {
+      if (err?.name === "AbortError") {
+        return { ok: false, status: -1, blob: null, error: "Solicitud cancelada", aborted: true };
+      }
+      return { ok: false, status: 0, blob: null, error: formatApiError(0, null) };
+    }
+  },
+
+  async getPronunciationRecording(cardId, { signal } = {}) {
+    try {
+      const res = await fetch(`/study/${encodeURIComponent(cardId)}/pronunciation/recording`, {
+        method: "GET",
+        cache: "no-store",
+        signal,
+      });
+      if (!res.ok) {
+        const raw = await res.text();
+        let data = null;
+        try {
+          data = raw ? parseJsonPreservingIds(raw) : null;
+        } catch {
+          data = { detail: raw };
+        }
+        return {
+          ok: false,
+          status: res.status,
+          blob: null,
+          etag: "",
+          mediaType: "",
+          error: formatApiError(res.status, data),
+        };
+      }
+      const blob = await res.blob();
+      return {
+        ok: true,
+        status: 200,
+        blob,
+        etag: res.headers.get("etag") || "",
+        mediaType: res.headers.get("content-type") || blob.type || "audio/webm",
+        error: "",
+      };
+    } catch (err) {
+      if (err?.name === "AbortError") {
+        return {
+          ok: false,
+          status: -1,
+          blob: null,
+          etag: "",
+          mediaType: "",
+          error: "Solicitud cancelada",
+          aborted: true,
+        };
+      }
+      return {
+        ok: false,
+        status: 0,
+        blob: null,
+        etag: "",
+        mediaType: "",
+        error: formatApiError(0, null),
+      };
+    }
+  },
+
+  async uploadPronunciationRecording(
+    cardId,
+    blob,
+    { mediaType = "", ifMatch = "", ifNoneMatch = "", signal } = {}
+  ) {
+    const resolvedType = (mediaType || blob?.type || "audio/webm").split(";")[0].trim() || "audio/webm";
+    const headers = {
+      "Recording-Consent": "true",
+      "Content-Type": resolvedType,
+    };
+    if (ifMatch) headers["If-Match"] = ifMatch;
+    else if (ifNoneMatch) headers["If-None-Match"] = ifNoneMatch;
+
+    try {
+      const res = await fetch(`/study/${encodeURIComponent(cardId)}/pronunciation/recording`, {
+        method: "POST",
+        headers,
+        body: blob,
+        signal,
+      });
+      const raw = await res.text();
+      let data = null;
+      if (raw) {
+        try {
+          data = parseJsonPreservingIds(raw);
+        } catch {
+          data = { detail: raw };
+        }
+      }
+      return {
+        ok: res.ok,
+        status: res.status,
+        data,
+        etag: res.headers.get("etag") || "",
+        error: res.ok ? "" : formatApiError(res.status, data),
+      };
+    } catch (err) {
+      if (err?.name === "AbortError") {
+        return {
+          ok: false,
+          status: -1,
+          data: null,
+          etag: "",
+          error: "Solicitud cancelada",
+          aborted: true,
+        };
+      }
+      return {
+        ok: false,
+        status: 0,
+        data: null,
+        etag: "",
+        error: formatApiError(0, null),
+      };
+    }
+  },
+
+  deletePronunciationRecording: (cardId, { ifMatch = "", signal } = {}) => {
+    const headers = {};
+    if (ifMatch) headers["If-Match"] = ifMatch;
+    return apiRequest(`/study/${encodeURIComponent(cardId)}/pronunciation/recording`, {
+      method: "DELETE",
+      headers,
+      signal,
+    });
+  },
+
+  comparePronunciation: (cardId, payload, { signal } = {}) =>
+    apiRequest(`/study/${encodeURIComponent(cardId)}/pronunciation/compare`, {
+      method: "POST",
+      body: payload,
+      signal,
+    }),
 
   // Templates
   listTemplates: (signal) => apiRequest("/templates", { signal }),

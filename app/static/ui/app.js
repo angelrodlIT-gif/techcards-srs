@@ -21,6 +21,7 @@ import {
   pluralize,
   toCancunDateKey,
 } from "./format.js";
+import { createPronunciationController } from "./pronunciation.js";
 import {
   buildApproveErrorModalContent,
   buildApproveSourceModalContent,
@@ -155,6 +156,11 @@ const modal = createModalManager({
   bodyEl: document.getElementById("modal-body"),
   closeBtn: document.getElementById("modal-close-btn"),
 });
+const pronunciation = createPronunciationController({
+  api,
+  onChange: () => renderIfView("study"),
+  getDemoCard: (cardId) => state.demoData?.cards?.find((c) => c.id === String(cardId)) || null,
+});
 
 /* ==========================================================================
    Theme Management (Dark default, persisted in localStorage)
@@ -282,7 +288,7 @@ function hasUnsavedMainFormInput() {
 
 function render() {
   updateChrome();
-  const ctx = { state, actions };
+  const ctx = { state, actions, pronunciation: pronunciation.getState() };
   let content;
   switch (state.view) {
     case "study":
@@ -346,6 +352,7 @@ function loadDemoDataset(variant = "demo") {
   studyRequestSeq += 1;
   modal.close({ immediate: true });
   clearStudyAudio();
+  pronunciation.setDemoMode(true);
 
   state.demoMode = true;
   state.demoVariant = variant;
@@ -611,6 +618,7 @@ async function loadNextStudyCard() {
   if (!study.deckId) {
     study.card = null;
     study.loading = false;
+    pronunciation.leaveStudy();
     render();
     return;
   }
@@ -639,11 +647,17 @@ async function loadNextStudyCard() {
         }
       : null;
     study.loading = false;
+    if (study.card) {
+      pronunciation.openCard(study.card, { demoMode: true });
+    } else {
+      pronunciation.leaveStudy();
+    }
     render();
     return;
   }
 
   study.loading = true;
+  pronunciation.leaveStudy();
   render();
   const res = await api.studyNext(study.deckId, {
     kind: study.filterKind,
@@ -653,11 +667,14 @@ async function loadNextStudyCard() {
   study.loading = false;
   if (res.status === 204) {
     study.card = null;
+    pronunciation.leaveStudy();
   } else if (res.ok) {
     study.card = res.data;
+    pronunciation.openCard(study.card, { demoMode: false });
   } else {
     study.card = null;
     study.error = res.error;
+    pronunciation.leaveStudy();
   }
   render();
 }
@@ -835,6 +852,7 @@ const actions = {
   navigate(view, opts = {}) {
     if (state.view === "study" && view !== "study") {
       clearStudyAudio();
+      pronunciation.leaveStudy();
     }
     state.view = view;
     if (opts.tab) state.createTab = opts.tab;
@@ -890,6 +908,7 @@ const actions = {
       studyRequestSeq += 1;
       modal.close({ immediate: true });
       clearStudyAudio();
+      pronunciation.setDemoMode(false);
       state.demoMode = false;
       state.demoData = null;
       state.loadingInitial = true;
@@ -1854,6 +1873,20 @@ const actions = {
     });
   },
 
+  // Pronunciation & Shadowing
+  pronunciationLoadAudio: () => pronunciation.loadReferenceAudio(),
+  pronunciationSetConsent: (granted) => pronunciation.setConsent(granted),
+  pronunciationSetMicMode: (available) => pronunciation.setMicrophoneAvailable(available),
+  pronunciationStartRecording: () => pronunciation.startRecording(),
+  pronunciationStopRecording: () => pronunciation.stopRecording(),
+  pronunciationCancelRecording: () => pronunciation.cancelRecording(),
+  pronunciationDeleteRecording: () => pronunciation.deleteRecording(),
+  pronunciationRetryLoad: () => pronunciation.retryLoadRecording(),
+  pronunciationRetryCleanup: () => pronunciation.retryCleanup(),
+  pronunciationSetTranscript: (val) => pronunciation.setSpokenTranscript(val),
+  pronunciationSetNotes: (val) => pronunciation.setLearnerNotes(val),
+  pronunciationCompare: () => pronunciation.compare(),
+
   // Analytics filters
   applyAnalyticsPreset(preset) {
     state.analytics.preset = preset;
@@ -1993,5 +2026,11 @@ function init() {
   render();
   refreshAll();
 }
+
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted) {
+    pronunciation.handlePageShow();
+  }
+});
 
 init();
