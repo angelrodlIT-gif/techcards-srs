@@ -96,10 +96,15 @@ def test_upload_revalidates_after_streaming(client, db_engine, monkeypatch, chan
         finally:
             resume.set()
         if change == "none":
-            assert all(peer.result(timeout=5).status_code == 201 for peer in peers)
-        assert (
-            old.result(timeout=5).status_code == {"none": 201, "edit": 409, "recreate": 404}[change]
-        )
+            statuses = sorted(
+                [
+                    old.result(timeout=5).status_code,
+                    *(peer.result(timeout=5).status_code for peer in peers),
+                ]
+            )
+            assert statuses == [201, 409, 409]
+        else:
+            assert old.result(timeout=5).status_code == {"edit": 409, "recreate": 404}[change]
     assert client.get(current_recording).content == (b"old" if change == "none" else b"new")
 
 
@@ -375,3 +380,89 @@ def test_late_withdrawn_upload_cannot_overwrite_newer_consented_upload(client, m
     replay = client.get(recording)
     assert replay.status_code == 200
     assert replay.content == b"take-C-consented"
+
+
+def test_unconditional_late_upload_cannot_overwrite_consented_upload_and_rotates_etag(
+    client, monkeypatch
+):
+    deck = client.post("/decks", json={"name": "Practice"}).json()
+    card = client.post(
+        "/cards",
+        json={"deck_id": deck["id"], "front": "Repeat", "back": "Deploy the service"},
+    ).json()
+    recording = f"/study/{card['id']}/pronunciation/recording"
+
+    # Two unconditional uploads with identical bytes produce distinct ETags.
+    r1 = client.post(recording, content=b"same-bytes", headers=HEADERS)
+    r2 = client.post(recording, content=b"same-bytes", headers=HEADERS)
+    assert r1.status_code == 201 and r2.status_code == 201
+    assert r1.headers["etag"] != r2.headers["etag"]
+
+    # Concurrent unconditional uploads: late B paused during streaming cannot overwrite C.
+    paused, resume = Event(), Event()
+    original = Request.stream
+
+    async def pause_late_b(request):
+        if request.headers.get("x-test-pause-b"):
+            paused.set()
+            assert await asyncio.to_thread(resume.wait, 5)
+        async for chunk in original(request):
+            yield chunk
+
+    monkeypatch.setattr(Request, "stream", pause_late_b)
+    with ThreadPoolExecutor(max_workers=2) as jobs:
+        late_b = jobs.submit(
+            client.post,
+            recording,
+            content=b"late-B",
+            headers={**HEADERS, "X-Test-Pause-B": "1"},
+        )
+        try:
+            assert paused.wait(5)
+            consented_c = client.post(recording, content=b"consented-C", headers=HEADERS)
+            assert consented_c.status_code == 201
+        finally:
+            resume.set()
+        b_res = late_b.result(timeout=5)
+
+    assert b_res.status_code == 409
+    replay = client.get(recording)
+    assert replay.status_code == 200
+    assert replay.content == b"consented-C"
+
+
+def test_replacing_clip_at_max_clips_does_not_evict_other_cards(client):
+    from app.pronunciation import MAX_CLIPS
+
+    deck = client.post("/decks", json={"name": "Practice"}).json()
+    payload = {"deck_id": deck["id"], "front": "Repeat", "back": "Deploy the service"}
+
+    cards = []
+    etags = {}
+    for i in range(MAX_CLIPS):
+        card = client.post("/cards", json=payload).json()
+        cards.append(card["id"])
+        res = client.post(
+            f"/study/{card['id']}/pronunciation/recording",
+            content=f"clip-{i}".encode(),
+            headers={**HEADERS, "If-None-Match": "*"},
+        )
+        assert res.status_code == 201
+        etags[card["id"]] = res.headers["etag"]
+
+    # Replace the last card's clip (while oldest card is card[0]) using conditional If-Match.
+    target_id = cards[-1]
+    replaced = client.post(
+        f"/study/{target_id}/pronunciation/recording",
+        content=b"replaced-clip",
+        headers={**HEADERS, "If-Match": etags[target_id]},
+    )
+    assert replaced.status_code == 201
+    assert replaced.headers["etag"] != etags[target_id]
+
+    # Every other card's recording (especially oldest cards[0]) must still be present!
+    for i, cid in enumerate(cards[:-1]):
+        replay = client.get(f"/study/{cid}/pronunciation/recording")
+        assert replay.status_code == 200, f"Card {cid} (index {i}) was unexpectedly evicted"
+        assert replay.content == f"clip-{i}".encode()
+    assert client.get(f"/study/{target_id}/pronunciation/recording").content == b"replaced-clip"

@@ -33,24 +33,31 @@ class RecordingStore:
         self._lock = Lock()
         self._clips: OrderedDict[RecordingKey, tuple[str, bytes, str, Timer]] = OrderedDict()
 
-    def put(self, key: RecordingKey, media_type: str, audio: bytes) -> str:
+    def put(
+        self,
+        key: RecordingKey,
+        media_type: str,
+        audio: bytes,
+        *,
+        etag: str | None = None,
+    ) -> str:
         def expire():
             with self._lock:
                 clip = self._clips.get(key)
                 if clip is not None and clip[3] is timer:
                     self._clips.pop(key)
 
-        etag = f'"{uuid4().hex}"'
+        resolved_etag = etag or f'"{key[1] or "0"}-{uuid4().hex}"'
         timer = Timer(TTL, expire)
         timer.daemon = True
         with self._lock:
-            self._delete(key)
-            if len(self._clips) == MAX_CLIPS:
+            self._delete_card(key[0])
+            while len(self._clips) >= MAX_CLIPS:
                 _, (_, _, _, oldest) = self._clips.popitem(last=False)
                 oldest.cancel()
-            self._clips[key] = media_type, audio, etag, timer
+            self._clips[key] = media_type, audio, resolved_etag, timer
             timer.start()
-        return etag
+        return resolved_etag
 
     def get(self, key: RecordingKey) -> tuple[str, bytes] | None:
         clip = self.get_with_etag(key)
@@ -78,6 +85,11 @@ class RecordingStore:
         clip = self._clips.pop(key, None)
         if clip is not None:
             clip[3].cancel()
+
+    def _delete_card(self, card_id: int):
+        stale_keys = [existing_key for existing_key in self._clips if existing_key[0] == card_id]
+        for existing_key in stale_keys:
+            self._delete(existing_key)
 
     def delete(self, key: RecordingKey):
         with self._lock:

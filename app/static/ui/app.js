@@ -21,7 +21,7 @@ import {
   pluralize,
   toCancunDateKey,
 } from "./format.js";
-import { createPronunciationController } from "./pronunciation.js";
+import { createPronunciationController, syncPronunciationForView } from "./pronunciation.js";
 import {
   buildApproveErrorModalContent,
   buildApproveSourceModalContent,
@@ -850,13 +850,22 @@ const actions = {
   openCommandPalette,
 
   navigate(view, opts = {}) {
-    if (state.view === "study" && view !== "study") {
+    const prevView = state.view;
+    if (prevView === "study" && view !== "study") {
       clearStudyAudio();
-      pronunciation.leaveStudy();
     }
     state.view = view;
     if (opts.tab) state.createTab = opts.tab;
-    render();
+    const reopenedPronunciation = syncPronunciationForView(pronunciation, {
+      prevView,
+      nextView: view,
+      studyCard: state.study.card,
+      studyLoading: state.study.loading,
+      demoMode: state.demoMode,
+    });
+    if (!reopenedPronunciation) {
+      render();
+    }
     if (view === "analytics" && !state.analytics.data && !state.demoMode) {
       loadAnalytics();
     } else if (view === "create" && state.createTab === "templates" && state.templates.length === 0) {

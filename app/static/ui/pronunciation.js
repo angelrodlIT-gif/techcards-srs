@@ -20,6 +20,26 @@ export function isPronunciationEligible(card) {
   return Boolean(card && PRONUNCIATION_ELIGIBLE_KINDS.has(card.kind));
 }
 
+export function syncPronunciationForView(
+  controller,
+  { prevView, nextView, studyCard = null, studyLoading = false, demoMode = false } = {}
+) {
+  if (!controller) return false;
+  if (prevView === "study" && nextView !== "study") {
+    controller.leaveStudy();
+    return false;
+  }
+  if (nextView === "study" && studyCard && !studyLoading) {
+    const expectedId = String(studyCard.card_id ?? studyCard.id ?? "");
+    const current = controller.getState();
+    if (current.cardId !== expectedId || current.demoMode !== Boolean(demoMode)) {
+      controller.openCard(studyCard, { demoMode });
+      return true;
+    }
+  }
+  return false;
+}
+
 const DEFAULT_INITIAL_VERIFY_DELAYS_MS = [150, 500, 1500];
 const DEFAULT_WATCHER_INTERVAL_MS = 3000;
 
@@ -158,7 +178,7 @@ export function createPronunciationController({
       error: "",
       seq: 0,
     },
-    captureStatus: "idle", // "idle" | "requesting_mic" | "recording" | "stopping" | "hashing" | "uploading"
+    captureStatus: "idle", // "idle" | "requesting_mic" | "recording" | "stopping" | "hashing"
     captureError: "",
     activeCaptureId: 0,
     mediaStream: null,
@@ -192,14 +212,17 @@ export function createPronunciationController({
       needsReconcile: false,
       restoreSeq: 0,
       lastMutationSeq: 0,
-      withdrawnHashes: new Set(),
-      withdrawnPending: new Map(), // uploadId -> { id, hash }
+      consentedEtags: new Set(),
+      withdrawnEtags: new Set(),
+      withdrawnPending: new Map(), // uploadId -> { id, hash, baselineEtag, etag }
       cleanupStatus: "none", // "none" | "pending" | "failed"
       cleanupError: "",
       cleanupInFlight: false,
       cleanupRequeue: false,
       cleanupAttemptIndex: 0,
       cleanupWatcherTimer: null,
+      postDeleteRetryCount: 0,
+      postDeleteRetryTimer: null,
     };
   }
 
@@ -240,6 +263,10 @@ export function createPronunciationController({
   }
 
   function setRecordSavedBlob(record, blob, { etag = "", hash = "", mediaType = "", sizeBytes = 0 } = {}) {
+    if (etag) {
+      record.consentedEtags.add(etag);
+      record.withdrawnEtags.delete(etag);
+    }
     // Never revoke/recreate the blob URL if the exact same clip is already displayed.
     if (
       record.serverStatus === "saved" &&
@@ -280,6 +307,48 @@ export function createPronunciationController({
       clearTimeoutFn(record.cleanupWatcherTimer);
       record.cleanupWatcherTimer = null;
     }
+  }
+
+  function clearPostDeleteTimer(record) {
+    if (record.postDeleteRetryTimer !== null) {
+      clearTimeoutFn(record.postDeleteRetryTimer);
+      record.postDeleteRetryTimer = null;
+    }
+  }
+
+  function schedulePostDeleteRetry(cardId) {
+    const record = getRecord(cardId, false);
+    if (record.postDeleteRetryTimer !== null) return;
+    if (record.postDeleteRetryCount >= initialVerifyDelaysMs.length) return;
+    const delay = initialVerifyDelaysMs[record.postDeleteRetryCount];
+    record.postDeleteRetryCount += 1;
+    record.postDeleteRetryTimer = setTimeoutFn(() => {
+      record.postDeleteRetryTimer = null;
+      restoreRecording(cardId, { force: true });
+    }, delay);
+  }
+
+  function isWithdrawnServerTake(record, serverEtag, serverHash) {
+    if (serverEtag && record.withdrawnEtags.has(serverEtag)) {
+      return true;
+    }
+    if (serverEtag && record.consentedEtags.has(serverEtag)) {
+      return false;
+    }
+    for (const entry of record.withdrawnPending.values()) {
+      if (entry.etag && serverEtag) {
+        if (entry.etag === serverEtag) return true;
+        continue;
+      }
+      if (entry.hash && serverHash && entry.hash === serverHash) {
+        // An ETag matching the take already saved before this upload started is NOT withdrawn.
+        if (serverEtag && entry.baselineEtag && serverEtag === entry.baselineEtag) {
+          continue;
+        }
+        return true;
+      }
+    }
+    return false;
   }
 
   function invalidateRecordedCompare(cardId) {
@@ -349,6 +418,8 @@ export function createPronunciationController({
       return;
     }
     if (res.status === 404) {
+      clearPostDeleteTimer(record);
+      record.postDeleteRetryCount = 0;
       clearRecordSavedBlob(record, "none");
       record.serverError = "";
       if (isViewingRealCard(cardId)) notify();
@@ -359,12 +430,14 @@ export function createPronunciationController({
       if (seq !== record.restoreSeq || record.lastMutationSeq !== mutationAtStart) {
         return;
       }
-      if (record.withdrawnHashes.has(serverHash)) {
+      if (isWithdrawnServerTake(record, res.etag, serverHash)) {
         // Another withdrawn copy appeared; clean it up immediately.
         record.cleanupRequeue = true;
         return;
       }
       // Another tab saved a fresh consented take C after DELETE executed on the server.
+      clearPostDeleteTimer(record);
+      record.postDeleteRetryCount = 0;
       const changed = setRecordSavedBlob(record, res.blob, {
         etag: res.etag,
         hash: serverHash,
@@ -376,9 +449,16 @@ export function createPronunciationController({
       if (changed && isViewingRealCard(cardId)) notify();
       return;
     }
-    // Transient failure during post-delete verification: schedule retry without hiding state.
+    // Transient failure during post-delete verification: enter recoverable retry state
+    // (Retry control + bounded retry timer) so another tab's take C is never hidden indefinitely.
+    record.serverStatus = "load_error";
+    record.serverError = res.error || "No se pudo verificar si existe otra grabación guardada.";
+    if (isViewingRealCard(cardId)) notify();
     if (record.withdrawnPending.size > 0 || record.cleanupStatus === "failed") {
       scheduleCleanupWatcher(cardId);
+    } else {
+      record.postDeleteRetryCount = 0;
+      schedulePostDeleteRetry(cardId);
     }
   }
 
@@ -398,7 +478,14 @@ export function createPronunciationController({
     }
 
     try {
+      const mutationAtStart = record.lastMutationSeq;
       const getRes = await api.getPronunciationRecording(cardId);
+      if (record.lastMutationSeq !== mutationAtStart) {
+        if (record.withdrawnPending.size > 0 || record.cleanupStatus === "failed") {
+          scheduleCleanupWatcher(cardId);
+        }
+        return;
+      }
 
       if (getRes.status === 404) {
         let shouldNotify = false;
@@ -420,7 +507,13 @@ export function createPronunciationController({
 
       if (getRes.ok && getRes.blob) {
         const serverHash = await hashBlob(getRes.blob);
-        if (record.withdrawnHashes.has(serverHash)) {
+        if (record.lastMutationSeq !== mutationAtStart) {
+          if (record.withdrawnPending.size > 0 || record.cleanupStatus === "failed") {
+            scheduleCleanupWatcher(cardId);
+          }
+          return;
+        }
+        if (isWithdrawnServerTake(record, getRes.etag, serverHash)) {
           // Server holds a withdrawn take: never expose it; conditionally DELETE by ETag.
           if (record.serverStatus === "saved") {
             clearRecordSavedBlob(record, "cleanup_pending");
@@ -434,9 +527,15 @@ export function createPronunciationController({
             record.lastMutationSeq += 1;
             // Invalidate any in-flight or displayed "recorded" Compare result.
             invalidateRecordedCompare(cardId);
+            if (getRes.etag) {
+              record.withdrawnEtags.delete(getRes.etag);
+            }
             // Clear matching pending withdrawn uploads.
             for (const [id, entry] of record.withdrawnPending.entries()) {
-              if (entry.hash === serverHash) {
+              if (
+                (entry.etag && getRes.etag && entry.etag === getRes.etag) ||
+                (!entry.etag && entry.hash === serverHash)
+              ) {
                 record.withdrawnPending.delete(id);
               }
             }
@@ -464,8 +563,8 @@ export function createPronunciationController({
         }
 
         // Server holds a non-withdrawn take (e.g., previously saved take A or newer take C).
-        // Do NOT delete it, and do NOT revoke/recreate URL or notify if unchanged.
-        const prevCleanupFailed = record.cleanupStatus === "failed";
+        // Do NOT delete it, and do NOT revoke/recreate URL or notify if the displayed clip is unchanged.
+        const prevServerStatus = record.serverStatus;
         record.cleanupStatus = "none";
         record.cleanupError = "";
         const changed = setRecordSavedBlob(record, getRes.blob, {
@@ -474,7 +573,10 @@ export function createPronunciationController({
           mediaType: getRes.mediaType,
           sizeBytes: getRes.blob.size,
         });
-        if ((changed || prevCleanupFailed) && isViewingRealCard(cardId)) {
+        if (
+          (changed || prevServerStatus === "cleanup_failed" || prevServerStatus === "cleanup_pending") &&
+          isViewingRealCard(cardId)
+        ) {
           notify();
         }
         if (record.withdrawnPending.size > 0) {
@@ -486,8 +588,8 @@ export function createPronunciationController({
       // Verification GET failed (e.g. 503 / network error):
       // NEVER send a blind DELETE, and NEVER stop the watcher prematurely!
       record.cleanupStatus = "failed";
-      record.cleanupError = getRes.error || "No se pudo verificar la grabación en el servidor.";
       if (record.serverStatus !== "saved") {
+        record.cleanupError = getRes.error || "No se pudo verificar la grabación en el servidor.";
         record.serverStatus = "cleanup_failed";
         if (isViewingRealCard(cardId)) notify();
       }
@@ -522,6 +624,8 @@ export function createPronunciationController({
     }
 
     if (res.status === 404) {
+      clearPostDeleteTimer(record);
+      record.postDeleteRetryCount = 0;
       // Do not clobber cleanup_failed if a withdrawn take is still pending verification.
       if (record.cleanupStatus !== "failed") {
         const hadSaved = record.serverStatus === "saved" || record.serverStatus === "loading" || record.serverStatus === "load_error" || record.serverStatus === "unknown";
@@ -537,11 +641,13 @@ export function createPronunciationController({
       if (seq !== record.restoreSeq || record.lastMutationSeq !== mutationAtStart) {
         return;
       }
-      if (record.withdrawnHashes.has(serverHash)) {
+      if (isWithdrawnServerTake(record, res.etag, serverHash)) {
         // Never expose a withdrawn take on restore; trigger conditional cleanup immediately.
         await runWithdrawnCleanup(cardId);
         return;
       }
+      clearPostDeleteTimer(record);
+      record.postDeleteRetryCount = 0;
       const changed = setRecordSavedBlob(record, res.blob, {
         etag: res.etag,
         hash: serverHash,
@@ -557,6 +663,9 @@ export function createPronunciationController({
       record.serverStatus = "load_error";
       record.serverError = res.error || "No se pudo consultar la grabación guardada.";
       if (isViewingRealCard(cardId)) notify();
+      if (record.postDeleteRetryCount > 0) {
+        schedulePostDeleteRetry(cardId);
+      }
     }
   }
 
@@ -591,11 +700,13 @@ export function createPronunciationController({
       record.needsReconcile = true;
     }
 
+    const baselineEtag = record.serverStatus === "saved" && record.serverEtag ? record.serverEtag : "";
     const upload = {
       id,
       blob,
       hash,
       mediaType,
+      baselineEtag,
       controller,
       withdrawn: false,
       overlapped,
@@ -604,13 +715,15 @@ export function createPronunciationController({
     record.activeUploads.set(id, upload);
     record.lastMutationSeq += 1;
     if (isViewingRealCard(cardId)) {
-      viewState.captureStatus = "uploading";
+      viewState.captureStatus = "idle";
       viewState.captureError = "";
       notify();
     }
 
-    const ifMatch = record.serverStatus === "saved" && record.serverEtag ? record.serverEtag : "";
-    const ifNoneMatch = !ifMatch && record.serverStatus === "none" ? "*" : "";
+    // Always send a precondition so captures started while restore GET is pending
+    // can never issue an unconditional POST that overwrites a newer consented take.
+    const ifMatch = baselineEtag;
+    const ifNoneMatch = ifMatch ? "" : "*";
 
     const res = await api.uploadPronunciationRecording(cardId, blob, {
       mediaType,
@@ -621,14 +734,6 @@ export function createPronunciationController({
 
     record.activeUploads.delete(id);
     record.lastMutationSeq += 1;
-
-    if (
-      isViewingRealCard(cardId) &&
-      viewState.captureStatus === "uploading" &&
-      record.activeUploads.size === 0
-    ) {
-      viewState.captureStatus = "idle";
-    }
 
     // Case 1: Consent was withdrawn while this upload was in flight.
     if (upload.withdrawn) {
@@ -649,8 +754,17 @@ export function createPronunciationController({
         return;
       }
       // 201, AbortError, or 5xx/network error: take may be stored on server; run verified cleanup.
-      record.withdrawnHashes.add(hash);
-      record.withdrawnPending.set(id, { id, hash });
+      const committedEtag = res.ok && res.etag ? res.etag : "";
+      if (committedEtag) {
+        record.withdrawnEtags.add(committedEtag);
+        record.consentedEtags.delete(committedEtag);
+      }
+      record.withdrawnPending.set(id, {
+        id,
+        hash,
+        baselineEtag: upload.baselineEtag,
+        etag: committedEtag,
+      });
       record.cleanupAttemptIndex = 0;
       await runWithdrawnCleanup(cardId);
       return;
@@ -658,11 +772,17 @@ export function createPronunciationController({
 
     // Case 2: Consented upload succeeded (201).
     if (res.ok) {
-      // If user explicitly re-recorded identical audio with consent, it is no longer withdrawn.
-      record.withdrawnHashes.delete(hash);
+      if (res.etag) {
+        record.consentedEtags.add(res.etag);
+        record.withdrawnEtags.delete(res.etag);
+      }
       if (record.needsReconcile) {
+        // Clear any stale prior clip immediately so an ambiguous 201 never leaves the wrong take playable.
+        clearRecordSavedBlob(record, "loading");
+        record.serverError = "";
         if (record.activeUploads.size === 0 && record.activeDeletes.size === 0) {
           record.needsReconcile = false;
+          if (isViewingRealCard(cardId)) notify();
           await reconcileWithServer(cardId);
         } else if (isViewingRealCard(cardId)) {
           notify();
@@ -679,13 +799,24 @@ export function createPronunciationController({
       return;
     }
 
-    // Case 3: Precondition failed (412) on consented upload — sync ETag and retry once.
-    if (res.status === 412 && !retried412 && viewState.consentGranted && isViewingRealCard(cardId)) {
+    // Case 3: Precondition/revision conflict (412/409) on consented upload — sync ETag and retry once.
+    if (
+      (res.status === 412 || res.status === 409) &&
+      !retried412 &&
+      viewState.consentGranted &&
+      isViewingRealCard(cardId)
+    ) {
       const syncRes = await api.getPronunciationRecording(cardId);
       if (!viewState.consentGranted || !isViewingRealCard(cardId)) return;
       if (syncRes.ok && syncRes.blob) {
-        record.serverEtag = syncRes.etag || "";
-        record.serverStatus = "saved";
+        const syncHash = await hashBlob(syncRes.blob);
+        if (!viewState.consentGranted || !isViewingRealCard(cardId)) return;
+        setRecordSavedBlob(record, syncRes.blob, {
+          etag: syncRes.etag,
+          hash: syncHash,
+          mediaType: syncRes.mediaType,
+          sizeBytes: syncRes.blob.size,
+        });
         return uploadRecording(cardId, blob, hash, mediaType, { retried412: true });
       }
       if (syncRes.status === 404) {
@@ -718,9 +849,13 @@ export function createPronunciationController({
       const serverStatus = record ? record.serverStatus : "none";
       const normalizedStatus = serverStatus === "unknown" ? "none" : serverStatus;
       const deleting = Boolean(record && record.activeDeletes.size > 0);
-      const uploading = Boolean(
-        viewState.captureStatus === "uploading" || (record && record.activeUploads.size > 0)
-      );
+      const uploading = Boolean(record && record.activeUploads.size > 0);
+      const captureStatus =
+        viewState.captureStatus !== "idle"
+          ? viewState.captureStatus
+          : uploading
+            ? "uploading"
+            : "idle";
       const hasServerRecording = normalizedStatus === "saved";
 
       return {
@@ -734,7 +869,7 @@ export function createPronunciationController({
         referenceAudioLoading: viewState.referenceAudio.loading,
         referenceAudioUrl: viewState.referenceAudio.url,
         referenceAudioError: viewState.referenceAudio.error,
-        captureStatus: viewState.captureStatus,
+        captureStatus,
         captureError: viewState.captureError,
         recordingStatus: normalizedStatus,
         recordingUrl: hasServerRecording ? record.serverUrl : "",
@@ -761,7 +896,7 @@ export function createPronunciationController({
         compareResult: viewState.compareResult,
         compareError: viewState.compareError,
         compareDisabled: Boolean(
-          !eligible || viewState.compareLoading || viewState.captureStatus === "requesting_mic"
+          !eligible || viewState.compareLoading || captureStatus === "requesting_mic"
         ),
       };
     },
@@ -790,9 +925,6 @@ export function createPronunciationController({
       if (nextCardId && isPronunciationEligible(card)) {
         const record = getRecord(nextCardId, viewState.demoMode);
         if (!viewState.demoMode) {
-          if (record.activeUploads.size > 0) {
-            viewState.captureStatus = "uploading";
-          }
           if (record.withdrawnPending.size > 0 || record.cleanupStatus === "failed") {
             runWithdrawnCleanup(nextCardId);
           } else {
@@ -888,14 +1020,17 @@ export function createPronunciationController({
         // Immediately tear down any active/pending/stopping/hashing local capture.
         cancelActiveCapture({ silent: true });
 
-        if (viewState.cardId && !viewState.demoMode) {
-          const cardId = viewState.cardId;
-          const record = getRecord(cardId, false);
+        // Abort and mark withdrawn ALL in-flight uploads across ALL cards, not just the active card.
+        for (const record of cardRecords.values()) {
           let abortedAny = false;
           for (const upload of record.activeUploads.values()) {
             upload.withdrawn = true;
-            record.withdrawnHashes.add(upload.hash);
-            record.withdrawnPending.set(upload.id, { id: upload.id, hash: upload.hash });
+            record.withdrawnPending.set(upload.id, {
+              id: upload.id,
+              hash: upload.hash,
+              baselineEtag: upload.baselineEtag || "",
+              etag: "",
+            });
             abortedAny = true;
             try {
               upload.controller.abort();
@@ -940,6 +1075,7 @@ export function createPronunciationController({
         return;
       }
       if (viewState.captureStatus !== "idle") return;
+      if (!viewState.demoMode && getRecord(viewState.cardId, false).activeUploads.size > 0) return;
 
       const cardId = viewState.cardId;
       const captureId = ++viewState.activeCaptureId;
@@ -1151,6 +1287,9 @@ export function createPronunciationController({
 
     retryLoadRecording() {
       if (!viewState.cardId || viewState.demoMode) return;
+      const record = getRecord(viewState.cardId, false);
+      clearPostDeleteTimer(record);
+      record.postDeleteRetryCount = 0;
       return restoreRecording(viewState.cardId, { force: true });
     },
 
@@ -1226,6 +1365,7 @@ export function createPronunciationController({
       revokeReferenceAudio();
       for (const rec of cardRecords.values()) {
         clearCleanupTimer(rec);
+        clearPostDeleteTimer(rec);
         revokeServerUrl(rec);
         for (const upload of rec.activeUploads.values()) {
           try {

@@ -605,10 +605,10 @@ async def upload_pronunciation_recording(
     if await run_in_threadpool(snapshot) != initial:
         raise HTTPException(409, "Card changed during recording upload; retry recording")
 
-    conditional = if_match is not None or if_none_match is not None
-
     def store_if_current() -> str:
         committed = False
+        new_rev = uuid4().hex
+        new_key = (initial[0], new_rev)
         try:
             # Lock the matching revision through the cache write on both PostgreSQL and SQLite.
             result = db.execute(
@@ -630,24 +630,26 @@ async def upload_pronunciation_recording(
                 and etag_matches(if_none_match, current_etag)
             ):
                 raise HTTPException(412, "Recording already exists; reload before uploading")
-            if conditional:
-                new_rev = uuid4().hex
-                new_key = (initial[0], new_rev)
-                db.execute(
-                    update(Card)
-                    .where(Card.id == initial[0], Card.pronunciation_revision == initial[1])
-                    .values(pronunciation_revision=new_rev)
-                )
-                etag = recordings.put(new_key, media_type, bytes(audio))
-                try:
-                    db.commit()
-                    committed = True
-                except Exception:
-                    recordings.delete(new_key)
-                    raise
-                recordings.delete(initial)
-                return etag
-            return recordings.put(initial, media_type, bytes(audio))
+            db.execute(
+                update(Card)
+                .where(Card.id == initial[0], Card.pronunciation_revision == initial[1])
+                .values(pronunciation_revision=new_rev)
+            )
+            etag = recordings.put(new_key, media_type, bytes(audio))
+            try:
+                db.commit()
+                committed = True
+            except Exception:
+                recordings.delete(new_key)
+                if current_clip is not None:
+                    recordings.put(
+                        initial,
+                        current_clip[0],
+                        current_clip[1],
+                        etag=current_clip[2],
+                    )
+                raise
+            return etag
         finally:
             if not committed:
                 db.rollback()
