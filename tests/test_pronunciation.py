@@ -268,3 +268,108 @@ def test_recording_controls_reject_proxy_headers(client, header, method):
         else "/personal-data/recordings/1"
     )
     assert client.request(method, path, headers={header: "proxy"}).status_code == 403
+
+
+def test_recording_etag_and_conditional_requests(client):
+    deck = client.post("/decks", json={"name": "Practice"}).json()
+    card = client.post(
+        "/cards",
+        json={"deck_id": deck["id"], "front": "Repeat", "back": "Deploy the service"},
+    ).json()
+    recording = f"/study/{card['id']}/pronunciation/recording"
+
+    # Empty slot returns 404 with empty-state ETag
+    empty_res = client.get(recording)
+    assert empty_res.status_code == 404
+    empty_etag = empty_res.headers.get("etag")
+    assert empty_etag and empty_etag.endswith(':none"')
+
+    # Conditional POST with If-None-Match: * succeeds on empty slot
+    first = client.post(recording, content=b"take-a", headers={**HEADERS, "If-None-Match": "*"})
+    assert first.status_code == 201
+    etag_a = first.headers.get("etag")
+    assert etag_a and etag_a != empty_etag
+
+    # GET returns matching ETag
+    fetched = client.get(recording)
+    assert fetched.status_code == 200
+    assert fetched.headers.get("etag") == etag_a
+    assert fetched.content == b"take-a"
+
+    # Stale If-None-Match: * or stale If-Match (empty_etag) returns 412 and keeps take-a
+    assert (
+        client.post(
+            recording, content=b"take-b", headers={**HEADERS, "If-None-Match": "*"}
+        ).status_code
+        == 412
+    )
+    assert (
+        client.post(
+            recording, content=b"take-b", headers={**HEADERS, "If-Match": empty_etag}
+        ).status_code
+        == 412
+    )
+    assert client.get(recording).content == b"take-a"
+
+    # Conditional POST with matching If-Match replaces take-a atomically with new ETag
+    second = client.post(recording, content=b"take-b", headers={**HEADERS, "If-Match": etag_a})
+    assert second.status_code == 201
+    etag_b = second.headers.get("etag")
+    assert etag_b and etag_b != etag_a
+
+    # Conditional DELETE with stale ETag returns 412 and does not delete take-b
+    assert client.delete(recording, headers={"If-Match": etag_a}).status_code == 412
+    assert client.get(recording).content == b"take-b"
+
+    # Conditional DELETE with current ETag succeeds with 204
+    assert client.delete(recording, headers={"If-Match": etag_b}).status_code == 204
+    after_delete = client.get(recording)
+    assert after_delete.status_code == 404
+    assert after_delete.headers.get("etag") != empty_etag
+
+    # Stale If-Match after DELETE returns 412 (never recreates deleted slot)
+    assert (
+        client.post(
+            recording, content=b"take-c", headers={**HEADERS, "If-Match": etag_b}
+        ).status_code
+        == 412
+    )
+    assert client.get(recording).status_code == 404
+
+
+def test_atomic_cache_replacement_at_max_clips_capacity():
+    from app.pronunciation import MAX_CLIPS, RecordingStore
+
+    store = RecordingStore()
+    try:
+        keys = [(i, f"rev-{i}") for i in range(1, MAX_CLIPS + 1)]
+        for idx, key in enumerate(keys):
+            store.put(key, "audio/webm", f"clip-{idx}".encode())
+
+        # Replace an existing key at full capacity: MUST NOT evict any unrelated key
+        target_key = keys[0]
+        etag_before = store.current_etag(target_key)
+        etag_after = store.put(target_key, "audio/webm", b"replaced", if_match=etag_before)
+        assert etag_after != etag_before
+        for key in keys:
+            assert store.get(key) is not None
+
+        # Concurrent replacements on existing keys interleaved with one new key:
+        # at most ONE oldest key may be evicted (never an extra unrelated key).
+        new_key = (MAX_CLIPS + 1, "rev-new")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [
+                pool.submit(store.put, keys[1], "audio/webm", b"r1"),
+                pool.submit(store.put, keys[2], "audio/webm", b"r2"),
+                pool.submit(store.put, new_key, "audio/webm", b"new"),
+                pool.submit(store.put, keys[3], "audio/webm", b"r3"),
+            ]
+            for f in futs:
+                f.result(timeout=5)
+
+        remaining = [k for k in [*keys, new_key] if store.get(k) is not None]
+        assert len(remaining) == MAX_CLIPS
+        assert new_key in remaining
+        assert keys[1] in remaining and keys[2] in remaining and keys[3] in remaining
+    finally:
+        store.clear()

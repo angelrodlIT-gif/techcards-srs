@@ -25,6 +25,7 @@ def test_ui_and_legacy_alias_redirect_to_ui_slash(client, path):
         "format.js",
         "fixtures.js",
         "components.js",
+        "pronunciation.js",
         "views.js",
     ],
 )

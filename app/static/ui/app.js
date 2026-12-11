@@ -5,6 +5,7 @@
  */
 
 import { api, fetchRealHeatmap } from "./api.js";
+import { createPronunciationController, isPronunciationEligible } from "./pronunciation.js";
 import {
   createIcon,
   createModalManager,
@@ -148,6 +149,16 @@ const themeColorMeta = document.getElementById("theme-color-meta");
 const cmdShortcutHint = document.getElementById("cmd-shortcut-hint");
 
 const toast = createToastManager(document.getElementById("toast-region"));
+const pronunciation = createPronunciationController({
+  api,
+  isDemoMode: () => state.demoMode,
+  getDemoCard: (cardId) => state.demoData?.cards?.find((c) => c.id === cardId) || null,
+  onStateChange: () => {
+    if (state.view === "study") {
+      render();
+    }
+  },
+});
 const modal = createModalManager({
   backdrop: document.getElementById("modal-backdrop"),
   panel: document.getElementById("modal-panel"),
@@ -282,7 +293,10 @@ function hasUnsavedMainFormInput() {
 
 function render() {
   updateChrome();
-  const ctx = { state, actions };
+  const pronunciationState = state.study.card
+    ? pronunciation.getViewState(state.study.card.card_id)
+    : null;
+  const ctx = { state, actions, pronunciationState };
   let content;
   switch (state.view) {
     case "study":
@@ -346,6 +360,7 @@ function loadDemoDataset(variant = "demo") {
   studyRequestSeq += 1;
   modal.close({ immediate: true });
   clearStudyAudio();
+  pronunciation.leaveCard();
 
   state.demoMode = true;
   state.demoVariant = variant;
@@ -602,6 +617,7 @@ async function loadNextStudyCard() {
   studyRequestSeq += 1;
   const seq = studyRequestSeq;
   clearStudyAudio();
+  pronunciation.leaveCard();
   const study = state.study;
   study.reveal = null;
   study.revealing = false;
@@ -639,6 +655,9 @@ async function loadNextStudyCard() {
         }
       : null;
     study.loading = false;
+    if (study.card && isPronunciationEligible(study.card)) {
+      pronunciation.openCard(study.card.card_id);
+    }
     render();
     return;
   }
@@ -655,6 +674,9 @@ async function loadNextStudyCard() {
     study.card = null;
   } else if (res.ok) {
     study.card = res.data;
+    if (study.card && isPronunciationEligible(study.card)) {
+      pronunciation.openCard(study.card.card_id);
+    }
   } else {
     study.card = null;
     study.error = res.error;
@@ -835,6 +857,7 @@ const actions = {
   navigate(view, opts = {}) {
     if (state.view === "study" && view !== "study") {
       clearStudyAudio();
+      pronunciation.leaveCard();
     }
     state.view = view;
     if (opts.tab) state.createTab = opts.tab;
@@ -890,6 +913,7 @@ const actions = {
       studyRequestSeq += 1;
       modal.close({ immediate: true });
       clearStudyAudio();
+      pronunciation.leaveCard();
       state.demoMode = false;
       state.demoData = null;
       state.loadingInitial = true;
@@ -1854,6 +1878,23 @@ const actions = {
     });
   },
 
+  pronunciation: {
+    setPollyOptIn: (cardId, enabled) => pronunciation.setPollyOptIn(cardId, enabled),
+    loadReferenceAudio: (cardId) => pronunciation.loadReferenceAudio(cardId),
+    toggleShadowing: (cardId, active) => pronunciation.toggleShadowing(cardId, active),
+    setRecordingConsent: (cardId, consented) => pronunciation.setRecordingConsent(cardId, consented),
+    startRecording: (cardId) => pronunciation.startRecording(cardId),
+    stopRecording: (cardId) => pronunciation.stopRecording(cardId),
+    cancelRecording: (cardId) => pronunciation.cancelRecording(cardId),
+    deleteRecording: (cardId) => pronunciation.deleteRecording(cardId),
+    retryRestore: (cardId) => pronunciation.reconcileCard(cardId, { reason: "retry" }),
+    setMicrophoneFallback: (cardId) => pronunciation.setMicrophoneFallback(cardId),
+    retryMicrophone: (cardId) => pronunciation.retryMicrophone(cardId),
+    setSpokenTranscript: (cardId, text) => pronunciation.setSpokenTranscript(cardId, text),
+    setLearnerNotes: (cardId, text) => pronunciation.setLearnerNotes(cardId, text),
+    compare: (cardId) => pronunciation.compare(cardId),
+  },
+
   // Analytics filters
   applyAnalyticsPreset(preset) {
     state.analytics.preset = preset;
@@ -1993,5 +2034,9 @@ function init() {
   render();
   refreshAll();
 }
+
+window.addEventListener("pageshow", () => {
+  pronunciation.handlePageShow();
+});
 
 init();

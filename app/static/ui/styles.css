@@ -3040,6 +3040,227 @@ select {
 }
 
 /* ==========================================================================
+   Pronunciation & Shadowing Practice Panel
+   ========================================================================== */
+
+.pron-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px;
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+}
+
+.pron-panel-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.pron-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pron-step-pill {
+  font-size: 0.71875rem;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--fg-muted);
+  background: var(--bg-surface);
+}
+
+.pron-step-active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.pron-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.pron-section-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pron-section-label {
+  font-size: 0.78125rem;
+  font-weight: 650;
+  color: var(--fg-secondary);
+}
+
+.pron-consent-row {
+  font-size: 0.8125rem;
+  color: var(--fg-secondary);
+}
+
+.pron-action-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.pron-shadow-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px dashed var(--border-strong);
+}
+
+.pron-hint {
+  margin: 0;
+  font-size: 0.8125rem;
+  color: var(--fg-secondary);
+}
+
+.pron-shadow-text {
+  margin: 0;
+  font-size: 0.9375rem;
+  font-weight: 550;
+  color: var(--fg-primary);
+  line-height: 1.5;
+}
+
+.pron-phase-pill {
+  font-size: 0.71875rem;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--fg-secondary);
+  background: var(--bg-surface);
+}
+
+.pron-phase-recording {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.pron-phase-saved {
+  border-color: var(--success);
+  color: var(--success);
+}
+
+.pron-fallback-box {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  font-size: 0.8125rem;
+  color: var(--fg-secondary);
+}
+
+.pron-conflict-note {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--warning);
+  background: var(--bg-surface);
+  font-size: 0.8125rem;
+  color: var(--warning);
+}
+
+.pron-compare-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pron-textarea {
+  resize: vertical;
+  min-height: 54px;
+}
+
+.pron-compare-result {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+}
+
+.pron-compare-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.pron-focus-text {
+  font-size: 0.8125rem;
+  color: var(--fg-secondary);
+}
+
+.pron-term-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pron-term-chip {
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+}
+
+.pron-term-matched {
+  border-color: var(--success);
+  color: var(--success);
+}
+
+.pron-term-missing {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.pron-term-extra {
+  border-color: var(--warning);
+  color: var(--warning);
+}
+
+.pron-notes-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 0.8125rem;
+  color: var(--fg-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pron-disclaimer {
+  margin: 0;
+  font-size: 0.75rem;
+  color: var(--fg-muted);
+}
+
+/* ==========================================================================
    Accessibility Media Queries (Reduced Motion, Transparency, Contrast)
    ========================================================================== */
 

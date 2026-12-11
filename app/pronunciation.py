@@ -1,6 +1,7 @@
 import re
 from collections import OrderedDict
 from threading import Lock, Timer
+from uuid import uuid4
 
 from fastapi import HTTPException, Request
 
@@ -27,56 +28,149 @@ PROXY_HEADERS = frozenset(
 RecordingKey = tuple[int, str | None]
 
 
+class PreconditionFailedError(Exception):
+    """Raised when an If-Match or If-None-Match precondition does not match."""
+
+
+def format_etag(revision: str | None, take_id: str | None = None) -> str:
+    rev = revision or "none"
+    tag = take_id or "none"
+    return f'"{rev}:{tag}"'
+
+
+def _parse_etag_header(header: str) -> list[str]:
+    return [token.strip() for token in header.split(",") if token.strip()]
+
+
+def _matches_preconditions(
+    current_etag: str,
+    exists: bool,
+    *,
+    if_match: str | None = None,
+    if_none_match: str | None = None,
+) -> bool:
+    if if_match is not None:
+        tokens = _parse_etag_header(if_match)
+        if "*" in tokens:
+            if not exists:
+                return False
+        elif current_etag not in tokens:
+            return False
+    if if_none_match is not None:
+        tokens = _parse_etag_header(if_none_match)
+        if "*" in tokens:
+            if exists:
+                return False
+        elif current_etag in tokens:
+            return False
+    return True
+
+
 class RecordingStore:
     def __init__(self):
         self._lock = Lock()
-        self._clips: OrderedDict[RecordingKey, tuple[str, bytes, Timer]] = OrderedDict()
+        self._clips: OrderedDict[RecordingKey, tuple[str, bytes, str, Timer]] = OrderedDict()
 
-    def put(self, key: RecordingKey, media_type: str, audio: bytes):
+    def current_etag(self, key: RecordingKey) -> str:
+        with self._lock:
+            clip = self._clips.get(key)
+            return clip[2] if clip is not None else format_etag(key[1], None)
+
+    def matches(
+        self,
+        key: RecordingKey,
+        *,
+        if_match: str | None = None,
+        if_none_match: str | None = None,
+    ) -> bool:
+        with self._lock:
+            clip = self._clips.get(key)
+            exists = clip is not None
+            etag = clip[2] if exists else format_etag(key[1], None)
+            return _matches_preconditions(
+                etag, exists, if_match=if_match, if_none_match=if_none_match
+            )
+
+    def put(
+        self,
+        key: RecordingKey,
+        media_type: str,
+        audio: bytes,
+        *,
+        if_match: str | None = None,
+        if_none_match: str | None = None,
+    ) -> str:
         def expire():
             with self._lock:
                 clip = self._clips.get(key)
-                if clip is not None and clip[2] is timer:
+                if clip is not None and clip[3] is timer:
                     self._clips.pop(key)
 
+        etag = format_etag(key[1], uuid4().hex)
         timer = Timer(TTL, expire)
         timer.daemon = True
         with self._lock:
-            self._delete(key)
-            if len(self._clips) == MAX_CLIPS:
-                _, (_, _, oldest) = self._clips.popitem(last=False)
-                oldest.cancel()
-            self._clips[key] = media_type, audio, timer
+            existing = self._clips.get(key)
+            exists = existing is not None
+            current = existing[2] if exists else format_etag(key[1], None)
+            if not _matches_preconditions(
+                current, exists, if_match=if_match, if_none_match=if_none_match
+            ):
+                raise PreconditionFailedError("Recording state changed; reload before retrying")
+            if existing is not None:
+                # Replace in place atomically under self._lock so capacity is never
+                # exceeded and no unrelated clip can be evicted by interleaved inserts.
+                existing[3].cancel()
+                self._clips[key] = (media_type, audio, etag, timer)
+                self._clips.move_to_end(key)
+            else:
+                while len(self._clips) >= MAX_CLIPS:
+                    _, (_, _, _, oldest) = self._clips.popitem(last=False)
+                    oldest.cancel()
+                self._clips[key] = (media_type, audio, etag, timer)
             timer.start()
+        return etag
 
-    def get(self, key: RecordingKey) -> tuple[str, bytes] | None:
+    def get_with_etag(self, key: RecordingKey) -> tuple[str, bytes, str] | None:
         with self._lock:
             clip = self._clips.get(key)
             if clip is None:
                 return None
             self._clips.move_to_end(key)
-            return clip[0], clip[1]
+            return clip[0], clip[1], clip[2]
+
+    def get(self, key: RecordingKey) -> tuple[str, bytes] | None:
+        clip = self.get_with_etag(key)
+        if clip is None:
+            return None
+        return clip[0], clip[1]
 
     def snapshot(self, keys: set[RecordingKey]) -> dict[RecordingKey, tuple[str, bytes]]:
         with self._lock:
             return {
                 key: (media_type, audio)
-                for key, (media_type, audio, _) in self._clips.items()
+                for key, (media_type, audio, _, _) in self._clips.items()
                 if key in keys
             }
 
     def _delete(self, key: RecordingKey):
         clip = self._clips.pop(key, None)
         if clip is not None:
-            clip[2].cancel()
+            clip[3].cancel()
 
-    def delete(self, key: RecordingKey):
+    def delete(self, key: RecordingKey, *, if_match: str | None = None) -> None:
         with self._lock:
+            if if_match is not None:
+                existing = self._clips.get(key)
+                exists = existing is not None
+                current = existing[2] if exists else format_etag(key[1], None)
+                if not _matches_preconditions(current, exists, if_match=if_match):
+                    raise PreconditionFailedError("Recording state changed; reload before deleting")
             self._delete(key)
 
     def clear(self):
         with self._lock:
-            for _, _, timer in self._clips.values():
+            for _, _, _, timer in self._clips.values():
                 timer.cancel()
             self._clips.clear()
 
