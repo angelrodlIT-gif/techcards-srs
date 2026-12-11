@@ -2067,6 +2067,14 @@ window.addEventListener("pageshow", () => {
   }
 });
 
+// Waking a hidden tab: timers may have been paused, so drop expired clips and refresh.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible") return;
+  if (state.view === "study" && state.study.card && !state.demoMode) {
+    pronunciation.handlePageShow();
+  }
+});
+
 // Another tab deleted or withdrawn a take: drop it here instead of keeping it playable.
 window.addEventListener("storage", (event) => {
   if (event.key !== null && event.key !== SHARED_STORAGE_KEY) return;

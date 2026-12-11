@@ -222,6 +222,13 @@ export async function fetchAllPages(basePath, { limit = 100, maxPages = 10, sign
   return { ok: true, status: 200, data: items, hasMore, error: "" };
 }
 
+// Seconds until the server drops the clip (X-Pronunciation-Expires-In), or null if unknown.
+function parseExpiresIn(res, data = null) {
+  const raw = res?.headers?.get?.("x-pronunciation-expires-in");
+  const value = raw !== null && raw !== undefined && raw !== "" ? Number(raw) : Number(data?.expires_in_seconds);
+  return Number.isFinite(value) && value >= 0 ? value : null;
+}
+
 export const api = {
   health: (signal) => apiRequest("/health", { signal }),
 
@@ -401,6 +408,7 @@ export const api = {
       data,
       etag: headerEtag || data?.etag || "",
       takeId: headerTakeId || data?.take_id || takeId || "",
+      expiresIn: res.ok ? parseExpiresIn(res, data) : null,
       error: res.ok ? "" : formatApiError(status, data),
       aborted: bodyAborted,
     };
@@ -442,7 +450,16 @@ export const api = {
     const etag = res.headers?.get?.("etag") || "";
     const takeId = res.headers?.get?.("x-pronunciation-take-id") || "";
     if (status === 304) {
-      return { ok: true, status: 304, blob: null, etag, takeId, error: "", notModified: true };
+      return {
+        ok: true,
+        status: 304,
+        blob: null,
+        etag,
+        takeId,
+        expiresIn: parseExpiresIn(res),
+        error: "",
+        notModified: true,
+      };
     }
     if (!res.ok) {
       let raw = "";
@@ -472,7 +489,7 @@ export const api = {
     }
     try {
       const blob = await res.blob();
-      return { ok: true, status, blob, etag, takeId, error: "" };
+      return { ok: true, status, blob, etag, takeId, expiresIn: parseExpiresIn(res), error: "" };
     } catch (err) {
       if (err?.name === "AbortError") {
         return {

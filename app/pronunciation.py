@@ -1,4 +1,6 @@
+import math
 import re
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from threading import Lock, Timer
@@ -38,11 +40,20 @@ class ClipEntry:
     take_id: str
     etag: str
     timer: Timer
+    expires_at: float = 0.0
+
+    def expires_in_seconds(self) -> int:
+        # Round down so clients always drop the clip no later than the server does.
+        return max(0, math.floor(self.expires_at - time.monotonic()))
 
 
 def format_etag(revision: str | None, take_id: str | None) -> str:
+    # Occupied slots are '"<rev>:<take>"'. The empty slot uses '#', which TAKE_ID_RE never
+    # accepts, so no accepted take id (e.g. "none") can share the empty-slot ETag.
     rev = revision or "0"
-    return f'"{rev}:{take_id or "none"}"'
+    if take_id is None:
+        return f'"{rev}#empty"'
+    return f'"{rev}:{take_id}"'
 
 
 def parse_take_id(raw: str | None) -> str | None:
@@ -157,6 +168,7 @@ class RecordingStore:
                 take_id=resolved_take_id,
                 etag=format_etag(revision, resolved_take_id),
                 timer=timer,
+                expires_at=time.monotonic() + TTL,
             )
             self._clips[key] = entry
             timer.start()
@@ -166,6 +178,10 @@ class RecordingStore:
         with self._lock:
             clip = self._clips.get(key)
             if clip is None:
+                return None
+            if clip.expires_at and time.monotonic() >= clip.expires_at:
+                # The expiry timer may run late; never serve a clip past its TTL.
+                self._delete(key)
                 return None
             self._clips.move_to_end(key)
             return clip

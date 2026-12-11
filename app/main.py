@@ -49,7 +49,6 @@ from app.progress import ProgressSummary, summarize_progress
 from app.pronunciation import (
     MAX_BYTES,
     MEDIA_TYPES,
-    TTL,
     comparison,
     etag_matches,
     format_etag,
@@ -638,11 +637,12 @@ async def upload_pronunciation_recording(
     response.headers["Cache-Control"] = "no-store"
     response.headers["ETag"] = entry.etag
     response.headers["X-Pronunciation-Take-Id"] = entry.take_id
+    response.headers["X-Pronunciation-Expires-In"] = str(entry.expires_in_seconds())
     return PronunciationRecordingOut(
         card_id=card_id,
         media_type=media_type,
         size_bytes=len(audio),
-        expires_in_seconds=TTL,
+        expires_in_seconds=entry.expires_in_seconds(),
         take_id=entry.take_id,
         etag=entry.etag,
     )
@@ -666,6 +666,7 @@ def get_pronunciation_recording(card_id: int, db: DB, request: Request):
                 "Cache-Control": "no-store",
                 "ETag": clip.etag,
                 "X-Pronunciation-Take-Id": clip.take_id,
+                "X-Pronunciation-Expires-In": str(clip.expires_in_seconds()),
             },
         )
     return Response(
@@ -675,6 +676,7 @@ def get_pronunciation_recording(card_id: int, db: DB, request: Request):
             "Cache-Control": "no-store",
             "ETag": clip.etag,
             "X-Pronunciation-Take-Id": clip.take_id,
+            "X-Pronunciation-Expires-In": str(clip.expires_in_seconds()),
         },
     )
 

@@ -860,7 +860,7 @@ function renderPronunciationPanel(pron, actions) {
             }),
             h("span", {
               textContent:
-                "Autorizo grabar y guardar temporalmente mi audio local (se elimina al borrar o al expirar).",
+                "Autorizo grabar y guardar temporalmente mi audio local (se elimina al borrar o al expirar tras 1 hora, también en este navegador).",
             })
           )
         : h(

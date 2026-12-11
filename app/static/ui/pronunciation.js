@@ -21,6 +21,11 @@ export const MAX_PRONUNCIATION_CHARS = 1000;
 export const SHARED_STORAGE_KEY = "techcards:pronunciation:shared:v1";
 const MAX_SHARED_ENTRIES = 32;
 const TOMBSTONE_TTL_MS = 10 * 60 * 1000;
+// Server-side recording TTL (app/pronunciation.py:TTL). Only used as an upper bound when a
+// response omits X-Pronunciation-Expires-In: a clip can never outlive this from receipt.
+const RECORDING_TTL_SECONDS = 3600;
+const EXPIRED_RECORDING_MESSAGE =
+  "La grabación expiró (se guarda como máximo 1 hora) y se eliminó de este navegador.";
 const DEFINITE_REJECTION_STATUSES = new Set([403, 404, 409, 412, 413, 415, 422]);
 
 export function isPronunciationEligible(card) {
@@ -316,8 +321,14 @@ export function createPronunciationController(options = {}) {
     revokeObjectUrl = (url) => URL.revokeObjectURL(url),
     hashBlob = defaultHashBlob,
     createTakeId = defaultCreateTakeId,
-    scheduleTimer = (fn, ms) => setTimeout(fn, ms),
+    scheduleTimer = (fn, ms) => {
+      const id = setTimeout(fn, ms);
+      // Node only: an hour-long expiry timer must not keep a test process alive.
+      id?.unref?.();
+      return id;
+    },
     cancelTimer = (id) => clearTimeout(id),
+    now = () => Date.now(),
     cleanupRetryDelayMs = 3000,
     onChange = null,
   } = options;
@@ -397,6 +408,7 @@ export function createPronunciationController(options = {}) {
         activeUploads: new Map(),
         activeDeletes: new Set(),
         cleanupTimer: null,
+        expiryTimer: null,
         cleanupInFlight: false,
         cleanupRetryCount: 0,
       };
@@ -506,6 +518,7 @@ export function createPronunciationController(options = {}) {
       etag: clip.etag || "",
       takeId: clip.takeId || "",
       hash: clip.hash || "",
+      expiresAt: clip.expiresAt || 0,
     };
     record.displayedEtag = record.displayedClip.etag;
     if (record.displayedClip.etag) {
@@ -518,7 +531,9 @@ export function createPronunciationController(options = {}) {
       etag: record.displayedClip.etag,
       takeId: record.displayedClip.takeId,
       hash: record.displayedClip.hash,
+      expiresAt: record.displayedClip.expiresAt,
     };
+    syncExpiryTimer(record);
     if (notifyChange && isCardActive(record.cardId)) {
       notify();
     }
@@ -539,10 +554,74 @@ export function createPronunciationController(options = {}) {
     if (clearLastKnownGood) {
       record.lastKnownGoodClip = null;
     }
+    syncExpiryTimer(record);
     if (notifyChange && hadClip && isCardActive(record.cardId)) {
       notify();
     }
     return hadClip;
+  }
+
+  // Absolute client-clock deadline for a clip, from the server's remaining lifetime.
+  function expiresAtFrom(expiresIn) {
+    const seconds =
+      typeof expiresIn === "number" && Number.isFinite(expiresIn) && expiresIn >= 0
+        ? expiresIn
+        : RECORDING_TTL_SECONDS;
+    return now() + seconds * 1000;
+  }
+
+  function earliestExpiry(record) {
+    let at = 0;
+    for (const clip of [record.displayedClip, record.lastKnownGoodClip]) {
+      if (clip?.expiresAt && (!at || clip.expiresAt < at)) at = clip.expiresAt;
+    }
+    return at;
+  }
+
+  // Foreground timer for the earliest clip deadline. Timers can be throttled or paused
+  // (background tab, sleep), so getState/pageshow/visibility/navigation re-check too.
+  function syncExpiryTimer(record) {
+    if (record.expiryTimer !== null) {
+      cancelTimer(record.expiryTimer);
+      record.expiryTimer = null;
+    }
+    const at = earliestExpiry(record);
+    if (!at) return;
+    record.expiryTimer = scheduleTimer(() => {
+      record.expiryTimer = null;
+      if (expireClipsIfDue(record)) {
+        if (isCardActive(record.cardId)) {
+          notify();
+          void restoreRecording(record.cardId, { reason: "reconcile" });
+        }
+      } else {
+        syncExpiryTimer(record);
+      }
+    }, Math.max(0, at - now()));
+  }
+
+  // Drops clips the server has already expired so their blob URL never stays playable.
+  function expireClipsIfDue(record) {
+    const t = now();
+    const lkg = record.lastKnownGoodClip;
+    if (lkg?.expiresAt && t >= lkg.expiresAt) {
+      record.lastKnownGoodClip = null;
+    }
+    const clip = record.displayedClip;
+    if (!clip?.expiresAt || t < clip.expiresAt) {
+      return false;
+    }
+    forgetSlotEtag(record, clip.etag);
+    clearDisplayedClip(record, { clearLastKnownGood: true, notifyChange: false });
+    if (isCardActive(record.cardId)) {
+      invalidateRecordedCompare({ notifyChange: false });
+    }
+    if (record.activeUploads.size === 0 && record.activeDeletes.size === 0) {
+      record.recordingStatus =
+        sharedStore.getPendingWithdrawn(record.cardId).length > 0 ? "cleanup_pending" : "none";
+      record.recordingError = EXPIRED_RECORDING_MESSAGE;
+    }
+    return true;
   }
 
   // An ETag naming a take that is now known to be deleted or withdrawn no longer
@@ -590,7 +669,8 @@ export function createPronunciationController(options = {}) {
   function handleSharedStoreChange() {
     if (!activeCard || demoMode) return;
     const record = getOrCreateRecord(activeCard.cardId);
-    if (reconcileSharedTombstones(record)) {
+    const expired = expireClipsIfDue(record);
+    if (reconcileSharedTombstones(record) || expired) {
       notify();
       void restoreRecording(activeCard.cardId, { reason: "reconcile" });
     }
@@ -819,12 +899,14 @@ export function createPronunciationController(options = {}) {
         etag: res.etag || "",
         takeId: res.takeId || "",
         hash,
+        expiresAt: expiresAtFrom(res.expiresIn),
       };
 
       if (record.activeUploads.size > 0 && reason !== "conflict") {
         // Replacement upload is in flight: preserve A in lastKnownGoodClip so if upload fails with 503,
         // A is restored instead of landing in "none".
         record.lastKnownGoodClip = clipPayload;
+        syncExpiryTimer(record);
         if (clipPayload.etag && !record.displayedClip) {
           record.slotEtag = clipPayload.etag;
         }
@@ -852,10 +934,15 @@ export function createPronunciationController(options = {}) {
     if (record.mutationSeq !== startMutationSeq) {
       return { status: res.status, stale: true };
     }
-    if (record.activeUploads.size === 0 && record.activeDeletes.size === 0 && !record.displayedClip) {
-      record.recordingStatus = "error";
-      record.recordingError = res.error || "No se pudo cargar la grabación guardada.";
-      if (isCardActive(cardId)) notify();
+    if (record.activeUploads.size === 0 && record.activeDeletes.size === 0) {
+      if (!record.displayedClip) {
+        record.recordingStatus = "error";
+        record.recordingError = res.error || "No se pudo cargar la grabación guardada.";
+        if (isCardActive(cardId)) notify();
+      } else if (record.recordingStatus === "deleting" || record.recordingStatus === "loading") {
+        record.recordingStatus = "saved";
+        if (isCardActive(cardId)) notify();
+      }
     }
     return { status: res.status, error: res.error };
   }
@@ -994,6 +1081,7 @@ export function createPronunciationController(options = {}) {
           etag: finalEtag,
           takeId: finalTakeId,
           hash,
+          expiresAt: expiresAtFrom(res.expiresIn ?? res.data?.expires_in_seconds),
         },
         { notifyChange: false }
       );
@@ -1041,6 +1129,8 @@ export function createPronunciationController(options = {}) {
 
     // Case 4: Other upload failure (503, 409, 413, 415, 0, etc.)
     record.activeUploads.delete(uploadId);
+    // Never resurrect a previously known take the server has already expired.
+    expireClipsIfDue(record);
     record.recordingError = res.error || "No se pudo guardar la grabación.";
     if (record.displayedClip) {
       record.recordingStatus = "saved";
@@ -1088,6 +1178,7 @@ export function createPronunciationController(options = {}) {
     }
 
     const record = getOrCreateRecord(cardId);
+    expireClipsIfDue(record);
     const pending = sharedStore.getPendingWithdrawn(cardId);
     notify();
 
@@ -1118,6 +1209,56 @@ export function createPronunciationController(options = {}) {
     notify();
   }
 
+  function withdrawRecordUploads(record) {
+    record.hashEpoch += 1;
+    record.mutationSeq += 1;
+
+    for (const uploadCtx of record.activeUploads.values()) {
+      uploadCtx.withdrawn = true;
+      if (uploadCtx.phase === "hashing") {
+        sharedStore.markWithdrawnCleaned(record.cardId, uploadCtx.takeId);
+        continue;
+      }
+      sharedStore.markWithdrawn(record.cardId, {
+        takeId: uploadCtx.takeId,
+        hash: uploadCtx.hash,
+      });
+      try {
+        uploadCtx.controller.abort();
+      } catch {
+        // Ignore abort errors
+      }
+      // Immediate targeted cancellation DELETE (registers server tombstone & deletes if committed)
+      void (async () => {
+        const delRes = await apiClient.deletePronunciationRecording(record.cardId, {
+          takeId: uploadCtx.takeId,
+        });
+        if (delRes.ok && delRes.status === 204) {
+          sharedStore.markWithdrawnCleaned(record.cardId, uploadCtx.takeId);
+          if (isCardActive(record.cardId)) {
+            invalidateRecordedCompare({ notifyChange: false });
+          }
+          if (record.displayedClip && record.displayedClip.takeId === uploadCtx.takeId) {
+            forgetSlotEtag(record, record.displayedClip.etag);
+            clearDisplayedClip(record, { clearLastKnownGood: true, notifyChange: false });
+          }
+          if (isCardActive(record.cardId)) {
+            notify();
+            void restoreRecording(record.cardId, { reason: "cleanup_reconcile" });
+          }
+        } else if (delRes.status === 404) {
+          sharedStore.markWithdrawnCleaned(record.cardId, uploadCtx.takeId);
+          if (isCardActive(record.cardId)) {
+            invalidateRecordedCompare({ notifyChange: false });
+            notify();
+          }
+        } else {
+          scheduleCleanupRetry(record);
+        }
+      })();
+    }
+  }
+
   function setConsent(granted) {
     const next = Boolean(granted);
     if (consentGranted === next) return;
@@ -1133,57 +1274,11 @@ export function createPronunciationController(options = {}) {
         teardownCapture({ nextState: "idle", error: "" });
       }
 
-      if (!demoMode && activeCard) {
-        const record = getOrCreateRecord(activeCard.cardId);
-        record.hashEpoch += 1;
-        record.mutationSeq += 1;
-
-        for (const uploadCtx of record.activeUploads.values()) {
-          uploadCtx.withdrawn = true;
-          if (uploadCtx.phase === "hashing") {
-            sharedStore.markWithdrawnCleaned(record.cardId, uploadCtx.takeId);
-          } else {
-            sharedStore.markWithdrawn(record.cardId, {
-              takeId: uploadCtx.takeId,
-              hash: uploadCtx.hash,
-            });
-            try {
-              uploadCtx.controller.abort();
-            } catch {
-              // Ignore abort errors
-            }
-            // Immediate targeted cancellation DELETE (registers server tombstone & deletes if committed)
-            void (async () => {
-              const delRes = await apiClient.deletePronunciationRecording(record.cardId, {
-                takeId: uploadCtx.takeId,
-              });
-              if (delRes.ok && delRes.status === 204) {
-                sharedStore.markWithdrawnCleaned(record.cardId, uploadCtx.takeId);
-                if (isCardActive(record.cardId)) {
-                  invalidateRecordedCompare({ notifyChange: false });
-                }
-                if (
-                  record.displayedClip &&
-                  record.displayedClip.takeId === uploadCtx.takeId
-                ) {
-                  clearDisplayedClip(record, { clearLastKnownGood: true, notifyChange: false });
-                }
-                if (isCardActive(record.cardId)) {
-                  notify();
-                  void restoreRecording(record.cardId, { reason: "cleanup_reconcile" });
-                }
-              } else if (delRes.status === 404) {
-                sharedStore.markWithdrawnCleaned(record.cardId, uploadCtx.takeId);
-                if (isCardActive(record.cardId)) {
-                  invalidateRecordedCompare({ notifyChange: false });
-                  notify();
-                }
-              } else {
-                scheduleCleanupRetry(record);
-              }
-            })();
-          }
-        }
+      // Consent is global: withdraw every real card's in-flight take, not only the open
+      // card's, and regardless of Demo mode (an upload started before navigating or
+      // switching to Demo must still be cancelled and cleaned up).
+      for (const record of realCardRecords.values()) {
+        withdrawRecordUploads(record);
       }
     }
 
@@ -1559,8 +1654,25 @@ export function createPronunciationController(options = {}) {
     }
 
     if (res.status === 412) {
-      // Server state already moved on (another tab saved C or deleted A): reconcile!
-      record.recordingError = "";
+      // The server no longer holds the take this tab targeted (another tab saved C or
+      // deleted A). That take is stale: drop it and its ETag, leave the deleting phase,
+      // and refresh. If the refresh fails, restoreRecording lands in "error" with Retry.
+      if (record.displayedEtag === targetEtag || !record.displayedClip) {
+        clearDisplayedClip(record, { clearLastKnownGood: true, notifyChange: false });
+      }
+      forgetSlotEtag(record, targetEtag);
+      if (isCardActive(cardId)) {
+        invalidateRecordedCompare({ notifyChange: false });
+      }
+      if (record.activeDeletes.size === 0) {
+        if (record.displayedClip) {
+          record.recordingStatus = "saved";
+        } else {
+          record.recordingStatus = record.activeUploads.size > 0 ? "uploading" : "loading";
+        }
+      }
+      record.recordingError =
+        "La grabación cambió en otra pestaña antes de eliminarla. Revisa la toma actual.";
       if (isCardActive(cardId)) notify();
       void restoreRecording(cardId, { reason: "reconcile" });
       return;
@@ -1570,6 +1682,13 @@ export function createPronunciationController(options = {}) {
     // reconcile against server so UI never stays on stale take A when server holds B!
     record.recordingError = res.error || "No se pudo eliminar la grabación.";
     if (deleteCtx.overlappedUpload || record.lastUploadCompletedSeq > deleteCtx.startedSeq) {
+      if (record.activeDeletes.size === 0) {
+        if (record.displayedClip) {
+          record.recordingStatus = "saved";
+        } else {
+          record.recordingStatus = record.activeUploads.size > 0 ? "uploading" : "error";
+        }
+      }
       if (isCardActive(cardId)) notify();
       void restoreRecording(cardId, { reason: "reconcile" });
       return;
@@ -1591,6 +1710,9 @@ export function createPronunciationController(options = {}) {
   function handlePageShow() {
     if (!activeCard || demoMode) return;
     const cardId = activeCard.cardId;
+    if (expireClipsIfDue(getOrCreateRecord(cardId))) {
+      notify();
+    }
     if (sharedStore.getPendingWithdrawn(cardId).length > 0) {
       void runWithdrawnCleanup(cardId);
     }
@@ -1726,6 +1848,7 @@ export function createPronunciationController(options = {}) {
     }
 
     const record = getOrCreateRecord(activeCard.cardId);
+    expireClipsIfDue(record);
     reconcileSharedTombstones(record);
     const hasPendingCleanup = sharedStore.getPendingWithdrawn(activeCard.cardId).length > 0;
     return {
@@ -1770,6 +1893,10 @@ export function createPronunciationController(options = {}) {
     for (const rec of realCardRecords.values()) {
       clearCleanupTimer(rec);
       clearDisplayedClip(rec, { clearLastKnownGood: true, notifyChange: false });
+      if (rec.expiryTimer !== null) {
+        cancelTimer(rec.expiryTimer);
+        rec.expiryTimer = null;
+      }
       for (const u of rec.activeUploads.values()) {
         try {
           u.controller.abort();

@@ -282,7 +282,7 @@ def test_recording_etag_preconditions_and_take_id_withdrawal(client):
     empty = client.get(recording)
     assert empty.status_code == 404
     empty_etag = empty.headers["etag"]
-    assert empty_etag.endswith(':none"')
+    assert empty_etag.endswith('#empty"')
 
     # First upload succeeds with If-Match matching empty-slot ETag.
     take_a = client.post(
@@ -378,3 +378,71 @@ def test_recording_store_atomic_replacement_at_capacity(monkeypatch):
         assert store.get((3, "r3")) == ("audio/webm", b"c3")
     finally:
         store.clear()
+
+
+def test_take_id_none_never_shares_the_empty_slot_etag(client):
+    deck = client.post("/decks", json={"name": "Practice"}).json()
+    card = client.post(
+        "/cards",
+        json={"deck_id": deck["id"], "front": "Repeat", "back": "Deploy the service"},
+    ).json()
+    recording = f"/study/{card['id']}/pronunciation/recording"
+
+    # Tab 1 observes the empty slot.
+    empty_etag = client.get(recording).headers["etag"]
+
+    # Tab 2 saves a take whose accepted id is literally "none".
+    saved = client.post(
+        recording,
+        content=b"unseen-take",
+        headers={**HEADERS, "X-Pronunciation-Take-Id": "none", "If-None-Match": "*"},
+    )
+    assert saved.status_code == 201
+    assert saved.headers["etag"] != empty_etag
+
+    # Tab 1's stale empty-slot precondition must not erase the take it never saw.
+    stale_delete = client.delete(recording, headers={"If-Match": empty_etag})
+    assert stale_delete.status_code == 412
+    assert stale_delete.headers["etag"] == saved.headers["etag"]
+    stale_post = client.post(
+        recording,
+        content=b"tab-1",
+        headers={**HEADERS, "X-Pronunciation-Take-Id": "tab-1", "If-Match": empty_etag},
+    )
+    assert stale_post.status_code == 412
+    kept = client.get(recording)
+    assert kept.status_code == 200
+    assert kept.content == b"unseen-take"
+    assert kept.headers["x-pronunciation-take-id"] == "none"
+
+
+def test_recording_responses_carry_authoritative_expiry(client, monkeypatch):
+    import app.pronunciation as pron
+
+    clock = [1000.0]
+    monkeypatch.setattr(pron.time, "monotonic", lambda: clock[0])
+    deck = client.post("/decks", json={"name": "Practice"}).json()
+    card = client.post(
+        "/cards",
+        json={"deck_id": deck["id"], "front": "Repeat", "back": "Deploy the service"},
+    ).json()
+    recording = f"/study/{card['id']}/pronunciation/recording"
+
+    saved = client.post(
+        recording, content=b"clip", headers={**HEADERS, "X-Pronunciation-Take-Id": "take-a"}
+    )
+    assert saved.status_code == 201
+    assert saved.headers["x-pronunciation-expires-in"] == str(pron.TTL)
+    assert saved.json()["expires_in_seconds"] == pron.TTL
+
+    clock[0] += 3000.5
+    fetched = client.get(recording)
+    assert fetched.status_code == 200
+    assert fetched.headers["x-pronunciation-expires-in"] == str(pron.TTL - 3001)
+    not_modified = client.get(recording, headers={"If-None-Match": fetched.headers["etag"]})
+    assert not_modified.status_code == 304
+    assert not_modified.headers["x-pronunciation-expires-in"] == str(pron.TTL - 3001)
+
+    # Past the TTL the clip is gone even if the background expiry timer has not run yet.
+    clock[0] += 600
+    assert client.get(recording).status_code == 404

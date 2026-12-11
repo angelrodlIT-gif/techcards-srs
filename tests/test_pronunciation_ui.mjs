@@ -1278,3 +1278,349 @@ test("#164: a cleanup ETag for another tab's take never authorizes a user Delete
   assert.equal(deleteCalls.length, 1, "no user DELETE was sent for take C");
   assert.ok(!deleteCalls.some((c) => c?.ifMatch === '"r2:take-C"'));
 });
+
+// Minimal in-memory model of the server recording slot per card, including the
+// take-id withdrawal tombstones that make a later POST for a withdrawn take fail.
+function makeFakeServer() {
+  const clips = new Map();
+  const withdrawn = new Set();
+  const calls = { deletes: [], posts: [] };
+  return {
+    clips,
+    calls,
+    api(postGate = null) {
+      return {
+        async getPronunciationRecording(cardId) {
+          const clip = clips.get(String(cardId));
+          if (!clip) return { ok: false, status: 404, blob: null, etag: '"r0#empty"', takeId: "" };
+          return { ok: true, status: 200, blob: clip.blob, etag: clip.etag, takeId: clip.takeId, expiresIn: 3600 };
+        },
+        async uploadPronunciationRecording(cardId, blob, { takeId }) {
+          calls.posts.push({ cardId: String(cardId), takeId });
+          if (postGate) await postGate.promise;
+          if (withdrawn.has(`${cardId}/${takeId}`)) {
+            return { ok: false, status: 409, etag: "", takeId, error: "withdrawn" };
+          }
+          const etag = `"r0:${takeId}"`;
+          clips.set(String(cardId), { blob, etag, takeId });
+          return { ok: true, status: 201, etag, takeId, expiresIn: 3600 };
+        },
+        async deletePronunciationRecording(cardId, opts = {}) {
+          calls.deletes.push({ cardId: String(cardId), ...opts });
+          const clip = clips.get(String(cardId));
+          if (opts.takeId) {
+            withdrawn.add(`${cardId}/${opts.takeId}`);
+            const deleted = Boolean(clip && clip.takeId === opts.takeId);
+            if (deleted) clips.delete(String(cardId));
+            return { ok: true, status: 204, etag: deleted ? '"r1#empty"' : clip?.etag || '"r0#empty"', clipDeleted: deleted };
+          }
+          clips.delete(String(cardId));
+          return { ok: true, status: 204, etag: '"r1#empty"', clipDeleted: Boolean(clip) };
+        },
+        comparePronunciation: async () => ({ ok: true, status: 200, data: {} }),
+      };
+    },
+  };
+}
+
+const OTHER_CARD = { ...SAMPLE_CARD, card_id: "43", back: "Rotate the credentials" };
+
+for (const leaveBy of ["navigating to card B", "switching to Demo mode"]) {
+  test(`#165 Sol R1 finding 1: withdrawing consent after ${leaveBy} cancels card A's in-flight upload`, async () => {
+    const server = makeFakeServer();
+    const postGate = deferred();
+    const { FakeMediaRecorder } = makeFakeRecorderClass({ autoStop: true, dataText: "take-A" });
+    const urls = makeUrlTracker();
+    const ctrl = createPronunciationController({
+      apiClient: server.api(postGate),
+      storage: makeMemoryStorage(),
+      getUserMedia: async () => makeFakeStream(),
+      MediaRecorderCtor: FakeMediaRecorder,
+      createTakeId: () => "take-A",
+      ...urls,
+    });
+    ctrl.setConsent(true);
+    ctrl.openCard(SAMPLE_CARD);
+    await flushMicrotasks(10);
+    await ctrl.startRecording();
+    ctrl.stopRecording();
+    await flushMicrotasks(10);
+    assert.equal(server.calls.posts.length, 1, "POST A is in flight, not yet committed");
+
+    if (leaveBy === "navigating to card B") {
+      ctrl.openCard(OTHER_CARD);
+    } else {
+      ctrl.setDemoMode(true);
+    }
+    await flushMicrotasks(10);
+    ctrl.setConsent(false);
+    await flushMicrotasks(10);
+    assert.deepEqual(
+      server.calls.deletes.filter((d) => d.cardId === "42").map((d) => d.takeId),
+      ["take-A"],
+      "targeted cancellation DELETE for card A's take"
+    );
+
+    postGate.resolve();
+    await flushMicrotasks(20);
+    assert.equal(server.clips.has("42"), false, "take A never committed on the server");
+    assert.equal(ctrl._getRecord("42").displayedClip, null, "take A never became playable");
+    assert.equal(urls.created.length, 0, "no blob URL was ever created for take A");
+
+    if (leaveBy === "switching to Demo mode") ctrl.setDemoMode(false);
+    ctrl.openCard(SAMPLE_CARD);
+    await flushMicrotasks(20);
+    const s = ctrl.getState();
+    assert.equal(s.hasRecording, false);
+    assert.equal(s.recordingUrl, "");
+    assert.equal(s.recordingStatus, "none");
+    assert.equal(s.hasPendingCleanup, false);
+  });
+}
+
+test("#165 Sol R1 finding 1: a withdrawn upload that commits anyway on card A is cleaned up from card B", async () => {
+  const server = makeFakeServer();
+  const postGate = deferred();
+  const { FakeMediaRecorder } = makeFakeRecorderClass({ autoStop: true, dataText: "take-A" });
+  const apiClient = server.api(postGate);
+  // The cancellation DELETE fails transiently, so the POST still commits.
+  let failCancel = true;
+  const realDelete = apiClient.deletePronunciationRecording;
+  apiClient.deletePronunciationRecording = async (cardId, opts) => {
+    if (failCancel) {
+      failCancel = false;
+      server.calls.deletes.push({ cardId: String(cardId), ...opts, failed: true });
+      return { ok: false, status: 503, etag: "", clipDeleted: false, error: "503" };
+    }
+    return realDelete(cardId, opts);
+  };
+  const timers = makeTimerHarness();
+  const ctrl = createPronunciationController({
+    apiClient,
+    storage: makeMemoryStorage(),
+    getUserMedia: async () => makeFakeStream(),
+    MediaRecorderCtor: FakeMediaRecorder,
+    createTakeId: () => "take-A",
+    scheduleTimer: timers.scheduleTimer,
+    cancelTimer: timers.cancelTimer,
+    ...makeUrlTracker(),
+  });
+  ctrl.setConsent(true);
+  ctrl.openCard(SAMPLE_CARD);
+  await flushMicrotasks(10);
+  await ctrl.startRecording();
+  ctrl.stopRecording();
+  await flushMicrotasks(10);
+  ctrl.openCard(OTHER_CARD);
+  await flushMicrotasks(10);
+  ctrl.setConsent(false);
+  postGate.resolve();
+  await flushMicrotasks(20);
+  // POST committed (the server never saw the tombstone), then cleanup removed it.
+  assert.equal(server.clips.has("42"), false, "committed withdrawn take A was deleted");
+  assert.equal(ctrl._getRecord("42").displayedClip, null);
+  assert.equal(ctrl._sharedStore.getPendingWithdrawn("42").length, 0);
+});
+
+test("#165 Sol R1 finding 2: a saved clip is dropped from the browser at the server's expiry", async () => {
+  const server = makeFakeServer();
+  const { FakeMediaRecorder } = makeFakeRecorderClass({ autoStop: true, dataText: "take-A" });
+  const urls = makeUrlTracker();
+  const timers = makeTimerHarness();
+  let clock = 1_000_000;
+  const apiClient = server.api();
+  let getCalls = 0;
+  const realGet = apiClient.getPronunciationRecording;
+  apiClient.getPronunciationRecording = async (cardId) => {
+    getCalls += 1;
+    return realGet(cardId);
+  };
+  const ctrl = createPronunciationController({
+    apiClient,
+    storage: makeMemoryStorage(),
+    getUserMedia: async () => makeFakeStream(),
+    MediaRecorderCtor: FakeMediaRecorder,
+    createTakeId: () => "take-A",
+    scheduleTimer: timers.scheduleTimer,
+    cancelTimer: timers.cancelTimer,
+    now: () => clock,
+    ...urls,
+  });
+  ctrl.setConsent(true);
+  ctrl.openCard(SAMPLE_CARD);
+  await flushMicrotasks(10);
+  await ctrl.startRecording();
+  ctrl.stopRecording();
+  await flushMicrotasks(10);
+  assert.equal(ctrl.getState().hasRecording, true);
+  const urlA = ctrl.getState().recordingUrl;
+  const expiryTimers = Array.from(timers.active.values()).filter((t) => t.ms === 3600 * 1000);
+  assert.equal(expiryTimers.length, 1, "foreground expiry timer armed from server expiresIn");
+
+  // The server expires the clip; the foreground timer fires.
+  clock += 3600 * 1000;
+  server.clips.delete("42");
+  const getsBefore = getCalls;
+  timers.runAll();
+  const s = ctrl.getState();
+  assert.equal(s.hasRecording, false);
+  assert.equal(s.recordingUrl, "");
+  assert.ok(urls.revoked.includes(urlA), "expired blob URL revoked");
+  assert.equal(s.canDeleteRecording, false, "expired take's ETag no longer authorizes Delete");
+  assert.match(s.recordingError, /expiró/);
+  await flushMicrotasks(10);
+  assert.equal(getCalls, getsBefore + 1, "expiry refreshes against the server");
+  assert.equal(ctrl.getState().recordingStatus, "none");
+  assert.equal(ctrl.getState().canDeleteRecording, true, "empty-slot ETag observed by refresh");
+});
+
+test("#165 Sol R1 finding 2: expiry is enforced on wake, pageshow, and navigation when timers never ran", async () => {
+  for (const wake of ["getState", "pageshow", "navigation", "storage", "failed-upload"]) {
+    const urls = makeUrlTracker();
+    const timers = makeTimerHarness();
+    let clock = 5_000_000;
+    const pendingGet = deferred();
+    let getCalls = 0;
+    const apiClient = {
+      getPronunciationRecording: () => {
+        getCalls += 1;
+        if (getCalls === 1) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            blob: new Blob(["clip-A"], { type: "audio/webm" }),
+            etag: '"r0:take-A"',
+            takeId: "take-A",
+            expiresIn: 10,
+          });
+        }
+        return pendingGet.promise;
+      },
+      uploadPronunciationRecording: async () => ({ ok: false, status: 503, etag: "", takeId: "", error: "503" }),
+      deletePronunciationRecording: async () => ({ ok: true, status: 204, etag: '"r1#empty"', clipDeleted: true }),
+      comparePronunciation: async () => ({ ok: true, status: 200, data: {} }),
+    };
+    const { FakeMediaRecorder } = makeFakeRecorderClass({ autoStop: true, dataText: "take-B" });
+    const ctrl = createPronunciationController({
+      apiClient,
+      storage: makeMemoryStorage(),
+      getUserMedia: async () => makeFakeStream(),
+      MediaRecorderCtor: FakeMediaRecorder,
+      scheduleTimer: timers.scheduleTimer,
+      cancelTimer: timers.cancelTimer,
+      now: () => clock,
+      ...urls,
+    });
+    ctrl.setConsent(true);
+    ctrl.openCard(SAMPLE_CARD);
+    await flushMicrotasks(10);
+    const urlA = ctrl.getState().recordingUrl;
+    assert.ok(urlA, `${wake}: clip A playable before expiry`);
+
+    // Device slept: the 10 s timer never fired, but the deadline has passed.
+    clock += 11_000;
+    const snapshots = [];
+    ctrl.subscribe((snap) => snapshots.push(snap));
+    if (wake === "getState") {
+      // nothing else: the next render reads state
+    } else if (wake === "pageshow") {
+      ctrl.handlePageShow();
+      assert.equal(snapshots[0]?.hasRecording, false, "pageshow notifies before its refresh resolves");
+    } else if (wake === "navigation") {
+      ctrl.openCard(OTHER_CARD);
+      ctrl.openCard(SAMPLE_CARD);
+    } else if (wake === "storage") {
+      ctrl.handleSharedStoreChange();
+      assert.equal(snapshots[0]?.hasRecording, false);
+    } else {
+      // A replacement upload fails with 503: expired A must not be restored.
+      await ctrl.startRecording();
+      ctrl.stopRecording();
+      await flushMicrotasks(10);
+    }
+    const s = ctrl.getState();
+    assert.equal(s.hasRecording, false, `${wake}: expired clip not playable`);
+    assert.equal(s.recordingUrl, "", `${wake}: no blob URL`);
+    assert.ok(urls.revoked.includes(urlA), `${wake}: blob URL revoked`);
+    assert.equal(ctrl._getRecord("42").lastKnownGoodClip, null, `${wake}: no resurrectable copy`);
+    ctrl.destroy();
+  }
+});
+
+test("#165 Sol R1 finding 3: Delete 412 followed by a failed refresh leaves a usable retry state", async () => {
+  let getCalls = 0;
+  const deleteCalls = [];
+  const apiClient = {
+    getPronunciationRecording: async () => {
+      getCalls += 1;
+      if (getCalls === 1) {
+        return { ok: true, status: 200, blob: new Blob(["A"], { type: "audio/webm" }), etag: '"r0:take-A"', takeId: "take-A", expiresIn: 3600 };
+      }
+      if (getCalls === 2) {
+        return { ok: false, status: 503, blob: null, etag: "", takeId: "", error: "Servicio no disponible (503)" };
+      }
+      return { ok: true, status: 200, blob: new Blob(["C"], { type: "audio/webm" }), etag: '"r0:take-C"', takeId: "take-C", expiresIn: 3600 };
+    },
+    uploadPronunciationRecording: async () => ({ ok: true, status: 201, etag: '"r0:x"', takeId: "x" }),
+    deletePronunciationRecording: async (cardId, opts) => {
+      deleteCalls.push(opts);
+      if (deleteCalls.length === 1) {
+        return { ok: false, status: 412, etag: '"r0:take-C"', clipDeleted: false, error: "412" };
+      }
+      return { ok: true, status: 204, etag: '"r1#empty"', clipDeleted: true };
+    },
+    comparePronunciation: async () => ({ ok: true, status: 200, data: {} }),
+  };
+  const urls = makeUrlTracker();
+  const ctrl = createPronunciationController({ apiClient, storage: makeMemoryStorage(), ...urls });
+  ctrl.setConsent(true);
+  ctrl.openCard(SAMPLE_CARD);
+  await flushMicrotasks(10);
+  const urlA = ctrl.getState().recordingUrl;
+  assert.ok(urlA);
+
+  await ctrl.deleteRecording();
+  await flushMicrotasks(10);
+  assert.equal(deleteCalls[0].ifMatch, '"r0:take-A"');
+  let s = ctrl.getState();
+  assert.notEqual(s.recordingStatus, "deleting", "deleting phase ended");
+  assert.equal(s.recordingStatus, "error", "error state shows the Retry action");
+  assert.ok(s.recordingError, "error message is visible");
+  assert.equal(s.hasRecording, false, "stale take A is no longer shown");
+  assert.equal(s.recordingUrl, "");
+  assert.ok(urls.revoked.includes(urlA));
+  assert.equal(s.canDeleteRecording, false, "the rejected ETag cannot be reused");
+
+  ctrl.retryRecordingLoad();
+  await flushMicrotasks(10);
+  s = ctrl.getState();
+  assert.equal(s.recordingStatus, "saved");
+  assert.equal(s.recordingTakeId, "take-C");
+  assert.equal(s.canDeleteRecording, true);
+  await ctrl.deleteRecording();
+  await flushMicrotasks(10);
+  assert.equal(deleteCalls[1].ifMatch, '"r0:take-C"', "Delete now targets the observed take C");
+  assert.equal(ctrl.getState().recordingStatus, "none");
+});
+
+test("#165 Sol R1 finding 2: real api reads X-Pronunciation-Expires-In on GET and POST", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (_url, init) =>
+      init.method === "GET"
+        ? new Response(new Blob(["A"], { type: "audio/webm" }), {
+            status: 200,
+            headers: { etag: '"r0:take-A"', "x-pronunciation-take-id": "take-A", "x-pronunciation-expires-in": "42" },
+          })
+        : new Response(JSON.stringify({ etag: '"r0:take-B"', take_id: "take-B", expires_in_seconds: 3600 }), {
+            status: 201,
+            headers: { etag: '"r0:take-B"', "x-pronunciation-take-id": "take-B", "x-pronunciation-expires-in": "3599" },
+          });
+    const got = await api.getPronunciationRecording("42");
+    assert.equal(got.expiresIn, 42);
+    const posted = await api.uploadPronunciationRecording("42", new Blob(["B"], { type: "audio/webm" }), { takeId: "take-B" });
+    assert.equal(posted.expiresIn, 3599);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
