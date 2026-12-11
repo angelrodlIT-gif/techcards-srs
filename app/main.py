@@ -11,7 +11,7 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, contains_eager, joinedload, selectinload
 from starlette.concurrency import run_in_threadpool
@@ -46,7 +46,17 @@ from app.models import Card, Deck, ErrorLog, GeneratedApproval, Review, Source
 from app.personal_data import delete_rows
 from app.personal_data import router as personal_data_router
 from app.progress import ProgressSummary, summarize_progress
-from app.pronunciation import MAX_BYTES, MEDIA_TYPES, TTL, comparison, recordings, require_loopback
+from app.pronunciation import (
+    MAX_BYTES,
+    MEDIA_TYPES,
+    TTL,
+    comparison,
+    etag_headers,
+    etag_matches,
+    parse_if_match,
+    recordings,
+    require_loopback,
+)
 from app.remediation import STAR_PREFIX, build_remediation_draft
 from app.review_body import BoundedReviewRoute
 from app.schemas import (
@@ -569,15 +579,34 @@ def pronunciation_audio(
     status_code=201,
 )
 async def upload_pronunciation_recording(
-    card_id: int, db: DB, request: Request, recording_consent: Annotated[Literal["true"], Header()]
+    card_id: int,
+    db: DB,
+    request: Request,
+    response: Response,
+    recording_consent: Annotated[Literal["true"], Header()],
+    if_match: Annotated[str | None, Header()] = None,
 ):
+    parsed_if_match = parse_if_match(if_match)
+
     def snapshot():
         try:
-            return recording_key(pronunciation_card(db, card_id, request))
+            card = pronunciation_card(db, card_id, request)
+            key = recording_key(card)
+            ref = (card.id, card.deck_id, card.kind, card.back)
+            has_clip = recordings.get(key) is not None
+            return ref, key[1], has_clip
         finally:
             db.rollback()
 
-    initial = await run_in_threadpool(snapshot)
+    initial_ref, initial_rev, initial_has_clip = await run_in_threadpool(snapshot)
+    if parsed_if_match is not None and not etag_matches(
+        parsed_if_match, initial_rev, has_clip=initial_has_clip
+    ):
+        raise HTTPException(
+            412,
+            "Recording revision changed; reload before uploading",
+            headers=etag_headers(initial_rev),
+        )
     media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if media_type not in MEDIA_TYPES:
         raise HTTPException(415, "Unsupported recording media type")
@@ -588,51 +617,115 @@ async def upload_pronunciation_recording(
         audio.extend(chunk)
     if not audio:
         raise HTTPException(422, "Recording audio must not be empty")
-    if await run_in_threadpool(snapshot) != initial:
+    current_ref, current_rev, current_has_clip = await run_in_threadpool(snapshot)
+    if current_ref != initial_ref:
         raise HTTPException(409, "Card changed during recording upload; retry recording")
+    if parsed_if_match is not None and not etag_matches(
+        parsed_if_match, current_rev, has_clip=current_has_clip
+    ):
+        raise HTTPException(
+            412,
+            "Recording revision changed; reload before uploading",
+            headers=etag_headers(current_rev),
+        )
 
-    def store_if_current() -> None:
+    def store_if_current() -> str:
+        new_rev = uuid4().hex
+        old_rev: str | None = None
+        stored = False
         try:
-            # Lock the matching revision through the cache write on both PostgreSQL and SQLite.
-            result = db.execute(
-                update(Card)
-                .where(Card.id == initial[0], Card.pronunciation_revision == initial[1])
-                .values(pronunciation_revision=Card.pronunciation_revision)
-            )
-            if result.rowcount != 1:
+            lock_sqlite_write(db)
+            card = db.scalar(select(Card).where(Card.id == card_id).with_for_update())
+            if card is None or (card.id, card.deck_id, card.kind, card.back) != initial_ref:
                 raise HTTPException(409, "Card changed during recording upload; retry recording")
-            recordings.put(initial, media_type, bytes(audio))
-        finally:
+            old_rev = card.pronunciation_revision
+            has_clip = recordings.get((card.id, old_rev)) is not None
+            if parsed_if_match is not None and not etag_matches(
+                parsed_if_match, old_rev, has_clip=has_clip
+            ):
+                raise HTTPException(
+                    412,
+                    "Recording revision changed; reload before uploading",
+                    headers=etag_headers(old_rev),
+                )
+            card.pronunciation_revision = new_rev
+            recordings.put((card.id, new_rev), media_type, bytes(audio))
+            stored = True
+            db.commit()
+        except Exception:
             db.rollback()
+            if stored:
+                recordings.delete((card_id, new_rev))
+            raise
+        if old_rev != new_rev:
+            recordings.delete((card_id, old_rev))
+        return new_rev
 
-    await run_in_threadpool(store_if_current)
+    new_rev = await run_in_threadpool(store_if_current)
+    for header_name, header_value in etag_headers(new_rev).items():
+        response.headers[header_name] = header_value
     return PronunciationRecordingOut(
         card_id=card_id, media_type=media_type, size_bytes=len(audio), expires_in_seconds=TTL
     )
 
 
 @app.get("/study/{card_id}/pronunciation/recording", response_class=Response)
-def get_pronunciation_recording(card_id: int, db: DB, request: Request):
-    clip = recordings.get(recording_key(pronunciation_card(db, card_id, request)))
+def get_pronunciation_recording(
+    card_id: int,
+    db: DB,
+    request: Request,
+    if_match: Annotated[str | None, Header()] = None,
+):
+    parsed_if_match = parse_if_match(if_match)
+    card = pronunciation_card(db, card_id, request)
+    key = recording_key(card)
+    clip = recordings.get(key)
+    headers = etag_headers(card.pronunciation_revision)
+    if parsed_if_match is not None and not etag_matches(
+        parsed_if_match, card.pronunciation_revision, has_clip=clip is not None
+    ):
+        raise HTTPException(412, "Recording revision does not match", headers=headers)
     if clip is None:
-        raise HTTPException(404, "Recording not found")
+        raise HTTPException(404, "Recording not found", headers=headers)
     media_type, audio = clip
-    return Response(audio, media_type=media_type, headers={"Cache-Control": "no-store"})
+    return Response(audio, media_type=media_type, headers=headers)
 
 
 @app.delete("/study/{card_id}/pronunciation/recording", status_code=204)
-def delete_pronunciation_recording(card_id: int, db: DB, request: Request):
-    key = recording_key(pronunciation_card(db, card_id, request))
-    result = db.execute(
-        update(Card)
-        .where(Card.id == key[0], Card.pronunciation_revision == key[1])
-        .values(pronunciation_revision=uuid4().hex)
-    )
+def delete_pronunciation_recording(
+    card_id: int,
+    db: DB,
+    request: Request,
+    if_match: Annotated[str | None, Header()] = None,
+):
+    parsed_if_match = parse_if_match(if_match)
+    require_loopback(request, "Pronunciation practice requires a direct loopback connection")
+    lock_sqlite_write(db)
+    card = db.scalar(select(Card).where(Card.id == card_id).with_for_update())
+    if card is None:
+        raise HTTPException(404, "Card not found")
+    if (
+        card.kind
+        not in {"pronunciation", "vocabulary", "sentence", "interview_phrase", "listening"}
+        or not 1 <= len(card.back) <= MAX_LISTENING_CHARS
+    ):
+        raise HTTPException(409, "Card is ineligible for pronunciation practice")
+    key = recording_key(card)
+    has_clip = recordings.get(key) is not None
+    if parsed_if_match is not None and not etag_matches(
+        parsed_if_match, card.pronunciation_revision, has_clip=has_clip
+    ):
+        db.rollback()
+        raise HTTPException(
+            412,
+            "Recording revision changed; reload before deleting",
+            headers=etag_headers(card.pronunciation_revision),
+        )
+    new_rev = uuid4().hex
+    card.pronunciation_revision = new_rev
     db.commit()
-    if result.rowcount != 1:
-        raise HTTPException(409, "Card changed during recording deletion; retry deletion")
     recordings.delete(key)
-    return Response(status_code=204)
+    return Response(status_code=204, headers=etag_headers(new_rev))
 
 
 @app.post("/study/{card_id}/pronunciation/compare", response_model=PronunciationCompareOut)

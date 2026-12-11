@@ -1767,6 +1767,147 @@ select {
   justify-content: flex-end;
 }
 
+/* Pronunciation & Shadowing Practice Panel */
+.pron-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+}
+
+.pron-panel-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.pron-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pron-step-pill {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--fg-muted);
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 120ms ease, color 120ms ease, background-color 120ms ease;
+}
+
+.pron-step-pill.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft, rgba(99, 102, 241, 0.14));
+  color: var(--fg);
+}
+
+.pron-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pron-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.pron-consent-row {
+  font-size: 0.8125rem;
+  color: var(--fg-secondary);
+  line-height: 1.4;
+}
+
+.pron-hint {
+  margin: 0;
+  font-size: 0.8125rem;
+  color: var(--fg-muted);
+  line-height: 1.45;
+}
+
+.pron-status-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  font-size: 0.78125rem;
+  color: var(--fg-secondary);
+}
+
+.pron-clip-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.pron-compare-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.pron-feedback {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+}
+
+.pron-feedback-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.pron-feedback-focus {
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.pron-term-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pron-notes-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.84375rem;
+  color: var(--fg-secondary);
+  line-height: 1.45;
+}
+
+.pron-disclaimer {
+  margin: 0;
+  font-size: 0.75rem;
+  color: var(--fg-muted);
+}
+
 /* Grade Dock (0-5) */
 .grade-dock {
   width: min(760px, 100%);

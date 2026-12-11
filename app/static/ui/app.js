@@ -6,6 +6,10 @@
 
 import { api, fetchRealHeatmap } from "./api.js";
 import {
+  createPronunciationController,
+  isPronunciationEligible,
+} from "./pronunciation.js";
+import {
   createIcon,
   createModalManager,
   createToastManager,
@@ -154,6 +158,16 @@ const modal = createModalManager({
   titleEl: document.getElementById("modal-title"),
   bodyEl: document.getElementById("modal-body"),
   closeBtn: document.getElementById("modal-close-btn"),
+});
+
+const pronunciation = createPronunciationController({
+  api,
+  onChange: () => {
+    if (state.view === "study") render();
+  },
+  isDemoMode: () => state.demoMode,
+  getDemoCardBack: (cardId) =>
+    state.demoData?.cards?.find((c) => c.id === String(cardId))?.back || "",
 });
 
 /* ==========================================================================
@@ -346,6 +360,7 @@ function loadDemoDataset(variant = "demo") {
   studyRequestSeq += 1;
   modal.close({ immediate: true });
   clearStudyAudio();
+  pronunciation.onDemoModeSwitch(true);
 
   state.demoMode = true;
   state.demoVariant = variant;
@@ -599,6 +614,10 @@ function clearStudyAudio() {
 }
 
 async function loadNextStudyCard() {
+  const prevCardId = state.study.card?.card_id || "";
+  if (prevCardId) {
+    pronunciation.leaveCard(prevCardId);
+  }
   studyRequestSeq += 1;
   const seq = studyRequestSeq;
   clearStudyAudio();
@@ -640,6 +659,9 @@ async function loadNextStudyCard() {
       : null;
     study.loading = false;
     render();
+    if (study.card && isPronunciationEligible(study.card)) {
+      pronunciation.openCard(study.card.card_id);
+    }
     return;
   }
 
@@ -660,6 +682,9 @@ async function loadNextStudyCard() {
     study.error = res.error;
   }
   render();
+  if (study.card && isPronunciationEligible(study.card)) {
+    pronunciation.openCard(study.card.card_id);
+  }
 }
 
 /* ==========================================================================
@@ -832,8 +857,30 @@ const actions = {
   loadNextStudyCard,
   openCommandPalette,
 
+  // Pronunciation & shadowing actions
+  getPronunciationState: (cardId) => pronunciation.getRecord(cardId),
+  setPronunciationConsent: (cardId, granted) => pronunciation.setConsent(cardId, granted),
+  startPronunciationRecording: (cardId) => pronunciation.startRecording(cardId),
+  stopPronunciationRecording: (cardId) => pronunciation.stopAndSaveRecording(cardId),
+  cancelPronunciationRecording: (cardId) => pronunciation.cancelRecording(cardId),
+  deletePronunciationRecording: (cardId) => pronunciation.deleteRecording(cardId),
+  retryPronunciationLoad: (cardId) => pronunciation.retryLoad(cardId),
+  retryPronunciationCleanup: (cardId) => pronunciation.retryCleanup(cardId),
+  setPronunciationMicMode: (cardId, mode) => pronunciation.setMicMode(cardId, mode),
+  setPronunciationTranscript: (cardId, text) => pronunciation.setTranscript(cardId, text),
+  setPronunciationNotes: (cardId, text) => pronunciation.setLearnerNotes(cardId, text),
+  setPronunciationStep: (cardId, step) => pronunciation.setShadowingStep(cardId, step),
+  comparePronunciation: (cardId) => pronunciation.compare(cardId),
+  loadPronunciationReferenceAudio: (cardId, fallbackText) =>
+    pronunciation.loadReferenceAudio(cardId, { fallbackText }),
+  speakPronunciationWithBrowser: (cardId, text) => pronunciation.speakWithBrowser(cardId, text),
+  stopPronunciationSpeech: (cardId) => pronunciation.stopSpeech(cardId),
+
   navigate(view, opts = {}) {
     if (state.view === "study" && view !== "study") {
+      if (state.study.card?.card_id) {
+        pronunciation.leaveCard(state.study.card.card_id);
+      }
       clearStudyAudio();
     }
     state.view = view;
@@ -890,6 +937,7 @@ const actions = {
       studyRequestSeq += 1;
       modal.close({ immediate: true });
       clearStudyAudio();
+      pronunciation.onDemoModeSwitch(false);
       state.demoMode = false;
       state.demoData = null;
       state.loadingInitial = true;
@@ -1993,5 +2041,16 @@ function init() {
   render();
   refreshAll();
 }
+
+window.addEventListener("pageshow", (event) => {
+  if (
+    event.persisted &&
+    state.view === "study" &&
+    state.study.card &&
+    isPronunciationEligible(state.study.card, state.study.reveal)
+  ) {
+    pronunciation.openCard(state.study.card.card_id);
+  }
+});
 
 init();

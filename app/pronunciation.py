@@ -1,6 +1,7 @@
 import re
 from collections import OrderedDict
 from threading import Lock, Timer
+from typing import Literal
 
 from fastapi import HTTPException, Request
 
@@ -82,6 +83,42 @@ class RecordingStore:
 
 
 recordings = RecordingStore()
+
+
+def format_etag(revision: str | None) -> str | None:
+    return f'"{revision}"' if revision else None
+
+
+def etag_headers(revision: str | None) -> dict[str, str]:
+    headers = {"Cache-Control": "no-store"}
+    etag = format_etag(revision)
+    if etag is not None:
+        headers["ETag"] = etag
+    return headers
+
+
+def parse_if_match(raw: str | None) -> set[str] | Literal["*"] | None:
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if stripped == "*":
+        return "*"
+    tags: set[str] = set()
+    for part in stripped.split(","):
+        token = part.strip()
+        if len(token) >= 2 and token[0] == '"' and token[-1] == '"':
+            inner = token[1:-1]
+            if inner and '"' not in inner:
+                tags.add(inner)
+    return tags
+
+
+def etag_matches(
+    if_match: set[str] | Literal["*"], revision: str | None, *, has_clip: bool
+) -> bool:
+    if if_match == "*":
+        return has_clip
+    return revision is not None and revision in if_match
 
 
 def require_loopback(request: Request, detail: str, *, gateway: str | None = None) -> None:

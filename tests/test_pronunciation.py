@@ -268,3 +268,111 @@ def test_recording_controls_reject_proxy_headers(client, header, method):
         else "/personal-data/recordings/1"
     )
     assert client.request(method, path, headers={header: "proxy"}).status_code == 403
+
+
+def test_recording_etag_rotation_and_if_match_preconditions(client):
+    deck = client.post("/decks", json={"name": "Practice"}).json()
+    card = client.post(
+        "/cards",
+        json={"deck_id": deck["id"], "front": "Repeat", "back": "Deploy the service"},
+    ).json()
+    recording = f"/study/{card['id']}/pronunciation/recording"
+
+    # Initial GET returns 404 with current ETag
+    initial_get = client.get(recording)
+    assert initial_get.status_code == 404
+    rev0 = initial_get.headers["etag"]
+    assert rev0.startswith('"') and rev0.endswith('"')
+    assert initial_get.headers["cache-control"] == "no-store"
+
+    # If-Match: * on empty recording returns 412 for GET and DELETE
+    assert client.get(recording, headers={"If-Match": "*"}).status_code == 412
+    assert client.delete(recording, headers={"If-Match": "*"}).status_code == 412
+
+    # POST with matching If-Match commits take A and rotates ETag
+    post_a = client.post(recording, content=b"take-a", headers={**HEADERS, "If-Match": rev0})
+    assert post_a.status_code == 201
+    rev_a = post_a.headers["etag"]
+    assert rev_a != rev0
+    assert post_a.headers["cache-control"] == "no-store"
+
+    # GET returns matching ETag; mismatched If-Match returns 412
+    get_a = client.get(recording, headers={"If-Match": rev_a})
+    assert get_a.status_code == 200
+    assert get_a.content == b"take-a"
+    assert get_a.headers["etag"] == rev_a
+    assert client.get(recording, headers={"If-Match": rev0}).status_code == 412
+
+    # Second POST rotates ETag again (rev_b != rev_a)
+    post_b = client.post(recording, content=b"take-b", headers={**HEADERS, "If-Match": rev_a})
+    assert post_b.status_code == 201
+    rev_b = post_b.headers["etag"]
+    assert rev_b != rev_a
+
+    # Late POST with stale If-Match (e.g. withdrawn take targeting rev_a) fails with 412
+    stale_post = client.post(
+        recording, content=b"withdrawn", headers={**HEADERS, "If-Match": rev_a}
+    )
+    assert stale_post.status_code == 412
+    assert stale_post.headers["etag"] == rev_b
+    assert client.get(recording).content == b"take-b"
+
+    # Conditional DELETE with stale If-Match fails with 412 and preserves take-b
+    stale_delete = client.delete(recording, headers={"If-Match": rev_a})
+    assert stale_delete.status_code == 412
+    assert stale_delete.headers["etag"] == rev_b
+    assert client.get(recording).content == b"take-b"
+
+    # Malformed If-Match fails with 412
+    assert client.delete(recording, headers={"If-Match": "not-a-quoted-etag"}).status_code == 412
+
+    # Conditional DELETE with matching If-Match succeeds with 204 and rotates ETag
+    del_b = client.delete(recording, headers={"If-Match": rev_b})
+    assert del_b.status_code == 204
+    rev_after_del = del_b.headers["etag"]
+    assert rev_after_del != rev_b
+    assert del_b.headers["cache-control"] == "no-store"
+    assert client.get(recording).status_code == 404
+
+
+def test_conditional_upload_rejects_midstream_revision_change_with_412(client, monkeypatch):
+    deck = client.post("/decks", json={"name": "Practice"}).json()
+    card = client.post(
+        "/cards",
+        json={"deck_id": deck["id"], "front": "Repeat", "back": "Deploy the service"},
+    ).json()
+    recording = f"/study/{card['id']}/pronunciation/recording"
+    rev0 = client.get(recording).headers["etag"]
+
+    paused, resume = Semaphore(0), Event()
+    original = Request.stream
+
+    async def stream(request):
+        if request.headers.get("x-test-pause"):
+            paused.release()
+            assert await asyncio.to_thread(resume.wait, 5)
+        async for chunk in original(request):
+            yield chunk
+
+    monkeypatch.setattr(Request, "stream", stream)
+    with ThreadPoolExecutor(max_workers=2) as jobs:
+        withdrawn_b = jobs.submit(
+            client.post,
+            recording,
+            content=b"withdrawn-b",
+            headers={**HEADERS, "If-Match": rev0, "X-Test-Pause": "1"},
+        )
+        try:
+            assert paused.acquire(timeout=5)
+            # Newer consented take C commits while B is streaming
+            post_c = client.post(
+                recording, content=b"consented-c", headers={**HEADERS, "If-Match": rev0}
+            )
+            assert post_c.status_code == 201
+            rev_c = post_c.headers["etag"]
+        finally:
+            resume.set()
+        res_b = withdrawn_b.result(timeout=5)
+    assert res_b.status_code == 412
+    assert res_b.headers["etag"] == rev_c
+    assert client.get(recording).content == b"consented-c"

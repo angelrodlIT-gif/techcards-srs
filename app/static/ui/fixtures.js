@@ -169,6 +169,21 @@ export function buildDemoDataset() {
       ease_factor: 2.7,
       due_date: nextWeek,
     },
+    {
+      id: "1008",
+      deck_id: "101",
+      front: "Shadow and pronounce clearly: 'Zero-downtime deployments rely on health checks and graceful draining.'",
+      back: "Zero-downtime deployments rely on health checks and graceful draining.",
+      kind: "pronunciation",
+      source_label: "Pronunciation Drills",
+      accepted_answers: [],
+      explanation: "Stress 'zero-downtime', 'health checks', and 'graceful draining' with a brief pause after 'deployments'.",
+      error_id: null,
+      repetitions: 0,
+      interval_days: 0,
+      ease_factor: 2.5,
+      due_date: today,
+    },
   ];
 
   const templates = [
