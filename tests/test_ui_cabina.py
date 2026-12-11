@@ -26,6 +26,7 @@ def test_ui_and_legacy_alias_redirect_to_ui_slash(client, path):
         "fixtures.js",
         "components.js",
         "views.js",
+        "pronunciation.js",
     ],
 )
 def test_ui_serves_all_static_modules(client, asset):

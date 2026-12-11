@@ -172,6 +172,7 @@ export const KIND_META = {
   cloze: { label: "Completar (Cloze)", short: "Cloze" },
   es_en: { label: "ES → EN", short: "ES→EN" },
   listening: { label: "Listening (Audio)", short: "Audio" },
+  pronunciation: { label: "Pronunciación / Shadowing", short: "Pronunciación" },
 };
 
 export function kindLabel(kind) {
