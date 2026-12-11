@@ -1978,3 +1978,397 @@ test("#154d: withdrawn upload clears marker on definite 4xx rejection but retain
   await flushMicrotasks(15);
   assert.ok(storage.getItem(WITHDRAWN_STORAGE_KEY));
 });
+
+// ============================================================================
+// #155 Sol-R1: Hashing/capture unseen-clip guard, cleanup GET vs DELETE 204,
+//              and cross-tab localStorage withdrawn markers
+// ============================================================================
+
+test("#155 Sol-R1 #1a: initial restore GET resolving during blob hashing never overwrites unseen recording", async () => {
+  const urls = makeUrlTracker();
+  const media = makeFakeMedia(true);
+  const restoreDef = deferred();
+  const localHashDef = deferred();
+  const uploadIfMatches = [];
+
+  const api = {
+    pronunciationGetRecording: () => restoreDef.promise,
+    async pronunciationUploadRecording(cardId, blob, { ifMatch }) {
+      uploadIfMatches.push(ifMatch);
+      return { ok: true, status: 201, data: {}, etag: '"r0:overwritten"', error: "" };
+    },
+  };
+
+  const ctrl = createPronunciationController({
+    api,
+    mediaDevices: media.mediaDevices,
+    MediaRecorderCtor: media.MediaRecorderCtor,
+    createObjectURL: urls.createObjectURL,
+    revokeObjectURL: urls.revokeObjectURL,
+    storage: makeMemoryStorage(),
+    hashBlob: async (blob) => {
+      const text = await blob.text();
+      if (text === "local-take-hashing") {
+        return localHashDef.promise;
+      }
+      return defaultHashBlob(blob);
+    },
+  });
+
+  ctrl.openCard("100");
+  assert.equal(ctrl.getState("100").restoreStatus, "loading");
+
+  ctrl.setConsent("100", true);
+  await ctrl.startRecording("100");
+  media.recorders[0].chunkText = "local-take-hashing";
+  ctrl.stopAndSaveRecording("100");
+  await flushMicrotasks(10);
+
+  // While local take is still hashing, initial restore GET reveals another tab's clip
+  restoreDef.resolve({
+    ok: true,
+    status: 200,
+    blob: makeBlob("other-tab-clip"),
+    mediaType: "audio/webm",
+    etag: '"r0:other-tab"',
+    error: "",
+  });
+  await flushMicrotasks(15);
+
+  assert.equal(ctrl.getState("100").hasSavedClip, true);
+  assert.equal(ctrl.getState("100").savedClipEtag, '"r0:other-tab"');
+
+  // Now local take finishes hashing — must NOT adopt other-tab's ETag or send POST
+  localHashDef.resolve("hash-local-take-hashing");
+  await flushMicrotasks(15);
+
+  assert.deepEqual(uploadIfMatches, []);
+  assert.equal(ctrl.getState("100").hasSavedClip, true);
+  assert.equal(ctrl.getState("100").savedClipEtag, '"r0:other-tab"');
+  assert.match(ctrl.getState("100").uploadError, /grabación guardada en el servidor/i);
+});
+
+test("#155 Sol-R1 #1b: initial restore GET resolving during active recording never overwrites unseen recording", async () => {
+  const urls = makeUrlTracker();
+  const media = makeFakeMedia(true);
+  const restoreDef = deferred();
+  const uploadIfMatches = [];
+
+  const api = {
+    pronunciationGetRecording: () => restoreDef.promise,
+    async pronunciationUploadRecording(cardId, blob, { ifMatch }) {
+      uploadIfMatches.push(ifMatch);
+      return { ok: true, status: 201, data: {}, etag: '"r0:overwritten"', error: "" };
+    },
+  };
+
+  const ctrl = createPronunciationController({
+    api,
+    mediaDevices: media.mediaDevices,
+    MediaRecorderCtor: media.MediaRecorderCtor,
+    createObjectURL: urls.createObjectURL,
+    revokeObjectURL: urls.revokeObjectURL,
+    storage: makeMemoryStorage(),
+  });
+
+  ctrl.openCard("101");
+  ctrl.setConsent("101", true);
+  await ctrl.startRecording("101");
+  assert.equal(ctrl.getState("101").captureState, "recording");
+
+  // Initial restore GET resolves while user is still recording
+  restoreDef.resolve({
+    ok: true,
+    status: 200,
+    blob: makeBlob("other-tab-clip-2"),
+    mediaType: "audio/webm",
+    etag: '"r0:other-tab-2"',
+    error: "",
+  });
+  await flushMicrotasks(15);
+  assert.equal(ctrl.getState("101").hasSavedClip, true);
+
+  media.recorders[0].chunkText = "local-take-during-restore";
+  ctrl.stopAndSaveRecording("101");
+  await flushMicrotasks(15);
+
+  assert.deepEqual(uploadIfMatches, []);
+  assert.equal(ctrl.getState("101").hasSavedClip, true);
+  assert.equal(ctrl.getState("101").savedClipEtag, '"r0:other-tab-2"');
+  assert.match(ctrl.getState("101").uploadError, /grabación guardada en el servidor/i);
+});
+
+test("#155 Sol-R1 #2: cleanup GET finishing hash after manual DELETE 204 never resurrects deleted clip", async () => {
+  const urls = makeUrlTracker();
+  const media = makeFakeMedia(true);
+  const timers = makeFakeTimers();
+  const uploadDef = deferred();
+  const cleanupHashDef = deferred();
+
+  let serverClip = makeBlob("take-A-saved");
+  let serverEtag = '"r0:a"';
+  let getCount = 0;
+
+  const api = {
+    async pronunciationGetRecording() {
+      getCount += 1;
+      if (!serverClip) {
+        return { ok: false, status: 404, blob: null, etag: serverEtag, error: "404" };
+      }
+      return {
+        ok: true,
+        status: 200,
+        blob: serverClip,
+        mediaType: "audio/webm",
+        etag: serverEtag,
+        error: "",
+      };
+    },
+    pronunciationUploadRecording(cardId, blob, { signal }) {
+      signal.addEventListener("abort", () => {
+        uploadDef.resolve({ ok: false, status: -1, aborted: true, etag: null, error: "Aborted" });
+      });
+      return uploadDef.promise;
+    },
+    async pronunciationDeleteRecording() {
+      serverClip = null;
+      serverEtag = '"r1:none"';
+      return { ok: true, status: 204, etag: serverEtag, error: "" };
+    },
+  };
+
+  let hashACount = 0;
+  const ctrl = createPronunciationController({
+    api,
+    mediaDevices: media.mediaDevices,
+    MediaRecorderCtor: media.MediaRecorderCtor,
+    createObjectURL: urls.createObjectURL,
+    revokeObjectURL: urls.revokeObjectURL,
+    storage: makeMemoryStorage(),
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+    hashBlob: async (blob) => {
+      const text = await blob.text();
+      if (text === "take-A-saved") {
+        hashACount += 1;
+        // Pause on the cleanup GET's hash (2nd time take-A-saved is hashed)
+        if (hashACount === 2) {
+          return cleanupHashDef.promise;
+        }
+      }
+      return defaultHashBlob(blob);
+    },
+  });
+
+  // Initial restore loads take A
+  ctrl.openCard("102");
+  await flushMicrotasks(15);
+  assert.equal(ctrl.getState("102").hasSavedClip, true);
+  assert.equal(ctrl.getState("102").savedClipEtag, '"r0:a"');
+
+  // Start replacement take B and withdraw consent while POST is in flight -> triggers cleanup GET
+  ctrl.setConsent("102", true);
+  await ctrl.startRecording("102");
+  media.recorders[0].chunkText = "withdrawn-take-B";
+  ctrl.stopAndSaveRecording("102");
+  await flushMicrotasks(10);
+
+  ctrl.setConsent("102", false);
+  await flushMicrotasks(15);
+  assert.equal(getCount, 2);
+  assert.equal(hashACount, 2);
+
+  // Manual DELETE completes with 204 while cleanup GET is still hashing take A
+  await ctrl.deleteRecording("102");
+  assert.equal(ctrl.getState("102").hasSavedClip, false);
+  assert.equal(ctrl.getState("102").savedClipUrl, "");
+
+  // Stale cleanup GET finishes hashing take A — must NOT reinstall playable URL
+  const hashA = await defaultHashBlob(makeBlob("take-A-saved"));
+  cleanupHashDef.resolve(hashA);
+  await flushMicrotasks(15);
+
+  assert.equal(ctrl.getState("102").hasSavedClip, false);
+  assert.equal(ctrl.getState("102").savedClipUrl, "");
+
+  // Rescheduled cleanup pass sees 404 and keeps state deleted
+  timers.runAll();
+  await flushMicrotasks(15);
+  assert.equal(ctrl.getState("102").hasSavedClip, false);
+  assert.equal(ctrl.getState("102").savedClipUrl, "");
+});
+
+test("#155 Sol-R1 #3: withdrawn marker persists in shared localStorage across tabs with separate sessionStorage (with sessionStorage fallback)", async () => {
+  const origLocalDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const origSessionDesc = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+
+  const sharedLocalStorage = makeMemoryStorage();
+  const tabASessionStorage = makeMemoryStorage();
+  const tabBSessionStorage = makeMemoryStorage();
+
+  const restoreGlobals = () => {
+    if (origLocalDesc) {
+      Object.defineProperty(globalThis, "localStorage", origLocalDesc);
+    } else {
+      delete globalThis.localStorage;
+    }
+    if (origSessionDesc) {
+      Object.defineProperty(globalThis, "sessionStorage", origSessionDesc);
+    } else {
+      delete globalThis.sessionStorage;
+    }
+  };
+
+  try {
+    Object.defineProperty(globalThis, "localStorage", {
+      value: sharedLocalStorage,
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(globalThis, "sessionStorage", {
+      value: tabASessionStorage,
+      configurable: true,
+      writable: true,
+    });
+
+    const urls = makeUrlTracker();
+    const media = makeFakeMedia(true);
+    const timers = makeFakeTimers();
+    const uploadDef = deferred();
+
+    let serverClip = null;
+    let serverEtag = '"r0:none"';
+    const deletedIfMatches = [];
+
+    const api = {
+      async pronunciationGetRecording() {
+        if (!serverClip) {
+          return { ok: false, status: 404, blob: null, etag: serverEtag, error: "404" };
+        }
+        return {
+          ok: true,
+          status: 200,
+          blob: serverClip,
+          mediaType: "audio/webm",
+          etag: serverEtag,
+          error: "",
+        };
+      },
+      pronunciationUploadRecording() {
+        return uploadDef.promise;
+      },
+      async pronunciationDeleteRecording(cardId, { ifMatch }) {
+        deletedIfMatches.push(ifMatch);
+        serverClip = null;
+        serverEtag = '"r1:none"';
+        return { ok: true, status: 204, etag: serverEtag, error: "" };
+      },
+    };
+
+    // Tab A uses default storage (no storage option passed)
+    const tabA = createPronunciationController({
+      api,
+      mediaDevices: media.mediaDevices,
+      MediaRecorderCtor: media.MediaRecorderCtor,
+      createObjectURL: urls.createObjectURL,
+      revokeObjectURL: urls.revokeObjectURL,
+      setTimeoutFn: timers.setTimeoutFn,
+      clearTimeoutFn: timers.clearTimeoutFn,
+      requiredCleanChecks: 2,
+    });
+
+    tabA.openCard("103");
+    await flushMicrotasks(10);
+    tabA.setConsent("103", true);
+    await tabA.startRecording("103");
+    media.recorders[0].chunkText = "withdrawn-cross-tab";
+    tabA.stopAndSaveRecording("103");
+    await flushMicrotasks(10);
+
+    // Tab A withdraws consent; upload settles with network error (status 0) before late commit
+    tabA.setConsent("103", false);
+    uploadDef.resolve({ ok: false, status: 0, data: null, etag: null, error: "Network error" });
+    await flushMicrotasks(15);
+    timers.runAll();
+    await flushMicrotasks(15);
+
+    // Marker must be persisted in localStorage, NOT isolated to Tab A's sessionStorage
+    assert.ok(sharedLocalStorage.getItem(WITHDRAWN_STORAGE_KEY));
+    assert.equal(tabASessionStorage.getItem(WITHDRAWN_STORAGE_KEY), null);
+
+    // Server commits late
+    serverClip = makeBlob("withdrawn-cross-tab");
+    serverEtag = '"r0:late-cross-tab"';
+
+    // Tab B has its own isolated sessionStorage, sharing only localStorage
+    Object.defineProperty(globalThis, "sessionStorage", {
+      value: tabBSessionStorage,
+      configurable: true,
+      writable: true,
+    });
+
+    const tabB = createPronunciationController({
+      api,
+      createObjectURL: urls.createObjectURL,
+      revokeObjectURL: urls.revokeObjectURL,
+      setTimeoutFn: timers.setTimeoutFn,
+      clearTimeoutFn: timers.clearTimeoutFn,
+    });
+
+    tabB.openCard("103");
+    await flushMicrotasks(25);
+
+    // Tab B must NEVER expose the withdrawn clip and must delete it via If-Match
+    assert.equal(tabB.getState("103").hasSavedClip, false);
+    assert.equal(tabB.getState("103").savedClipUrl, "");
+    assert.deepEqual(deletedIfMatches, ['"r0:late-cross-tab"']);
+    assert.equal(sharedLocalStorage.getItem(WITHDRAWN_STORAGE_KEY), null);
+
+    // Verify fallback to sessionStorage when localStorage is unavailable (throws)
+    const fallbackSession = makeMemoryStorage();
+    Object.defineProperty(globalThis, "localStorage", {
+      get() {
+        throw new Error("SecurityError");
+      },
+      configurable: true,
+    });
+    Object.defineProperty(globalThis, "sessionStorage", {
+      value: fallbackSession,
+      configurable: true,
+      writable: true,
+    });
+
+    const fallbackUploadDef = deferred();
+    const fallbackMedia = makeFakeMedia(true);
+    const fallbackCtrl = createPronunciationController({
+      api: {
+        async pronunciationGetRecording() {
+          return { ok: false, status: 404, blob: null, etag: '"r0:none"', error: "404" };
+        },
+        pronunciationUploadRecording() {
+          return fallbackUploadDef.promise;
+        },
+      },
+      mediaDevices: fallbackMedia.mediaDevices,
+      MediaRecorderCtor: fallbackMedia.MediaRecorderCtor,
+      setTimeoutFn: timers.setTimeoutFn,
+      clearTimeoutFn: timers.clearTimeoutFn,
+    });
+
+    fallbackCtrl.openCard("104");
+    await flushMicrotasks(10);
+    fallbackCtrl.setConsent("104", true);
+    await fallbackCtrl.startRecording("104");
+    fallbackMedia.recorders[0].chunkText = "fallback-session-take";
+    fallbackCtrl.stopAndSaveRecording("104");
+    await flushMicrotasks(10);
+
+    fallbackCtrl.setConsent("104", false);
+    fallbackUploadDef.resolve({ ok: false, status: 0, data: null, etag: null, error: "Network error" });
+    await flushMicrotasks(15);
+
+    assert.ok(fallbackSession.getItem(WITHDRAWN_STORAGE_KEY));
+  } finally {
+    restoreGlobals();
+  }
+});

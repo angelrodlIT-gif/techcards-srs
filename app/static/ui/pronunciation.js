@@ -48,12 +48,16 @@ export async function defaultHashBlob(blob) {
 
 function getDefaultStorage() {
   try {
-    if (typeof globalThis.sessionStorage !== "undefined") return globalThis.sessionStorage;
+    if (globalThis.localStorage && typeof globalThis.localStorage.getItem === "function") {
+      return globalThis.localStorage;
+    }
   } catch {
     // ignore
   }
   try {
-    if (typeof globalThis.localStorage !== "undefined") return globalThis.localStorage;
+    if (globalThis.sessionStorage && typeof globalThis.sessionStorage.getItem === "function") {
+      return globalThis.sessionStorage;
+    }
   } catch {
     // ignore
   }
@@ -405,8 +409,18 @@ export function createPronunciationController(options = {}) {
     let needsReschedule = false;
 
     try {
+      const startMutationSeq = record.mutationSeq;
+      const startDeleteSeq = record.activeDeleteSeq;
       const getRes = await api.pronunciationGetRecording(record.cardId);
       if (getRes.aborted) return;
+
+      // Guard against concurrent manual DELETE or other mutations while cleanup GET was in flight
+      if (record.activeDeleteSeq !== startDeleteSeq || record.mutationSeq !== startMutationSeq) {
+        if (hasPendingWithdrawn(record)) {
+          needsReschedule = true;
+        }
+        return;
+      }
 
       if (getRes.status === 404) {
         record.serverEtag = getRes.etag || record.serverEtag;
@@ -446,6 +460,14 @@ export function createPronunciationController(options = {}) {
         refreshCleanupStatus(record);
       } else if (getRes.ok && getRes.blob) {
         const serverHash = await hashBlob(getRes.blob);
+        // Guard against manual DELETE or other mutations completing while cleanup GET/hash was in flight
+        if (record.activeDeleteSeq !== startDeleteSeq || record.mutationSeq !== startMutationSeq) {
+          if (hasPendingWithdrawn(record)) {
+            needsReschedule = true;
+          }
+          return;
+        }
+        hydrateWithdrawn(record);
         const serverEtag = getRes.etag || null;
         const matched = matchesWithdrawnTake(record, { clipHash: serverHash, etag: serverEtag });
 
@@ -516,7 +538,12 @@ export function createPronunciationController(options = {}) {
           // Avoid revoking/recreating URL or triggering full re-render if unchanged (#148)!
           if (record.hasSavedClip && record.savedClipHash === serverHash) {
             record.serverEtag = serverEtag || record.serverEtag;
-          } else if (!record.hasSavedClip && record.inFlightDeletes.size === 0) {
+          } else if (
+            !record.hasSavedClip &&
+            record.inFlightDeletes.size === 0 &&
+            record.activeDeleteSeq === startDeleteSeq &&
+            record.mutationSeq === startMutationSeq
+          ) {
             // Safe to expose non-withdrawn server clip (e.g. take C saved in another tab)
             record.savedClipUrl = createObjectURL(getRes.blob);
             record.hasSavedClip = true;
@@ -667,6 +694,7 @@ export function createPronunciationController(options = {}) {
         return;
       }
 
+      hydrateWithdrawn(record);
       const serverEtag = res.etag || null;
       const matchedWithdrawn = matchesWithdrawnTake(record, {
         clipHash: serverHash,
@@ -766,9 +794,21 @@ export function createPronunciationController(options = {}) {
     }
   }
 
-  async function uploadRecordedBlob(cardId, blob) {
+  async function uploadRecordedBlob(cardId, blob, captureBase = null) {
     const record = ensureRecord(cardId);
     if (demoMode) return;
+
+    const baseHadSavedClip = captureBase ? Boolean(captureBase.hadSavedClip) : record.hasSavedClip;
+    const baseClipHash = captureBase
+      ? captureBase.clipHash || null
+      : record.hasSavedClip
+        ? record.savedClipHash
+        : null;
+    const baseEtag = captureBase
+      ? captureBase.etag || null
+      : record.hasSavedClip
+        ? record.savedClipEtag
+        : record.serverEtag;
 
     const uploadId = ++nextUploadId;
     const takeId = `take-${cardId}-${++nextTakeSeq}-${Date.now()}`;
@@ -779,17 +819,20 @@ export function createPronunciationController(options = {}) {
       withdrawn: false,
       cancelledByDelete: false,
       clipHash: null,
-      priorClipHash: record.hasSavedClip ? record.savedClipHash : null,
-      priorEtag: record.hasSavedClip ? record.savedClipEtag : null,
+      priorHadSavedClip: baseHadSavedClip,
+      priorClipHash: baseClipHash,
+      priorEtag: baseHadSavedClip ? baseEtag : null,
+      baseEtag,
       phase: "hashing",
     };
 
     // Track upload BEFORE async hashing so DELETE or consent withdrawal cancels it cleanly (#146, #150)
     record.inFlightUploads.set(uploadId, tracker);
     const startDeleteSeq = record.activeDeleteSeq;
-    const hasInitialEtag = Boolean(record.hasSavedClip ? record.savedClipEtag : record.serverEtag);
-    if (hasInitialEtag) {
+    let incrementedMutationSeq = false;
+    if (baseEtag) {
       record.mutationSeq += 1;
+      incrementedMutationSeq = true;
     }
     record.uploadError = "";
     notify(record.cardId);
@@ -814,7 +857,32 @@ export function createPronunciationController(options = {}) {
       return;
     }
 
-    let expectedIfMatch = record.hasSavedClip ? record.savedClipEtag : record.serverEtag;
+    // Never adopt an unseen or changed server clip discovered during capture/hashing
+    if (
+      record.hasSavedClip &&
+      (!tracker.priorHadSavedClip ||
+        (tracker.priorClipHash &&
+          record.savedClipHash &&
+          record.savedClipHash !== tracker.priorClipHash))
+    ) {
+      record.inFlightUploads.delete(uploadId);
+      record.uploadError =
+        "Se encontró una grabación guardada en el servidor. Escúchala o elimínala antes de reemplazarla.";
+      notify(record.cardId);
+      return;
+    }
+
+    if (hasPendingWithdrawn(record)) {
+      record.inFlightUploads.delete(uploadId);
+      record.uploadError =
+        "Se detectó una toma retirada pendiente de limpieza en el servidor.";
+      notify(record.cardId);
+      return;
+    }
+
+    let expectedIfMatch = tracker.priorHadSavedClip
+      ? tracker.priorEtag
+      : tracker.baseEtag || record.serverEtag;
     if (!expectedIfMatch) {
       // Never send POST with a null If-Match before initial restore establishes the server ETag (#150, #152)
       tracker.phase = "preflight_restore";
@@ -838,7 +906,13 @@ export function createPronunciationController(options = {}) {
         return;
       }
 
-      if (record.hasSavedClip && !tracker.priorClipHash) {
+      if (
+        record.hasSavedClip &&
+        (!tracker.priorHadSavedClip ||
+          (tracker.priorClipHash &&
+            record.savedClipHash &&
+            record.savedClipHash !== tracker.priorClipHash))
+      ) {
         // Initial restore revealed an unseen saved recording (e.g. from another tab) — never blindly overwrite!
         record.inFlightUploads.delete(uploadId);
         record.uploadError =
@@ -855,7 +929,7 @@ export function createPronunciationController(options = {}) {
         return;
       }
 
-      expectedIfMatch = record.hasSavedClip ? record.savedClipEtag : record.serverEtag;
+      expectedIfMatch = tracker.priorHadSavedClip ? tracker.priorEtag : record.serverEtag;
       if (!expectedIfMatch) {
         record.inFlightUploads.delete(uploadId);
         record.uploadError =
@@ -864,8 +938,11 @@ export function createPronunciationController(options = {}) {
         notify(record.cardId);
         return;
       }
+    }
 
+    if (!incrementedMutationSeq) {
       record.mutationSeq += 1;
+      incrementedMutationSeq = true;
     }
 
     tracker.phase = "uploading";
@@ -928,6 +1005,7 @@ export function createPronunciationController(options = {}) {
         ) {
           res = { ok: false, status: -1, aborted: true, etag: null, error: "Solicitud cancelada" };
         } else {
+          hydrateWithdrawn(record);
           const checkEtag = check.etag || null;
           const matchedWithdrawn = matchesWithdrawnTake(record, {
             clipHash: checkHash,
@@ -1248,6 +1326,11 @@ export function createPronunciationController(options = {}) {
       if (record.captureState !== "idle") return;
 
       const myCaptureId = ++record.activeCaptureId;
+      const captureBase = {
+        hadSavedClip: record.hasSavedClip,
+        clipHash: record.hasSavedClip ? record.savedClipHash : null,
+        etag: record.hasSavedClip ? record.savedClipEtag : record.serverEtag,
+      };
       record.captureState = "requesting_mic";
       record.captureCancelled = false;
       record.captureError = "";
@@ -1340,7 +1423,7 @@ export function createPronunciationController(options = {}) {
           notify(record.cardId);
           return;
         }
-        void uploadRecordedBlob(record.cardId, blob);
+        void uploadRecordedBlob(record.cardId, blob, captureBase);
       };
 
       recorder.onerror = () => {
