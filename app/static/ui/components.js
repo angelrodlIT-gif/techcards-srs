@@ -118,6 +118,15 @@ const ICON_PATHS = {
     ["path", { d: "M15.54 8.46a5 5 0 0 1 0 7.07" }],
     ["path", { d: "M19.07 4.93a10 10 0 0 1 0 14.14" }],
   ],
+  mic: [
+    ["rect", { x: 9, y: 2, width: 6, height: 11, rx: 3 }],
+    ["path", { d: "M5 10a7 7 0 0 0 14 0" }],
+    ["path", { d: "M12 17v5" }],
+    ["path", { d: "M8 22h8" }],
+  ],
+  square: [
+    ["rect", { x: 6, y: 6, width: 12, height: 12, rx: 2 }],
+  ],
   refresh: [
     ["path", { d: "M21 12a9 9 0 1 1-2.64-6.36" }],
     ["path", { d: "M21 3v6h-6" }],

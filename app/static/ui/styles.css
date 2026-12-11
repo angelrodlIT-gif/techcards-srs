@@ -3112,3 +3112,118 @@ select {
     --border: var(--border-strong);
   }
 }
+
+/* ==========================================================================
+   Pronunciation & Shadowing Panel
+   ========================================================================== */
+
+.pronunciation-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px;
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+}
+
+.pronunciation-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pronunciation-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pronunciation-steps {
+  margin: 0;
+  font-size: 0.8125rem;
+  color: var(--fg-secondary);
+}
+
+.pronunciation-row,
+.pronunciation-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.pronunciation-recording-box,
+.pronunciation-compare-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.pronunciation-consent-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  cursor: pointer;
+}
+
+.pronunciation-consent-input {
+  margin-top: 3px;
+  flex-shrink: 0;
+}
+
+.pronunciation-consent-label {
+  font-size: 0.84375rem;
+  color: var(--fg-secondary);
+  line-height: 1.45;
+}
+
+.pronunciation-saved-clip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pronunciation-feedback {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+}
+
+.pronunciation-feedback-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.pronunciation-terms {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pronunciation-term-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.pronunciation-notes-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.875rem;
+  color: var(--fg);
+}

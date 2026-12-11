@@ -22,6 +22,10 @@ import {
   toCancunDateKey,
 } from "./format.js";
 import {
+  createPronunciationController,
+  isPronunciationEligible,
+} from "./pronunciation.js";
+import {
   buildApproveErrorModalContent,
   buildApproveSourceModalContent,
   buildCaptureErrorModalContent,
@@ -280,9 +284,22 @@ function hasUnsavedMainFormInput() {
   return false;
 }
 
+const pronunciation = createPronunciationController({
+  api,
+  onStateChange(cardId) {
+    if (
+      state.view === "study" &&
+      state.study.card &&
+      String(state.study.card.card_id) === String(cardId)
+    ) {
+      render();
+    }
+  },
+});
+
 function render() {
   updateChrome();
-  const ctx = { state, actions };
+  const ctx = { state, actions, pronunciation };
   let content;
   switch (state.view) {
     case "study":
@@ -346,6 +363,7 @@ function loadDemoDataset(variant = "demo") {
   studyRequestSeq += 1;
   modal.close({ immediate: true });
   clearStudyAudio();
+  pronunciation.setDemoMode(true);
 
   state.demoMode = true;
   state.demoVariant = variant;
@@ -653,11 +671,18 @@ async function loadNextStudyCard() {
   study.loading = false;
   if (res.status === 204) {
     study.card = null;
+    pronunciation.openCard(null);
   } else if (res.ok) {
     study.card = res.data;
+    if (isPronunciationEligible(study.card)) {
+      pronunciation.openCard(study.card.card_id);
+    } else {
+      pronunciation.openCard(null);
+    }
   } else {
     study.card = null;
     study.error = res.error;
+    pronunciation.openCard(null);
   }
   render();
 }
@@ -835,6 +860,7 @@ const actions = {
   navigate(view, opts = {}) {
     if (state.view === "study" && view !== "study") {
       clearStudyAudio();
+      pronunciation.openCard(null);
     }
     state.view = view;
     if (opts.tab) state.createTab = opts.tab;
@@ -890,6 +916,7 @@ const actions = {
       studyRequestSeq += 1;
       modal.close({ immediate: true });
       clearStudyAudio();
+      pronunciation.setDemoMode(false);
       state.demoMode = false;
       state.demoData = null;
       state.loadingInitial = true;
@@ -1989,6 +2016,10 @@ function init() {
     loadDemoDataset(dataParam);
     return;
   }
+
+  window.addEventListener("pageshow", (event) => {
+    pronunciation.handlePageShow(Boolean(event.persisted));
+  });
 
   render();
   refreshAll();
