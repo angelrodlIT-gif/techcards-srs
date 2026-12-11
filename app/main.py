@@ -51,8 +51,10 @@ from app.pronunciation import (
     MEDIA_TYPES,
     TTL,
     PreconditionFailedError,
+    UploadCanceledError,
     comparison,
     format_etag,
+    parse_upload_take_id,
     recordings,
     require_loopback,
 )
@@ -586,6 +588,9 @@ async def upload_pronunciation_recording(
 ):
     if_match = request.headers.get("if-match")
     if_none_match = request.headers.get("if-none-match")
+    upload_take_id = parse_upload_take_id(
+        request.headers.get("x-upload-take-id"), "X-Upload-Take-Id"
+    )
 
     def snapshot():
         try:
@@ -594,6 +599,8 @@ async def upload_pronunciation_recording(
             db.rollback()
 
     initial = await run_in_threadpool(snapshot)
+    if recordings.is_upload_canceled(card_id, upload_take_id):
+        raise HTTPException(410, "Recording upload was canceled")
     media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if media_type not in MEDIA_TYPES:
         raise HTTPException(415, "Unsupported recording media type")
@@ -628,7 +635,10 @@ async def upload_pronunciation_recording(
                     bytes(audio),
                     if_match=if_match,
                     if_none_match=if_none_match,
+                    upload_take_id=upload_take_id,
                 )
+            except UploadCanceledError as exc:
+                raise HTTPException(410, str(exc)) from exc
             except PreconditionFailedError as exc:
                 raise HTTPException(412, str(exc)) from exc
         finally:
@@ -637,6 +647,8 @@ async def upload_pronunciation_recording(
     etag = await run_in_threadpool(store_if_current)
     response.headers["ETag"] = etag
     response.headers["Cache-Control"] = "no-store"
+    if upload_take_id is not None:
+        response.headers["X-Upload-Take-Id"] = upload_take_id
     return PronunciationRecordingOut(
         card_id=card_id, media_type=media_type, size_bytes=len(audio), expires_in_seconds=TTL
     )
@@ -645,23 +657,27 @@ async def upload_pronunciation_recording(
 @app.get("/study/{card_id}/pronunciation/recording", response_class=Response)
 def get_pronunciation_recording(card_id: int, db: DB, request: Request):
     key = recording_key(pronunciation_card(db, card_id, request))
-    clip = recordings.get_with_etag(key)
+    clip = recordings.get_with_metadata(key)
     if clip is None:
         raise HTTPException(
             404,
             "Recording not found",
             headers={"ETag": format_etag(key[1], None), "Cache-Control": "no-store"},
         )
-    media_type, audio, etag = clip
-    return Response(
-        audio, media_type=media_type, headers={"Cache-Control": "no-store", "ETag": etag}
-    )
+    media_type, audio, etag, upload_take_id = clip
+    headers = {"Cache-Control": "no-store", "ETag": etag}
+    if upload_take_id is not None:
+        headers["X-Upload-Take-Id"] = upload_take_id
+    return Response(audio, media_type=media_type, headers=headers)
 
 
 @app.delete("/study/{card_id}/pronunciation/recording", status_code=204)
 def delete_pronunciation_recording(card_id: int, db: DB, request: Request):
     key = recording_key(pronunciation_card(db, card_id, request))
     if_match = request.headers.get("if-match")
+    cancel_upload_id = parse_upload_take_id(
+        request.headers.get("x-cancel-upload-id"), "X-Cancel-Upload-Id"
+    )
     result = db.execute(
         update(Card)
         .where(Card.id == key[0], Card.pronunciation_revision == key[1])
@@ -669,8 +685,24 @@ def delete_pronunciation_recording(card_id: int, db: DB, request: Request):
     )
     if result.rowcount != 1:
         db.rollback()
+        if cancel_upload_id is not None:
+            recordings.cancel_upload(card_id, cancel_upload_id)
         raise HTTPException(409, "Card changed during recording deletion; retry deletion")
-    if if_match is not None and not recordings.matches(key, if_match=if_match):
+    if cancel_upload_id is not None:
+        recordings.cancel_upload(card_id, cancel_upload_id)
+        if if_match is None:
+            if not recordings.has_upload_take(key, cancel_upload_id):
+                db.rollback()
+                return Response(status_code=204, headers={"Cache-Control": "no-store"})
+        else:
+            if not recordings.matches(key, if_match=if_match):
+                db.rollback()
+                raise HTTPException(412, "Recording state changed; reload before deleting")
+            clip_take_id = recordings.current_upload_take_id(key)
+            if clip_take_id is not None and clip_take_id != cancel_upload_id:
+                db.rollback()
+                raise HTTPException(412, "Recording state changed; reload before deleting")
+    elif if_match is not None and not recordings.matches(key, if_match=if_match):
         db.rollback()
         raise HTTPException(412, "Recording state changed; reload before deleting")
     db.commit()

@@ -338,7 +338,7 @@ export const api = {
   async uploadPronunciationRecording(
     cardId,
     blob,
-    { mediaType = "", ifMatch = "", ifNoneMatch = "", signal } = {}
+    { mediaType = "", ifMatch = "", ifNoneMatch = "", uploadTakeId = "", signal } = {}
   ) {
     const headers = {
       "recording-consent": "true",
@@ -346,6 +346,7 @@ export const api = {
     };
     if (ifMatch) headers["If-Match"] = ifMatch;
     if (ifNoneMatch) headers["If-None-Match"] = ifNoneMatch;
+    if (uploadTakeId) headers["X-Upload-Take-Id"] = uploadTakeId;
 
     let res;
     try {
@@ -357,12 +358,28 @@ export const api = {
       });
     } catch (err) {
       if (err?.name === "AbortError") {
-        return { ok: false, status: -1, data: null, etag: "", error: "Solicitud cancelada", aborted: true };
+        return {
+          ok: false,
+          status: -1,
+          data: null,
+          etag: "",
+          uploadTakeId: "",
+          error: "Solicitud cancelada",
+          aborted: true,
+        };
       }
-      return { ok: false, status: 0, data: null, etag: "", error: formatApiError(0, null) };
+      return {
+        ok: false,
+        status: 0,
+        data: null,
+        etag: "",
+        uploadTakeId: "",
+        error: formatApiError(0, null),
+      };
     }
 
     const etag = res.headers?.get?.("etag") || "";
+    const respTakeId = res.headers?.get?.("x-upload-take-id") || "";
     const { raw, bodyAborted } = await readTextSafely(res);
     const data = parseJsonDetail(raw);
     return {
@@ -370,6 +387,7 @@ export const api = {
       status: res.status,
       data,
       etag,
+      uploadTakeId: respTakeId,
       bodyAborted,
       error: res.ok ? "" : formatApiError(res.status, data),
     };
@@ -390,6 +408,7 @@ export const api = {
           blob: null,
           mediaType: "",
           etag: "",
+          uploadTakeId: "",
           error: "Solicitud cancelada",
           aborted: true,
         };
@@ -400,11 +419,13 @@ export const api = {
         blob: null,
         mediaType: "",
         etag: "",
+        uploadTakeId: "",
         error: formatApiError(0, null),
       };
     }
 
     const etag = res.headers?.get?.("etag") || "";
+    const uploadTakeId = res.headers?.get?.("x-upload-take-id") || "";
     const mediaType = (res.headers?.get?.("content-type") || "").split(";")[0].trim().toLowerCase();
     if (!res.ok) {
       const { raw, bodyAborted } = await readTextSafely(res);
@@ -415,13 +436,22 @@ export const api = {
         blob: null,
         mediaType: "",
         etag,
+        uploadTakeId,
         bodyAborted,
         error: formatApiError(res.status, data),
       };
     }
     try {
       const blob = await res.blob();
-      return { ok: true, status: res.status, blob, mediaType: mediaType || blob?.type || "audio/webm", etag, error: "" };
+      return {
+        ok: true,
+        status: res.status,
+        blob,
+        mediaType: mediaType || blob?.type || "audio/webm",
+        etag,
+        uploadTakeId,
+        error: "",
+      };
     } catch (err) {
       if (err?.name === "AbortError") {
         return {
@@ -430,6 +460,7 @@ export const api = {
           blob: null,
           mediaType,
           etag,
+          uploadTakeId,
           error: "Solicitud cancelada",
           aborted: true,
         };
@@ -440,19 +471,25 @@ export const api = {
         blob: null,
         mediaType: "",
         etag,
+        uploadTakeId,
         error: formatApiError(0, null),
       };
     }
   },
 
-  deletePronunciationRecording(cardId, { ifMatch = "", signal } = {}) {
+  deletePronunciationRecording(cardId, { ifMatch = "", cancelUploadId = "", signal } = {}) {
     const headers = {};
     if (ifMatch) headers["If-Match"] = ifMatch;
+    if (cancelUploadId) headers["X-Cancel-Upload-Id"] = cancelUploadId;
     return apiRequest(`/study/${encodeURIComponent(cardId)}/pronunciation/recording`, {
       method: "DELETE",
       headers,
       signal,
     });
+  },
+
+  cancelPronunciationUpload(cardId, uploadTakeId, { signal } = {}) {
+    return this.deletePronunciationRecording(cardId, { cancelUploadId: uploadTakeId, signal });
   },
 
   comparePronunciation(cardId, payload, { signal } = {}) {

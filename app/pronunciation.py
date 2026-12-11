@@ -1,4 +1,5 @@
 import re
+import time
 from collections import OrderedDict
 from threading import Lock, Timer
 from uuid import uuid4
@@ -10,7 +11,9 @@ from app.schemas import PronunciationCompareInput, PronunciationCompareOut
 
 MAX_BYTES = 512 * 1024
 MAX_CLIPS = 32
+MAX_CANCELED_UPLOADS = 512
 TTL = 3600
+UPLOAD_TAKE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 MEDIA_TYPES = {"audio/webm", "audio/ogg", "audio/wav", "audio/x-wav", "audio/mpeg", "audio/mp4"}
 PROXY_HEADERS = frozenset(
     {
@@ -30,6 +33,21 @@ RecordingKey = tuple[int, str | None]
 
 class PreconditionFailedError(Exception):
     """Raised when an If-Match or If-None-Match precondition does not match."""
+
+
+class UploadCanceledError(Exception):
+    """Raised when an upload's X-Upload-Take-Id was already canceled."""
+
+
+def parse_upload_take_id(value: str | None, header_name: str) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if not UPLOAD_TAKE_ID_RE.fullmatch(cleaned):
+        raise HTTPException(422, f"Invalid {header_name} header")
+    return cleaned
 
 
 def format_etag(revision: str | None, take_id: str | None = None) -> str:
@@ -69,7 +87,46 @@ def _matches_preconditions(
 class RecordingStore:
     def __init__(self):
         self._lock = Lock()
-        self._clips: OrderedDict[RecordingKey, tuple[str, bytes, str, Timer]] = OrderedDict()
+        self._clips: OrderedDict[RecordingKey, tuple[str, bytes, str, Timer, str | None]] = (
+            OrderedDict()
+        )
+        self._canceled_uploads: OrderedDict[tuple[int, str], float] = OrderedDict()
+
+    def _prune_canceled_locked(self, now: float) -> None:
+        while self._canceled_uploads:
+            oldest_key, expires_at = next(iter(self._canceled_uploads.items()))
+            if expires_at > now:
+                break
+            self._canceled_uploads.pop(oldest_key, None)
+
+    def cancel_upload(self, card_id: int, upload_take_id: str) -> None:
+        with self._lock:
+            now = time.monotonic()
+            self._prune_canceled_locked(now)
+            token = (card_id, upload_take_id)
+            self._canceled_uploads[token] = now + TTL
+            self._canceled_uploads.move_to_end(token)
+            while len(self._canceled_uploads) > MAX_CANCELED_UPLOADS:
+                self._canceled_uploads.popitem(last=False)
+
+    def is_upload_canceled(self, card_id: int, upload_take_id: str | None) -> bool:
+        if not upload_take_id:
+            return False
+        with self._lock:
+            now = time.monotonic()
+            self._prune_canceled_locked(now)
+            expires_at = self._canceled_uploads.get((card_id, upload_take_id))
+            return expires_at is not None and expires_at > now
+
+    def current_upload_take_id(self, key: RecordingKey) -> str | None:
+        with self._lock:
+            clip = self._clips.get(key)
+            return clip[4] if clip is not None else None
+
+    def has_upload_take(self, key: RecordingKey, upload_take_id: str) -> bool:
+        with self._lock:
+            clip = self._clips.get(key)
+            return clip is not None and clip[4] == upload_take_id
 
     def current_etag(self, key: RecordingKey) -> str:
         with self._lock:
@@ -99,6 +156,7 @@ class RecordingStore:
         *,
         if_match: str | None = None,
         if_none_match: str | None = None,
+        upload_take_id: str | None = None,
     ) -> str:
         def expire():
             with self._lock:
@@ -110,6 +168,12 @@ class RecordingStore:
         timer = Timer(TTL, expire)
         timer.daemon = True
         with self._lock:
+            if upload_take_id is not None:
+                now = time.monotonic()
+                self._prune_canceled_locked(now)
+                expires_at = self._canceled_uploads.get((key[0], upload_take_id))
+                if expires_at is not None and expires_at > now:
+                    raise UploadCanceledError("Recording upload was canceled")
             existing = self._clips.get(key)
             exists = existing is not None
             current = existing[2] if exists else format_etag(key[1], None)
@@ -121,23 +185,29 @@ class RecordingStore:
                 # Replace in place atomically under self._lock so capacity is never
                 # exceeded and no unrelated clip can be evicted by interleaved inserts.
                 existing[3].cancel()
-                self._clips[key] = (media_type, audio, etag, timer)
+                self._clips[key] = (media_type, audio, etag, timer, upload_take_id)
                 self._clips.move_to_end(key)
             else:
                 while len(self._clips) >= MAX_CLIPS:
-                    _, (_, _, _, oldest) = self._clips.popitem(last=False)
+                    _, (_, _, _, oldest, _) = self._clips.popitem(last=False)
                     oldest.cancel()
-                self._clips[key] = (media_type, audio, etag, timer)
+                self._clips[key] = (media_type, audio, etag, timer, upload_take_id)
             timer.start()
         return etag
 
-    def get_with_etag(self, key: RecordingKey) -> tuple[str, bytes, str] | None:
+    def get_with_metadata(self, key: RecordingKey) -> tuple[str, bytes, str, str | None] | None:
         with self._lock:
             clip = self._clips.get(key)
             if clip is None:
                 return None
             self._clips.move_to_end(key)
-            return clip[0], clip[1], clip[2]
+            return clip[0], clip[1], clip[2], clip[4]
+
+    def get_with_etag(self, key: RecordingKey) -> tuple[str, bytes, str] | None:
+        clip = self.get_with_metadata(key)
+        if clip is None:
+            return None
+        return clip[0], clip[1], clip[2]
 
     def get(self, key: RecordingKey) -> tuple[str, bytes] | None:
         clip = self.get_with_etag(key)
@@ -149,7 +219,7 @@ class RecordingStore:
         with self._lock:
             return {
                 key: (media_type, audio)
-                for key, (media_type, audio, _, _) in self._clips.items()
+                for key, (media_type, audio, _, _, _) in self._clips.items()
                 if key in keys
             }
 
@@ -170,9 +240,10 @@ class RecordingStore:
 
     def clear(self):
         with self._lock:
-            for _, _, _, timer in self._clips.values():
+            for _, _, _, timer, _ in self._clips.values():
                 timer.cancel()
             self._clips.clear()
+            self._canceled_uploads.clear()
 
 
 recordings = RecordingStore()

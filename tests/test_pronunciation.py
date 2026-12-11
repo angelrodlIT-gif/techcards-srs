@@ -373,3 +373,92 @@ def test_atomic_cache_replacement_at_max_clips_capacity():
         assert keys[1] in remaining and keys[2] in remaining and keys[3] in remaining
     finally:
         store.clear()
+
+
+def test_upload_take_id_and_cancel_tombstone(client):
+    deck = client.post("/decks", json={"name": "UploadTakeId"}).json()
+    card = client.post(
+        "/cards",
+        json={"deck_id": deck["id"], "front": "Repeat", "back": "Deploy the service"},
+    ).json()
+    recording = f"/study/{card['id']}/pronunciation/recording"
+
+    # Invalid header value is rejected with 422
+    bad = client.post(
+        recording,
+        content=b"bad",
+        headers={**HEADERS, "X-Upload-Take-Id": 'bad "take" id'},
+    )
+    assert bad.status_code == 422
+
+    # Backwards compatibility: omitting X-Upload-Take-Id succeeds and omits response header
+    legacy = client.post(recording, content=b"legacy", headers=HEADERS)
+    assert legacy.status_code == 201
+    assert "x-upload-take-id" not in legacy.headers
+    legacy_get = client.get(recording)
+    assert legacy_get.status_code == 200
+    assert "x-upload-take-id" not in legacy_get.headers
+    assert client.delete(recording).status_code == 204
+
+    # POST with X-Upload-Take-Id echoes it on POST and GET
+    up_c = client.post(
+        recording,
+        content=b"same-bytes",
+        headers={**HEADERS, "If-None-Match": "*", "X-Upload-Take-Id": "take-tab2-c"},
+    )
+    assert up_c.status_code == 201
+    assert up_c.headers.get("x-upload-take-id") == "take-tab2-c"
+    etag_c = up_c.headers["etag"]
+
+    got_c = client.get(recording)
+    assert got_c.status_code == 200
+    assert got_c.headers.get("x-upload-take-id") == "take-tab2-c"
+    assert got_c.headers.get("etag") == etag_c
+
+    # Canceling another tab's withdrawn upload ID does NOT delete tab 2's clip C
+    cancel_b = client.delete(recording, headers={"X-Cancel-Upload-Id": "take-tab1-b"})
+    assert cancel_b.status_code == 204
+    still_c = client.get(recording)
+    assert still_c.status_code == 200
+    assert still_c.headers.get("etag") == etag_c
+    assert still_c.headers.get("x-upload-take-id") == "take-tab2-c"
+
+    # A late POST carrying the canceled X-Upload-Take-Id is rejected with 410 Gone
+    late_b = client.post(
+        recording,
+        content=b"same-bytes",
+        headers={**HEADERS, "X-Upload-Take-Id": "take-tab1-b"},
+    )
+    assert late_b.status_code == 410
+    assert client.get(recording).headers.get("etag") == etag_c
+
+    # Conditional DELETE with mismatched X-Cancel-Upload-Id + current ETag fails with 412
+    # and preserves clip C while tombstoning the canceled upload ID
+    mismatch = client.delete(
+        recording,
+        headers={"If-Match": etag_c, "X-Cancel-Upload-Id": "take-other-d"},
+    )
+    assert mismatch.status_code == 412
+    assert client.get(recording).headers.get("etag") == etag_c
+    assert (
+        client.post(
+            recording,
+            content=b"late-d",
+            headers={**HEADERS, "X-Upload-Take-Id": "take-other-d"},
+        ).status_code
+        == 410
+    )
+
+    # Canceling the actual currently stored upload ID deletes it cleanly
+    cancel_c = client.delete(recording, headers={"X-Cancel-Upload-Id": "take-tab2-c"})
+    assert cancel_c.status_code == 204
+    assert client.get(recording).status_code == 404
+    # Retrying the canceled upload ID after deletion is still rejected with 410 Gone
+    assert (
+        client.post(
+            recording,
+            content=b"same-bytes",
+            headers={**HEADERS, "If-None-Match": "*", "X-Upload-Take-Id": "take-tab2-c"},
+        ).status_code
+        == 410
+    )

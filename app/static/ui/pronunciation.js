@@ -17,6 +17,7 @@ export const MAX_PRONUNCIATION_CHARS = 1000;
 
 const STORAGE_PREFIX = "techcards:pronunciation:v1:";
 const MAX_TOMBSTONES = 24;
+const MAX_WITHDRAWN_MARKERS = 32;
 const DEFAULT_CLEANUP_DELAY_MS = 1500;
 const DEFAULT_MAX_BACKGROUND_404_POLLS = 12;
 const DEFAULT_MAX_ACTIVE_404_POLLS = 40;
@@ -141,7 +142,11 @@ export function createPronunciationController(deps = {}) {
 
   function nextTakeId() {
     takeSeq += 1;
-    return `take-${Date.now()}-${takeSeq}`;
+    if (globalThis.crypto?.randomUUID) {
+      return `take-${globalThis.crypto.randomUUID()}`;
+    }
+    const rand = Math.random().toString(36).slice(2, 10);
+    return `take-${Date.now()}-${takeSeq}-${rand}`;
   }
 
   /* ------------------------------------------------------------------------
@@ -183,6 +188,9 @@ export function createPronunciationController(deps = {}) {
     } else {
       list.push(marker);
     }
+    if (list.length > MAX_WITHDRAWN_MARKERS) {
+      list.splice(0, list.length - MAX_WITHDRAWN_MARKERS);
+    }
     writeStorageArray(`withdrawn:${cardId}`, list);
   }
 
@@ -191,13 +199,13 @@ export function createPronunciationController(deps = {}) {
     writeStorageArray(`withdrawn:${cardId}`, list);
   }
 
-  function matchWithdrawnMarker(cardId, etag, hash) {
+  function matchWithdrawnMarker(cardId, etag, uploadTakeId) {
     const list = getWithdrawnMarkers(cardId);
     for (const marker of list) {
       if (etag && marker.etag && marker.etag === etag) {
         return marker;
       }
-      if (!marker.etag && hash && marker.hash === hash && (!etag || etag !== marker.baseEtag)) {
+      if (uploadTakeId && marker.id && marker.id === uploadTakeId) {
         return marker;
       }
     }
@@ -230,6 +238,7 @@ export function createPronunciationController(deps = {}) {
   function createRecord(cardId) {
     return {
       cardId: String(cardId),
+      isOpen: false,
       pollyOptIn: false,
       refAudioLoading: false,
       refAudioUrl: "",
@@ -244,13 +253,14 @@ export function createPronunciationController(deps = {}) {
       recordingError: "",
       conflictNotice: "",
       restoreState: "idle", // idle | loading | done | error
-      displayedClip: null, // { url, blob, mediaType, etag, hash, sizeBytes }
+      displayedClip: null, // { url, blob, mediaType, etag, uploadTakeId, hash, sizeBytes }
       displayedEtag: "",
       serverEmptyEtag: "",
-      lastKnownGoodClip: null, // { blob, mediaType, etag, hash, sizeBytes }
+      lastKnownGoodClip: null, // { blob, mediaType, etag, uploadTakeId, hash, sizeBytes }
       mutationSeq: 0,
       lastUploadCompletedSeq: 0,
       lastDeleteSeq: 0,
+      activeCaptureToken: 0,
       activeCapture: null,
       activeUpload: null,
       cleanupTimer: null,
@@ -300,17 +310,18 @@ export function createPronunciationController(deps = {}) {
       blob: clipInfo.blob,
       mediaType: clipInfo.mediaType || clipInfo.blob?.type || "audio/webm",
       etag: clipInfo.etag || "",
+      uploadTakeId: clipInfo.uploadTakeId || "",
       hash: clipInfo.hash || "",
       sizeBytes: clipInfo.sizeBytes ?? clipInfo.blob?.size ?? 0,
     };
     rec.displayedEtag = clipInfo.etag || "";
   }
 
-  function clearStaleRecordedCompare(rec) {
+  function invalidateRecordedCompare(rec) {
+    rec.compareSeq += 1;
+    rec.compareLoading = false;
     if (rec.compareResult?.recording_status === "recorded") {
       rec.compareResult = null;
-      rec.compareSeq += 1;
-      rec.compareLoading = false;
     }
   }
 
@@ -325,6 +336,7 @@ export function createPronunciationController(deps = {}) {
   function teardownCapture(rec) {
     const capture = rec.activeCapture;
     if (!capture) return;
+    rec.activeCaptureToken += 1;
     capture.aborted = true;
     rec.activeCapture = null;
     stopTracksSafely(capture.stream);
@@ -378,6 +390,7 @@ export function createPronunciationController(deps = {}) {
     rec.cleanupInFlight = true;
     const reqDeleteSeq = rec.lastDeleteSeq;
     const reqUploadSeq = rec.lastUploadCompletedSeq;
+    let shouldReconcileAfterCleanup = false;
     try {
       const res = await api.getPronunciationRecording(rec.cardId);
 
@@ -405,19 +418,16 @@ export function createPronunciationController(deps = {}) {
           if (!rec.activeUpload && !rec.activeCapture) {
             rec.recordingPhase = "idle";
           }
-          clearStaleRecordedCompare(rec);
+          invalidateRecordedCompare(rec);
           notify();
         }
         rec.cleanup404Streak += 1;
         const limit = rec.cardId === activeCardId ? maxActive404Polls : maxBackground404Polls;
-        // Keep polling while learner stays on the card rather than dropping after 2 404s (#158).
+        // Stop active polling after the bounded window, but keep withdrawal markers persisted
+        // so a late-committing upload is never exposed as playable on future reconcile/open.
         if (rec.cleanup404Streak < limit && getWithdrawnMarkers(rec.cardId).length > 0) {
           scheduleWithdrawnCleanup(rec);
         } else {
-          // Prune only after generous poll window expires.
-          for (const m of markers) {
-            removeWithdrawnMarker(rec.cardId, m.id);
-          }
           clearCleanupTimer(rec);
         }
         return;
@@ -425,20 +435,11 @@ export function createPronunciationController(deps = {}) {
 
       if (res.ok && res.blob) {
         rec.cleanup404Streak = 0;
-        const hash = await hashBlob(res.blob);
-
-        // Re-check sequence after async hash (#156).
-        if (rec.lastDeleteSeq !== reqDeleteSeq || rec.lastUploadCompletedSeq !== reqUploadSeq) {
-          if (getWithdrawnMarkers(rec.cardId).length > 0) {
-            scheduleWithdrawnCleanup(rec);
-          }
-          return;
-        }
-
-        const matched = matchWithdrawnMarker(rec.cardId, res.etag, hash);
+        const matched = matchWithdrawnMarker(rec.cardId, res.etag, res.uploadTakeId);
         if (matched) {
           const delRes = await api.deletePronunciationRecording(rec.cardId, {
             ifMatch: res.etag || "",
+            cancelUploadId: matched.id,
           });
           if (delRes.status === 204) {
             addDeletionTombstone(rec.cardId, res.etag);
@@ -452,7 +453,7 @@ export function createPronunciationController(deps = {}) {
             if (rec.lastKnownGoodClip && (!res.etag || rec.lastKnownGoodClip.etag === res.etag)) {
               rec.lastKnownGoodClip = null;
             }
-            clearStaleRecordedCompare(rec);
+            invalidateRecordedCompare(rec);
             notify();
           } else if (delRes.status === 412) {
             // Another tab replaced or deleted the withdrawn clip; re-verify cleanly.
@@ -465,23 +466,30 @@ export function createPronunciationController(deps = {}) {
           }
           if (getWithdrawnMarkers(rec.cardId).length > 0) {
             scheduleWithdrawnCleanup(rec);
+          } else if (rec.isOpen && !rec.activeUpload && !rec.activeCapture) {
+            // Refresh the slot so any newer take C saved by another tab while DELETE 204
+            // was in flight is discovered and displayed with its Delete control.
+            shouldReconcileAfterCleanup = true;
           }
-          return;
-        }
-
-        // Current server clip is NOT the withdrawn take (e.g., existing take A or newer take C).
-        // NEVER delete take A or take C (#144, #148).
-        const hasUncertainMarker = getWithdrawnMarkers(rec.cardId).some((m) => !m.etag);
-        if (hasUncertainMarker) {
-          rec.cleanup404Streak += 1;
-          const limit = rec.cardId === activeCardId ? maxActive404Polls : maxBackground404Polls;
-          if (rec.cleanup404Streak < limit) {
-            scheduleWithdrawnCleanup(rec);
+        } else {
+          // Current server clip is NOT the withdrawn take (e.g., existing take A or newer take C).
+          // NEVER delete take A or take C (#144, #148).
+          const hasUncertainMarker = getWithdrawnMarkers(rec.cardId).some((m) => !m.etag);
+          if (hasUncertainMarker) {
+            rec.cleanup404Streak += 1;
+            const limit = rec.cardId === activeCardId ? maxActive404Polls : maxBackground404Polls;
+            if (rec.cleanup404Streak < limit) {
+              scheduleWithdrawnCleanup(rec);
+            }
           }
         }
       }
     } finally {
       rec.cleanupInFlight = false;
+    }
+
+    if (shouldReconcileAfterCleanup && rec.isOpen && !rec.activeUpload && !rec.activeCapture) {
+      await reconcileCard(rec.cardId, { reason: "cleanup-204" });
     }
   }
 
@@ -517,7 +525,7 @@ export function createPronunciationController(deps = {}) {
       rec.restoreState = "done";
       if (rec.displayedClip) {
         setDisplayedClip(rec, null);
-        clearStaleRecordedCompare(rec);
+        invalidateRecordedCompare(rec);
       }
       if (!rec.activeUpload && !rec.activeCapture) {
         rec.recordingPhase = "idle";
@@ -544,11 +552,36 @@ export function createPronunciationController(deps = {}) {
       res.etag &&
       rec.displayedClip.etag === res.etag &&
       !isTombstoned(rec.cardId, res.etag) &&
-      !matchWithdrawnMarker(rec.cardId, res.etag, rec.displayedClip.hash)
+      !matchWithdrawnMarker(rec.cardId, res.etag, res.uploadTakeId || rec.displayedClip.uploadTakeId)
     ) {
       if (rec.restoreState !== "done") {
         rec.restoreState = "done";
       }
+      return;
+    }
+
+    if (isTombstoned(rec.cardId, res.etag)) {
+      rec.restoreState = "done";
+      if (rec.displayedClip && rec.displayedClip.etag === res.etag) {
+        setDisplayedClip(rec, null);
+        if (!rec.activeUpload && !rec.activeCapture) rec.recordingPhase = "idle";
+        notify();
+      }
+      return;
+    }
+
+    const matchedWithdrawn = matchWithdrawnMarker(rec.cardId, res.etag, res.uploadTakeId);
+    if (matchedWithdrawn) {
+      // Never expose a withdrawn take as saved; immediately trigger conditional cleanup (#142, #150, #152, #156).
+      rec.restoreState = "done";
+      if (rec.displayedClip && rec.displayedClip.etag === res.etag) {
+        setDisplayedClip(rec, null);
+      }
+      if (!rec.activeUpload && !rec.activeCapture) {
+        rec.recordingPhase = rec.displayedClip ? "saved" : "idle";
+      }
+      notify();
+      await runWithdrawnCleanup(rec);
       return;
     }
 
@@ -572,9 +605,7 @@ export function createPronunciationController(deps = {}) {
       return;
     }
 
-    const matchedWithdrawn = matchWithdrawnMarker(rec.cardId, res.etag, hash);
-    if (matchedWithdrawn) {
-      // Never expose a withdrawn take as saved; immediately trigger conditional cleanup (#142, #150, #152, #156).
+    if (matchWithdrawnMarker(rec.cardId, res.etag, res.uploadTakeId)) {
       rec.restoreState = "done";
       if (rec.displayedClip && rec.displayedClip.etag === res.etag) {
         setDisplayedClip(rec, null);
@@ -587,14 +618,14 @@ export function createPronunciationController(deps = {}) {
       return;
     }
 
-    // Also avoid promoting an unknown ETag if an un-hashed withdrawal marker is pending (#150).
+    // Also avoid promoting an unknown ETag if an untagged withdrawal marker is pending (#150).
     const pendingMarkers = getWithdrawnMarkers(rec.cardId);
     if (
       pendingMarkers.length > 0 &&
       res.etag &&
       res.etag !== rec.displayedEtag &&
       res.etag !== rec.lastKnownGoodClip?.etag &&
-      pendingMarkers.some((m) => !m.hash && !m.etag)
+      pendingMarkers.some((m) => !m.id && !m.etag)
     ) {
       scheduleWithdrawnCleanup(rec);
       return;
@@ -606,6 +637,7 @@ export function createPronunciationController(deps = {}) {
       blob: res.blob,
       mediaType: res.mediaType || res.blob?.type || "audio/webm",
       etag: res.etag || "",
+      uploadTakeId: res.uploadTakeId || "",
       hash,
       sizeBytes: res.blob?.size ?? 0,
     };
@@ -627,12 +659,16 @@ export function createPronunciationController(deps = {}) {
 
   function openCard(cardId) {
     const id = String(cardId || "");
+    if (activeCardId && activeCardId !== id) {
+      getRecord(activeCardId).isOpen = false;
+    }
     if (!id) {
       activeCardId = "";
       return;
     }
     activeCardId = id;
     const rec = getRecord(id);
+    rec.isOpen = true;
     if (!isDemoMode()) {
       reconcileCard(id, { reason: "open" });
       if (getWithdrawnMarkers(id).length > 0) {
@@ -644,6 +680,7 @@ export function createPronunciationController(deps = {}) {
   function leaveCard() {
     if (activeCardId) {
       const rec = getRecord(activeCardId);
+      rec.isOpen = false;
       teardownCapture(rec);
       if (rec.refAudioUrl) {
         revokeUrlSafely(rec.refAudioUrl);
@@ -728,9 +765,7 @@ export function createPronunciationController(deps = {}) {
     rec.micAvailable = false;
     rec.micFallbackReason = reason;
     // Invalidate any in-flight Compare request so recorded-mode results cannot render in fallback mode (#136).
-    rec.compareSeq += 1;
-    rec.compareLoading = false;
-    clearStaleRecordedCompare(rec);
+    invalidateRecordedCompare(rec);
     if (rec.recordingPhase === "requesting_mic" || rec.recordingPhase === "recording" || rec.recordingPhase === "stopping") {
       rec.recordingPhase = rec.displayedClip ? "saved" : "idle";
     }
@@ -764,12 +799,14 @@ export function createPronunciationController(deps = {}) {
       upload.withdrawn = true;
       upsertWithdrawnMarker(rec.cardId, {
         id: upload.takeId,
-        hash: upload.hash,
         etag: null,
         baseEtag: upload.captureBaseEtag,
         createdAt: Date.now(),
       });
       upload.abortController.abort();
+      if (typeof api.cancelPronunciationUpload === "function") {
+        Promise.resolve(api.cancelPronunciationUpload(rec.cardId, upload.takeId)).catch(() => {});
+      }
       scheduleWithdrawnCleanup(rec);
     }
 
@@ -790,12 +827,14 @@ export function createPronunciationController(deps = {}) {
       return;
     }
 
-    // Cancel any previous capture so its late onstop is ignored (#142).
+    // Cancel any previous capture so its late onstop or getUserMedia rejection is ignored (#142).
     teardownCapture(rec);
 
     // Freeze captureBaseEtag at capture start (#156).
+    const captureToken = ++rec.activeCaptureToken;
     const captureBaseEtag = rec.displayedEtag || rec.serverEmptyEtag || "";
     const capture = {
+      token: captureToken,
       takeId: nextTakeId(),
       captureBaseEtag,
       mediaRecorder: null,
@@ -830,9 +869,10 @@ export function createPronunciationController(deps = {}) {
     try {
       stream = await mediaDevices.getUserMedia({ audio: true });
     } catch (err) {
-      if (rec.activeCapture === capture) {
-        rec.activeCapture = null;
+      if (captureToken !== rec.activeCaptureToken || capture.aborted || rec.activeCapture !== capture) {
+        return;
       }
+      rec.activeCapture = null;
       setMicrophoneFallback(
         cardId,
         err?.message || "Permiso de micrófono denegado; usando modo de transcripción/repetición en voz alta."
@@ -840,7 +880,12 @@ export function createPronunciationController(deps = {}) {
       return;
     }
 
-    if (capture.aborted || !rec.recordingConsent || rec.activeCapture !== capture) {
+    if (
+      captureToken !== rec.activeCaptureToken ||
+      capture.aborted ||
+      !rec.recordingConsent ||
+      rec.activeCapture !== capture
+    ) {
       stopTracksSafely(stream);
       return;
     }
@@ -984,6 +1029,7 @@ export function createPronunciationController(deps = {}) {
 
     const res = await api.uploadPronunciationRecording(rec.cardId, blob, {
       mediaType,
+      uploadTakeId: takeId,
       ...conditional,
       signal: abortController.signal,
     });
@@ -998,7 +1044,6 @@ export function createPronunciationController(deps = {}) {
         // Late commit: NEVER display as saved; record exact ETag and run conditional cleanup.
         upsertWithdrawnMarker(rec.cardId, {
           id: upload.takeId,
-          hash: upload.hash,
           etag: res.etag || null,
           baseEtag: upload.captureBaseEtag,
           createdAt: Date.now(),
@@ -1010,7 +1055,7 @@ export function createPronunciationController(deps = {}) {
       }
 
       if (res.status >= 400 && res.status < 500) {
-        // Definite rejection (including 412 even if body read was aborted — #160).
+        // Definite rejection (including 410/412 even if body read was aborted — #160).
         removeWithdrawnMarker(rec.cardId, upload.takeId);
         if (getWithdrawnMarkers(rec.cardId).length === 0) {
           clearCleanupTimer(rec);
@@ -1024,7 +1069,6 @@ export function createPronunciationController(deps = {}) {
       // Keep marker persisted and verify/clean up safely.
       upsertWithdrawnMarker(rec.cardId, {
         id: upload.takeId,
-        hash: upload.hash,
         etag: null,
         baseEtag: upload.captureBaseEtag,
         createdAt: Date.now(),
@@ -1040,8 +1084,12 @@ export function createPronunciationController(deps = {}) {
       rec.mutationSeq += 1;
       rec.lastUploadCompletedSeq = rec.mutationSeq;
 
+      const confirmedTakeId = res.uploadTakeId || takeId;
       // Check shared tombstones / withdrawn markers before making delayed 201 playable (#158).
-      if (isTombstoned(rec.cardId, res.etag) || matchWithdrawnMarker(rec.cardId, res.etag, hash)) {
+      if (
+        isTombstoned(rec.cardId, res.etag) ||
+        matchWithdrawnMarker(rec.cardId, res.etag, confirmedTakeId)
+      ) {
         rec.recordingPhase = rec.displayedClip ? "saved" : "idle";
         notify();
         await reconcileCard(rec.cardId, { reason: "post-tombstone" });
@@ -1052,6 +1100,7 @@ export function createPronunciationController(deps = {}) {
         blob,
         mediaType,
         etag: res.etag || "",
+        uploadTakeId: confirmedTakeId,
         hash,
         sizeBytes: blob.size,
       };
@@ -1102,7 +1151,7 @@ export function createPronunciationController(deps = {}) {
       setDisplayedClip(rec, null);
       rec.lastKnownGoodClip = null;
       rec.recordingPhase = "idle";
-      clearStaleRecordedCompare(rec);
+      invalidateRecordedCompare(rec);
       notify();
       return;
     }
@@ -1117,7 +1166,7 @@ export function createPronunciationController(deps = {}) {
       // Guard against a newer restored ETag (pageshow) or newer 201 upload (#138, #146, #158).
       if (!rec.displayedClip || !targetEtag || rec.displayedClip.etag === targetEtag) {
         setDisplayedClip(rec, null);
-        clearStaleRecordedCompare(rec);
+        invalidateRecordedCompare(rec);
         rec.recordingPhase = rec.activeUpload ? "uploading" : "idle";
       }
       if (!rec.lastKnownGoodClip || !targetEtag || rec.lastKnownGoodClip.etag === targetEtag) {

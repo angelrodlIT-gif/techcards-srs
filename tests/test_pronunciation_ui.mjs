@@ -811,6 +811,7 @@ test("#152 & #156 & #158 fresh tab respects shared withdrawn marker, polls past 
         blob: lateBlob,
         mediaType: "audio/webm",
         etag: '"rev1:lateB"',
+        uploadTakeId: "take-old",
         error: "",
       };
     },
@@ -989,4 +990,431 @@ test("#160 restore 404 during in-flight POST clears lastKnownGoodClip & delayed 
   });
   await flushMicrotasks(8);
   assert.equal(ctrl.getViewState("1").displayedEtag, '"rev2:takeB"');
+});
+
+/* ==========================================================================
+   Sol Round 1 Blocking Findings (1–5) Regression Tests
+   ========================================================================== */
+
+test("Sol-1: cleanup never deletes another tab's byte-identical clip with a different uploadTakeId", async () => {
+  const postDef = deferred();
+  const timers = makeFakeTimers();
+  const storage = makeMemoryStorage();
+  const identicalPayload = "same-audio-bytes";
+  const media = makeFakeMedia({ payload: identicalPayload });
+
+  let capturedUploadTakeId = "";
+  let deleteCalls = 0;
+  let serverClip = null;
+
+  const stubApi = makeStubApi({
+    getPronunciationRecording: async () => {
+      if (!serverClip) {
+        return {
+          ok: false,
+          status: 404,
+          blob: null,
+          mediaType: "",
+          etag: '"rev1:none"',
+          uploadTakeId: "",
+          error: "Not found",
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        blob: serverClip.blob,
+        mediaType: "audio/webm",
+        etag: serverClip.etag,
+        uploadTakeId: serverClip.uploadTakeId,
+        error: "",
+      };
+    },
+    uploadPronunciationRecording: (_id, _blob, opts) => {
+      capturedUploadTakeId = opts.uploadTakeId;
+      return postDef.promise;
+    },
+    deletePronunciationRecording: async (_id, { ifMatch, cancelUploadId }) => {
+      deleteCalls += 1;
+      assert.equal(ifMatch, serverClip?.etag);
+      assert.equal(cancelUploadId, capturedUploadTakeId);
+      serverClip = null;
+      return { ok: true, status: 204, data: null, etag: "", error: "" };
+    },
+  });
+
+  const ctrl = createPronunciationController({
+    api: stubApi,
+    mediaDevices: media.mediaDevices,
+    MediaRecorder: media.MediaRecorder,
+    URL: makeUrlTracker(),
+    storage,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+  });
+
+  ctrl.openCard("1");
+  await flushMicrotasks(6);
+
+  ctrl.setRecordingConsent("1", true);
+  await ctrl.startRecording("1");
+  ctrl.stopRecording("1");
+  await flushMicrotasks(8);
+  assert.ok(capturedUploadTakeId.startsWith("take-"));
+
+  // Tab 1 withdraws consent while upload is in flight (uncertain abort outcome)
+  ctrl.setRecordingConsent("1", false);
+  postDef.resolve({ ok: false, status: -1, data: null, etag: "", uploadTakeId: "", error: "Aborted", aborted: true });
+  await flushMicrotasks(8);
+
+  // Tab 2 saves a byte-identical clip C with a DIFFERENT uploadTakeId and ETag
+  serverClip = {
+    blob: new Blob([identicalPayload], { type: "audio/webm" }),
+    etag: '"rev1:tab2ClipC"',
+    uploadTakeId: "take-other-tab-C",
+  };
+
+  // Cleanup poll sees clip C -> MUST NOT delete clip C!
+  await timers.flushNext();
+  await flushMicrotasks(8);
+  assert.equal(deleteCalls, 0);
+  assert.ok(serverClip !== null);
+
+  // Reconciling displays Tab 2's clip C instead of hiding/deleting it
+  await ctrl.reconcileCard("1", { reason: "pageshow" });
+  assert.equal(ctrl.getViewState("1").displayedEtag, '"rev1:tab2ClipC"');
+  assert.equal(ctrl.getViewState("1").hasSavedRecording, true);
+  assert.equal(deleteCalls, 0);
+
+  // If the server actually holds the withdrawn take's uploadTakeId, cleanup DOES delete it
+  serverClip = {
+    blob: new Blob([identicalPayload], { type: "audio/webm" }),
+    etag: '"rev1:withdrawnTake"',
+    uploadTakeId: capturedUploadTakeId,
+  };
+  await ctrl._runWithdrawnCleanup("1");
+  await flushMicrotasks(8);
+  assert.equal(deleteCalls, 1);
+  assert.equal(serverClip, null);
+});
+
+test("Sol-2: withdrawal sends server cancel tombstone and persists marker past 40 empty checks", async () => {
+  const postDef = deferred();
+  const timers = makeFakeTimers();
+  const storage = makeMemoryStorage();
+  const media = makeFakeMedia({ payload: "late-commit-audio" });
+
+  let canceledUploadIds = [];
+  let capturedUploadTakeId = "";
+  let lateCommitted = false;
+  let deletedEtag = "";
+
+  const stubApi = makeStubApi({
+    getPronunciationRecording: async () => {
+      if (!lateCommitted || deletedEtag) {
+        return {
+          ok: false,
+          status: 404,
+          blob: null,
+          mediaType: "",
+          etag: '"rev1:none"',
+          uploadTakeId: "",
+          error: "Not found",
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        blob: new Blob(["late-commit-audio"], { type: "audio/webm" }),
+        mediaType: "audio/webm",
+        etag: '"rev1:lateWithdrawn"',
+        uploadTakeId: capturedUploadTakeId,
+        error: "",
+      };
+    },
+    uploadPronunciationRecording: (_id, _blob, opts) => {
+      capturedUploadTakeId = opts.uploadTakeId;
+      return postDef.promise;
+    },
+    cancelPronunciationUpload: async (_id, uploadTakeId) => {
+      canceledUploadIds.push(uploadTakeId);
+      return { ok: true, status: 204, data: null, etag: "", error: "" };
+    },
+    deletePronunciationRecording: async (_id, { ifMatch }) => {
+      deletedEtag = ifMatch;
+      return { ok: true, status: 204, data: null, etag: "", error: "" };
+    },
+  });
+
+  const ctrl1 = createPronunciationController({
+    api: stubApi,
+    mediaDevices: media.mediaDevices,
+    MediaRecorder: media.MediaRecorder,
+    URL: makeUrlTracker(),
+    storage,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+    maxActive404Polls: 5,
+  });
+
+  ctrl1.openCard("1");
+  await flushMicrotasks(6);
+
+  ctrl1.setRecordingConsent("1", true);
+  await ctrl1.startRecording("1");
+  ctrl1.stopRecording("1");
+  await flushMicrotasks(8);
+
+  // Withdraw consent -> immediately sends cancel tombstone AND persists marker
+  ctrl1.setRecordingConsent("1", false);
+  postDef.resolve({ ok: false, status: -1, data: null, etag: "", uploadTakeId: "", error: "Aborted", aborted: true });
+  await flushMicrotasks(8);
+  assert.deepEqual(canceledUploadIds, [capturedUploadTakeId]);
+
+  // Exhaust all 5 active 404 poll checks -> timer stops, but marker MUST remain persisted!
+  for (let i = 0; i < 6; i += 1) {
+    await timers.flushNext();
+    await flushMicrotasks(6);
+  }
+  assert.equal(timers.pendingCount(), 0);
+  assert.equal(ctrl1._getWithdrawnMarkers("1").length, 1);
+
+  // Now suppose the delayed upload commits late anyway; a fresh controller opens the card
+  lateCommitted = true;
+  const ctrl2 = createPronunciationController({
+    api: stubApi,
+    URL: makeUrlTracker(),
+    storage,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+  });
+
+  ctrl2.openCard("1");
+  await flushMicrotasks(12);
+
+  // Fresh controller MUST NEVER expose the late withdrawn take and MUST delete it
+  assert.equal(ctrl2.getViewState("1").displayedClip, null);
+  assert.notEqual(ctrl2.getViewState("1").recordingPhase, "saved");
+  assert.equal(deletedEtag, '"rev1:lateWithdrawn"');
+  assert.equal(ctrl2._getWithdrawnMarkers("1").length, 0);
+});
+
+test("Sol-3: delayed cleanup DELETE 204 reconciles open card so newer take C from another tab is displayed", async () => {
+  const storage = makeMemoryStorage();
+  const timers = makeFakeTimers();
+  const delDef = deferred();
+
+  storage.setItem(
+    "techcards:pronunciation:v1:withdrawn:1",
+    JSON.stringify([{ id: "take-withdrawn-B", etag: '"rev1:takeB"', baseEtag: "", createdAt: Date.now() }])
+  );
+
+  let serverClip = {
+    blob: new Blob(["withdrawn-b"], { type: "audio/webm" }),
+    etag: '"rev1:takeB"',
+    uploadTakeId: "take-withdrawn-B",
+  };
+
+  const stubApi = makeStubApi({
+    getPronunciationRecording: async () => ({
+      ok: true,
+      status: 200,
+      blob: serverClip.blob,
+      mediaType: "audio/webm",
+      etag: serverClip.etag,
+      uploadTakeId: serverClip.uploadTakeId,
+      error: "",
+    }),
+    deletePronunciationRecording: () => delDef.promise,
+  });
+
+  const ctrl = createPronunciationController({
+    api: stubApi,
+    URL: makeUrlTracker(),
+    storage,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+  });
+
+  // Open card -> reconcile detects withdrawn takeB and starts cleanup DELETE
+  ctrl.openCard("1");
+  await flushMicrotasks(8);
+  assert.equal(ctrl.getViewState("1").displayedClip, null);
+
+  // While DELETE 204 response is delayed, another tab saves newer take C on the server
+  serverClip = {
+    blob: new Blob(["newer-take-c"], { type: "audio/webm" }),
+    etag: '"rev2:takeC"',
+    uploadTakeId: "take-tab2-C",
+  };
+
+  // Delayed DELETE 204 arrives -> even with 0 remaining markers, open card reconciles and displays take C!
+  delDef.resolve({ ok: true, status: 204, data: null, etag: "", error: "" });
+  await flushMicrotasks(12);
+
+  assert.equal(ctrl._getWithdrawnMarkers("1").length, 0);
+  assert.equal(ctrl.getViewState("1").displayedEtag, '"rev2:takeC"');
+  assert.equal(ctrl.getViewState("1").hasSavedRecording, true);
+  assert.equal(ctrl.getViewState("1").recordingPhase, "saved");
+});
+
+test("Sol-4: in-flight Compare arriving after manual DELETE 204 or cleanup DELETE 204 is discarded", async () => {
+  // Part A: Manual DELETE 204 while Compare is in flight (before any compareResult exists)
+  const compareDefA = deferred();
+  const stubApiA = makeStubApi({
+    getPronunciationRecording: async () => ({
+      ok: true,
+      status: 200,
+      blob: new Blob(["take-a"], { type: "audio/webm" }),
+      mediaType: "audio/webm",
+      etag: '"rev1:takeA"',
+      uploadTakeId: "take-a",
+      error: "",
+    }),
+    comparePronunciation: () => compareDefA.promise,
+  });
+
+  const ctrlA = createPronunciationController({
+    api: stubApiA,
+    URL: makeUrlTracker(),
+    storage: makeMemoryStorage(),
+  });
+
+  ctrlA.openCard("1");
+  await flushMicrotasks(8);
+  assert.equal(ctrlA.getViewState("1").displayedEtag, '"rev1:takeA"');
+  assert.equal(ctrlA.getViewState("1").compareResult, null);
+
+  const cmpPromiseA = ctrlA.compare("1");
+  assert.equal(ctrlA.getViewState("1").compareLoading, true);
+
+  await ctrlA.deleteRecording("1");
+  assert.equal(ctrlA.getViewState("1").displayedClip, null);
+  assert.equal(ctrlA.getViewState("1").compareLoading, false);
+
+  compareDefA.resolve({
+    ok: true,
+    status: 200,
+    data: { recording_status: "recorded", has_recording: true },
+    error: "",
+  });
+  await cmpPromiseA;
+  assert.equal(ctrlA.getViewState("1").compareResult, null);
+
+  // Part B: Automatic cleanup DELETE 204 while Compare is in flight (before any compareResult exists)
+  const compareDefB = deferred();
+  const cleanupDelDef = deferred();
+  const storageB = makeMemoryStorage();
+  storageB.setItem(
+    "techcards:pronunciation:v1:withdrawn:2",
+    JSON.stringify([{ id: "take-withdrawn", etag: '"rev1:w"', baseEtag: "", createdAt: Date.now() }])
+  );
+
+  let deletedB = false;
+  const stubApiB = makeStubApi({
+    getPronunciationRecording: async () => {
+      if (deletedB) {
+        return { ok: false, status: 404, blob: null, mediaType: "", etag: '"rev2:none"', uploadTakeId: "", error: "Not found" };
+      }
+      return {
+        ok: true,
+        status: 200,
+        blob: new Blob(["w"], { type: "audio/webm" }),
+        mediaType: "audio/webm",
+        etag: '"rev1:w"',
+        uploadTakeId: "take-withdrawn",
+        error: "",
+      };
+    },
+    deletePronunciationRecording: () => cleanupDelDef.promise,
+    comparePronunciation: () => compareDefB.promise,
+  });
+
+  const ctrlB = createPronunciationController({
+    api: stubApiB,
+    URL: makeUrlTracker(),
+    storage: storageB,
+    setTimeoutFn: makeFakeTimers().setTimeoutFn,
+    clearTimeoutFn: makeFakeTimers().clearTimeoutFn,
+  });
+
+  ctrlB.openCard("2");
+  await flushMicrotasks(6);
+  const cmpPromiseB = ctrlB.compare("2");
+  assert.equal(ctrlB.getViewState("2").compareLoading, true);
+
+  deletedB = true;
+  cleanupDelDef.resolve({ ok: true, status: 204, data: null, etag: "", error: "" });
+  await flushMicrotasks(10);
+
+  compareDefB.resolve({
+    ok: true,
+    status: 200,
+    data: { recording_status: "recorded", has_recording: true },
+    error: "",
+  });
+  await cmpPromiseB;
+  assert.equal(ctrlB.getViewState("2").compareResult, null);
+  assert.equal(ctrlB.getViewState("2").compareLoading, false);
+});
+
+test("Sol-5: late rejection of canceled mic request A never enters fallback or stops live capture B", async () => {
+  const micDefA = deferred();
+  const micDefB = deferred();
+  let getUserMediaCalls = 0;
+  let trackBStopped = false;
+
+  const media = makeFakeMedia({ payload: "take-b", autoStop: false });
+  const customMediaDevices = {
+    getUserMedia() {
+      getUserMediaCalls += 1;
+      if (getUserMediaCalls === 1) return micDefA.promise;
+      return micDefB.promise;
+    },
+  };
+
+  const ctrl = createPronunciationController({
+    api: makeStubApi(),
+    mediaDevices: customMediaDevices,
+    MediaRecorder: media.MediaRecorder,
+    URL: makeUrlTracker(),
+    storage: makeMemoryStorage(),
+  });
+
+  ctrl.openCard("1");
+  await flushMicrotasks(4);
+  ctrl.setRecordingConsent("1", true);
+
+  // Start mic request A (pending)
+  const startA = ctrl.startRecording("1");
+  assert.equal(ctrl.getViewState("1").recordingPhase, "requesting_mic");
+
+  // Cancel A, then start live capture B
+  ctrl.cancelRecording("1");
+  const startB = ctrl.startRecording("1");
+
+  micDefB.resolve({
+    getTracks() {
+      return [
+        {
+          stop() {
+            trackBStopped = true;
+          },
+        },
+      ];
+    },
+  });
+  await startB;
+  assert.equal(ctrl.getViewState("1").recordingPhase, "recording");
+  assert.equal(ctrl.getViewState("1").micAvailable, true);
+  assert.equal(trackBStopped, false);
+
+  // Now canceled mic request A rejects late -> MUST NOT enter fallback or tear down B!
+  micDefA.reject(new Error("Permission denied for stale request A"));
+  await startA;
+  await flushMicrotasks(6);
+
+  assert.equal(ctrl.getViewState("1").micAvailable, true);
+  assert.equal(ctrl.getViewState("1").recordingPhase, "recording");
+  assert.equal(trackBStopped, false);
 });
