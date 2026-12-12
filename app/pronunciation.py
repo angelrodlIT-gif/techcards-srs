@@ -25,6 +25,9 @@ PROXY_HEADERS = frozenset(
     }
 )
 RecordingKey = tuple[int, str | None]
+# Second key part for spoken-drill clips. Pronunciation clips use the card's
+# pronunciation revision (a UUID hex), so the two kinds never share a key.
+SPOKEN = "spoken"
 
 
 class RecordingStore:

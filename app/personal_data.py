@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.db import get_db, lock_personal_write
 from app.interviews import erase_session, require_interview_request
 from app.models import Card, Deck, ErrorLog, InterviewSession, Review, Source
-from app.pronunciation import recordings, require_loopback
+from app.pronunciation import SPOKEN, recordings, require_loopback
 
 router = APIRouter(prefix="/personal-data", tags=["personal data"])
 DB = Annotated[Session, Depends(get_db)]
@@ -87,6 +87,7 @@ def export_personal_data(
             entry = {key: export_value(value) for key, value in row.items()}
             if model is Card and include_recordings:
                 recording_keys.add((entry["id"], entry.pop("pronunciation_revision")))
+                recording_keys.add((entry["id"], SPOKEN))
             exported.append(entry)
         if model is InterviewSession and exported:
             require_interview_request(request)
@@ -97,9 +98,11 @@ def export_personal_data(
                 "card_id": card_id,
                 "media_type": media_type,
                 "audio_base64": b64encode(audio).decode("ascii"),
+                # Pronunciation entries keep their v2 shape; spoken entries are tagged.
+                **({"kind": SPOKEN} if part == SPOKEN else {}),
             }
-            for (card_id, _), (media_type, audio) in sorted(
-                recordings.snapshot(recording_keys).items()
+            for (card_id, part), (media_type, audio) in sorted(
+                recordings.snapshot(recording_keys).items(), key=lambda item: item[0][0]
             )
         ]
     response.headers["Cache-Control"] = "no-store"
@@ -129,8 +132,9 @@ def delete_rows(db: Session, model, predicate) -> int:
         db.execute(delete(Card).where(card_filter))
     result = db.execute(delete(model).where(predicate).execution_options(synchronize_session=False))
     db.commit()
-    for key in recording_keys:
-        recordings.delete(tuple(key))
+    for card_id, revision in recording_keys:
+        recordings.delete((card_id, revision))
+        recordings.delete((card_id, SPOKEN))
     return result.rowcount
 
 
@@ -157,11 +161,15 @@ def erase_personal_row(
         if card is None:
             raise HTTPException(404, "Recording not found")
         key = (card.id, card.pronunciation_revision)
-        if not recordings.snapshot({key}):
+        spoken = (card.id, SPOKEN)
+        found = recordings.snapshot({key, spoken})
+        if not found:
             raise HTTPException(404, "Recording not found")
-        card.pronunciation_revision = uuid4().hex
+        if key in found:
+            card.pronunciation_revision = uuid4().hex
         db.commit()
         recordings.delete(key)
+        recordings.delete(spoken)
         return Response(status_code=204)
     model = MODELS[collection]
     predicate = model.id == identifier

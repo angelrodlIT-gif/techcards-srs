@@ -41,6 +41,10 @@ def transcriber():
     return fake
 
 
+def approve(clip):
+    return {**OPT_IN, "If-Match": clip.headers["ETag"]}
+
+
 def drill_card(client, template_id="net-vpc"):
     deck = client.post("/decks", json={"name": "Spoken drills"}).json()
     response = client.post(f"/templates/{template_id}/cards", json={"deck_id": deck["id"]})
@@ -85,7 +89,12 @@ def test_spoken_recording_is_in_personal_audio_export(client):
     assert client.post(recording, content=b"story", headers=RECORD).status_code == 201
     export = client.get("/personal-data/export?include_recordings=true").json()
     assert export["data"]["recordings"] == [
-        {"card_id": card["id"], "media_type": "audio/webm", "audio_base64": "c3Rvcnk="}
+        {
+            "card_id": card["id"],
+            "media_type": "audio/webm",
+            "audio_base64": "c3Rvcnk=",
+            "kind": "spoken",
+        }
     ]
     assert client.delete(f"/cards/{card['id']}").status_code == 204
     assert client.get(recording).status_code == 404
@@ -107,9 +116,9 @@ def test_transcription_requires_opt_in_and_is_disabled_by_default(client):
 def test_transcription_never_runs_without_opt_in(client, transcriber):
     card = drill_card(client)
     path = f"/study/{card['id']}/spoken"
-    client.post(f"{path}/recording", content=b"clip", headers=RECORD)
+    clip = client.post(f"{path}/recording", content=b"clip", headers=RECORD)
     assert client.post(f"{path}/transcribe").status_code == 422
-    forwarded = {**OPT_IN, "Forwarded": "for=127.0.0.1"}
+    forwarded = {**approve(clip), "Forwarded": "for=127.0.0.1"}
     assert client.post(f"{path}/transcribe", headers=forwarded).status_code == 403
     assert transcriber.calls == []
 
@@ -118,9 +127,9 @@ def test_transcription_flags_likely_misheard_terms(client, transcriber):
     card = drill_card(client)
     path = f"/study/{card['id']}/spoken"
     assert client.post(f"{path}/transcribe", headers=OPT_IN).status_code == 404
-    client.post(f"{path}/recording", content=b"clip", headers=RECORD)
+    clip = client.post(f"{path}/recording", content=b"clip", headers=RECORD)
     transcriber.result = "  A bee pea sea routes through the NAT gateway.  "
-    response = client.post(f"{path}/transcribe", headers=OPT_IN)
+    response = client.post(f"{path}/transcribe", headers=approve(clip))
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
     body = response.json()
@@ -134,9 +143,9 @@ def test_transcription_flags_likely_misheard_terms(client, transcriber):
 def test_star_transcription_checks_star_parts(client, transcriber):
     card = drill_card(client, "star-collaboration")
     path = f"/study/{card['id']}/spoken"
-    client.post(f"{path}/recording", content=b"clip", headers=RECORD)
+    clip = client.post(f"{path}/recording", content=b"clip", headers=RECORD)
     transcriber.result = "The situation was an outage. My action was a rollback."
-    body = client.post(f"{path}/transcribe", headers=OPT_IN).json()
+    body = client.post(f"{path}/transcribe", headers=approve(clip)).json()
     assert body["check_terms"] == ["task", "result"]
 
 
@@ -146,9 +155,9 @@ def test_star_transcription_checks_star_parts(client, transcriber):
 def test_transcription_failures_fall_back_to_typing(client, transcriber, result):
     card = drill_card(client)
     path = f"/study/{card['id']}/spoken"
-    client.post(f"{path}/recording", content=b"clip", headers=RECORD)
+    clip = client.post(f"{path}/recording", content=b"clip", headers=RECORD)
     transcriber.result = result
-    response = client.post(f"{path}/transcribe", headers=OPT_IN)
+    response = client.post(f"{path}/transcribe", headers=approve(clip))
     assert response.status_code == 503
     assert "type your transcript" in response.json()["detail"].lower()
 
@@ -156,9 +165,9 @@ def test_transcription_failures_fall_back_to_typing(client, transcriber, result)
 def test_feedback_uses_corrected_transcript_with_interview_rubric(client, transcriber):
     card = drill_card(client)
     path = f"/study/{card['id']}/spoken"
-    client.post(f"{path}/recording", content=b"clip", headers=RECORD)
+    clip = client.post(f"{path}/recording", content=b"clip", headers=RECORD)
     transcriber.result = "A private sub net needs a direct route to an internet gate way"
-    machine = client.post(f"{path}/transcribe", headers=OPT_IN).json()["transcript"]
+    machine = client.post(f"{path}/transcribe", headers=approve(clip)).json()["transcript"]
 
     unreviewed = {"transcript": machine, "transcript_reviewed": False}
     assert client.post(f"{path}/feedback", json=unreviewed).status_code == 422
@@ -250,3 +259,65 @@ def test_star_error_draft_reuses_approval_flow(client, db_engine, monkeypatch):
     assert approved.status_code == 201
     assert approved.json()["card"]["kind"] == "behavioral"
     assert approved.json()["card"]["error_id"] == error["id"]
+
+
+def test_spoken_and_pronunciation_clips_are_independent(client):
+    card = drill_card(client)
+    assert card["kind"] == "interview_phrase"
+    spoken = f"/study/{card['id']}/spoken/recording"
+    pronunciation = f"/study/{card['id']}/pronunciation/recording"
+    assert client.post(pronunciation, content=b"accent", headers=RECORD).status_code == 201
+    assert client.post(spoken, content=b"answer", headers=RECORD).status_code == 201
+    assert client.get(pronunciation).content == b"accent"
+    assert client.get(spoken).content == b"answer"
+
+    export = client.get("/personal-data/export?include_recordings=true").json()
+    assert sorted(export["data"]["recordings"], key=lambda clip: "kind" in clip) == [
+        {"card_id": card["id"], "media_type": "audio/webm", "audio_base64": "YWNjZW50"},
+        {
+            "card_id": card["id"],
+            "media_type": "audio/webm",
+            "audio_base64": "YW5zd2Vy",
+            "kind": "spoken",
+        },
+    ]
+
+    assert client.delete(spoken).status_code == 204
+    assert client.get(spoken).status_code == 404
+    assert client.get(pronunciation).content == b"accent"
+
+    assert client.post(spoken, content=b"again", headers=RECORD).status_code == 201
+    assert client.delete(pronunciation).status_code == 204
+    assert client.get(pronunciation).status_code == 404
+    assert client.get(spoken).content == b"again"
+
+    assert client.post(pronunciation, content=b"accent", headers=RECORD).status_code == 201
+    assert client.delete(f"/personal-data/recordings/{card['id']}").status_code == 204
+    assert client.get(pronunciation).status_code == 404
+    assert client.get(spoken).status_code == 404
+    assert client.delete(f"/personal-data/recordings/{card['id']}").status_code == 404
+
+
+def test_transcription_rejects_a_clip_replaced_after_replay(client, transcriber):
+    card = drill_card(client)
+    path = f"/study/{card['id']}/spoken"
+    client.post(f"{path}/recording", content=b"first", headers=RECORD)
+    replay = client.get(f"{path}/recording")
+    assert replay.content == b"first"
+    approved = {**OPT_IN, "If-Match": replay.headers["ETag"]}
+
+    # Another tab replaces the clip, and a pronunciation clip exists too.
+    client.post(f"{path}/recording", content=b"second", headers=RECORD)
+    client.post(f"/study/{card['id']}/pronunciation/recording", content=b"first", headers=RECORD)
+    stale = client.post(f"{path}/transcribe", headers=approved)
+    assert stale.status_code == 412
+    assert client.post(f"{path}/transcribe", headers=OPT_IN).status_code == 428
+    assert client.post(f"{path}/transcribe", headers={**OPT_IN, "If-Match": "*"}).status_code == (
+        412
+    )
+    assert transcriber.calls == []
+
+    current = client.get(f"{path}/recording")
+    fresh = {**OPT_IN, "If-Match": current.headers["ETag"]}
+    assert client.post(f"{path}/transcribe", headers=fresh).status_code == 200
+    assert transcriber.calls == [("audio/webm", b"second")]

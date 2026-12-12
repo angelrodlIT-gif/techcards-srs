@@ -2,6 +2,7 @@ import logging
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime
+from hashlib import sha256
 from hmac import compare_digest
 from typing import Annotated, Literal
 from uuid import uuid4
@@ -46,7 +47,15 @@ from app.models import Card, Deck, ErrorLog, GeneratedApproval, Review, Source
 from app.personal_data import delete_rows
 from app.personal_data import router as personal_data_router
 from app.progress import ProgressSummary, summarize_progress
-from app.pronunciation import MAX_BYTES, MEDIA_TYPES, TTL, comparison, recordings, require_loopback
+from app.pronunciation import (
+    MAX_BYTES,
+    MEDIA_TYPES,
+    SPOKEN,
+    TTL,
+    comparison,
+    recordings,
+    require_loopback,
+)
 from app.remediation import STAR_PREFIX, build_remediation_draft
 from app.review_body import BoundedReviewRoute
 from app.schemas import (
@@ -382,6 +391,7 @@ def update_card(card_id: int, payload: CardInput, db: DB):
     saved = save(db, card)
     if reference_changed:
         recordings.delete(old_recording)
+        recordings.delete(spoken_key(card))
     return saved
 
 
@@ -567,6 +577,15 @@ def recording_key(card: Card) -> tuple[int, str | None]:
     return card.id, card.pronunciation_revision
 
 
+def spoken_key(card: Card) -> tuple[int, str]:
+    # Distinct namespace: a pronunciation revision is a UUID hex and never equals SPOKEN.
+    return card.id, SPOKEN
+
+
+def clip_etag(audio: bytes) -> str:
+    return f'"{sha256(audio).hexdigest()}"'
+
+
 @app.post("/study/{card_id}/pronunciation/audio", response_class=Response)
 def pronunciation_audio(
     card_id: int, db: DB, request: Request, polly_opt_in: Annotated[Literal["true"], Header()]
@@ -582,17 +601,28 @@ def pronunciation_audio(
     status_code=201,
 )
 async def upload_pronunciation_recording(
-    card_id: int, db: DB, request: Request, recording_consent: Annotated[Literal["true"], Header()]
+    card_id: int,
+    db: DB,
+    request: Request,
+    response: Response,
+    recording_consent: Annotated[Literal["true"], Header()],
 ):
-    return await store_recording(db, request, lambda: pronunciation_card(db, card_id, request))
+    return await store_recording(
+        db, request, response, lambda: pronunciation_card(db, card_id, request), recording_key
+    )
 
 
 async def store_recording(
-    db: Session, request: Request, load_card: Callable[[], Card]
+    db: Session,
+    request: Request,
+    response: Response,
+    load_card: Callable[[], Card],
+    key_of: Callable[[Card], tuple[int, str | None]],
 ) -> PronunciationRecordingOut:
     def snapshot():
         try:
-            return recording_key(load_card())
+            card = load_card()
+            return card.id, card.pronunciation_revision, key_of(card)
         finally:
             db.rollback()
 
@@ -620,11 +650,12 @@ async def store_recording(
             )
             if result.rowcount != 1:
                 raise HTTPException(409, "Card changed during recording upload; retry recording")
-            recordings.put(initial, media_type, bytes(audio))
+            recordings.put(initial[2], media_type, bytes(audio))
         finally:
             db.rollback()
 
     await run_in_threadpool(store_if_current)
+    response.headers["ETag"] = clip_etag(bytes(audio))
     return PronunciationRecordingOut(
         card_id=initial[0], media_type=media_type, size_bytes=len(audio), expires_in_seconds=TTL
     )
@@ -632,15 +663,19 @@ async def store_recording(
 
 @app.get("/study/{card_id}/pronunciation/recording", response_class=Response)
 def get_pronunciation_recording(card_id: int, db: DB, request: Request):
-    return replay_recording(pronunciation_card(db, card_id, request))
+    return replay_recording(recording_key(pronunciation_card(db, card_id, request)))
 
 
-def replay_recording(card: Card) -> Response:
-    clip = recordings.get(recording_key(card))
+def replay_recording(key: tuple[int, str | None]) -> Response:
+    clip = recordings.get(key)
     if clip is None:
         raise HTTPException(404, "Recording not found")
     media_type, audio = clip
-    return Response(audio, media_type=media_type, headers={"Cache-Control": "no-store"})
+    return Response(
+        audio,
+        media_type=media_type,
+        headers={"Cache-Control": "no-store", "ETag": clip_etag(audio)},
+    )
 
 
 @app.delete("/study/{card_id}/pronunciation/recording", status_code=204)
@@ -684,19 +719,30 @@ def spoken_card(db: Session, card_id: int, request: Request) -> Card:
     status_code=201,
 )
 async def upload_spoken_recording(
-    card_id: int, db: DB, request: Request, recording_consent: Annotated[Literal["true"], Header()]
+    card_id: int,
+    db: DB,
+    request: Request,
+    response: Response,
+    recording_consent: Annotated[Literal["true"], Header()],
 ):
-    return await store_recording(db, request, lambda: spoken_card(db, card_id, request))
+    return await store_recording(
+        db, request, response, lambda: spoken_card(db, card_id, request), spoken_key
+    )
 
 
 @app.get("/study/{card_id}/spoken/recording", response_class=Response)
 def get_spoken_recording(card_id: int, db: DB, request: Request):
-    return replay_recording(spoken_card(db, card_id, request))
+    return replay_recording(spoken_key(spoken_card(db, card_id, request)))
 
 
 @app.delete("/study/{card_id}/spoken/recording", status_code=204)
 def delete_spoken_recording(card_id: int, db: DB, request: Request):
-    return discard_recording(db, spoken_card(db, card_id, request))
+    key = spoken_key(spoken_card(db, card_id, request))
+    db.rollback()
+    # Spoken clips are not tied to the pronunciation revision, so deleting one
+    # never invalidates the card's pronunciation clip.
+    recordings.delete(key)
+    return Response(status_code=204)
 
 
 @app.post(
@@ -704,6 +750,8 @@ def delete_spoken_recording(card_id: int, db: DB, request: Request):
     response_model=SpokenTranscriptOut,
     responses={
         404: {"description": "Card or current recording not found"},
+        412: {"description": "Recording changed since it was replayed. Replay it again."},
+        428: {"description": "If-Match with the replayed recording's ETag is required"},
         503: {"description": "Transcription disabled or failed. Type the transcript instead."},
     },
 )
@@ -714,13 +762,20 @@ def transcribe_spoken_recording(
     response: Response,
     transcriber: OptionalTranscriber,
     transcription_opt_in: Annotated[Literal["true"], Header()],
+    if_match: Annotated[str | None, Header()] = None,
 ):
     card = spoken_card(db, card_id, request)
     if transcriber is None:
         raise HTTPException(503, "Transcription unavailable. Type your transcript instead.")
-    clip = recordings.get(recording_key(card))
+    clip = recordings.get(spoken_key(card))
     if clip is None:
         raise HTTPException(404, "Recording not found")
+    # Bind the opt-in to the exact bytes the learner replayed: the ETag is
+    # computed from the clip that is sent, so a replaced clip never leaves.
+    if if_match is None:
+        raise HTTPException(428, "Send If-Match with the ETag of the recording you replayed")
+    if if_match.strip() != clip_etag(clip[1]):
+        raise HTTPException(412, "Recording changed since you replayed it. Replay it again.")
     kind, reference = card.kind, card.back
     # Release the database connection before the outbound call.
     db.rollback()
