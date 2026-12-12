@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, R
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import select, update
 from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, contains_eager, joinedload, selectinload
@@ -38,7 +38,7 @@ from app.generator import (
     GeneratorUpstreamError,
     get_generator,
 )
-from app.interviews import compose_gateway
+from app.interviews import PrivateText, compose_gateway
 from app.interviews import router as interviews_router
 from app.learning import LearningSummary, summarize_learning
 from app.listening import AudioUnavailable, SynthesisLimitReached, listening_audio
@@ -57,6 +57,7 @@ from app.schemas import (
     DeckOut,
     ErrorApproveInput,
     ErrorApproveOut,
+    ErrorCategory,
     ErrorExportCardOut,
     ErrorExportItemOut,
     ErrorExportOut,
@@ -85,6 +86,17 @@ from app.schemas import (
     TemplateCardInput,
 )
 from app.sm2 import Schedule, schedule_review
+from app.spoken import (
+    SPOKEN_KINDS,
+    SpokenFeedbackInput,
+    SpokenFeedbackOut,
+    SpokenTranscriptOut,
+    Transcriber,
+    TranscriptionUnavailable,
+    check_terms,
+    get_transcriber,
+    spoken_feedback,
+)
 from app.templates import STUDY_TEMPLATES, TEMPLATES_BY_ID
 from app.ui import router as ui_router
 
@@ -118,6 +130,7 @@ app.include_router(ui_router)
 DB = Annotated[Session, Depends(get_db)]
 Generator = Annotated[CardGenerator, Depends(get_generator)]
 Clock = Annotated[Callable[[], datetime], Depends(get_clock)]
+OptionalTranscriber = Annotated[Transcriber | None, Depends(get_transcriber)]
 
 
 @app.exception_handler(GeneratorError)
@@ -571,9 +584,15 @@ def pronunciation_audio(
 async def upload_pronunciation_recording(
     card_id: int, db: DB, request: Request, recording_consent: Annotated[Literal["true"], Header()]
 ):
+    return await store_recording(db, request, lambda: pronunciation_card(db, card_id, request))
+
+
+async def store_recording(
+    db: Session, request: Request, load_card: Callable[[], Card]
+) -> PronunciationRecordingOut:
     def snapshot():
         try:
-            return recording_key(pronunciation_card(db, card_id, request))
+            return recording_key(load_card())
         finally:
             db.rollback()
 
@@ -607,13 +626,17 @@ async def upload_pronunciation_recording(
 
     await run_in_threadpool(store_if_current)
     return PronunciationRecordingOut(
-        card_id=card_id, media_type=media_type, size_bytes=len(audio), expires_in_seconds=TTL
+        card_id=initial[0], media_type=media_type, size_bytes=len(audio), expires_in_seconds=TTL
     )
 
 
 @app.get("/study/{card_id}/pronunciation/recording", response_class=Response)
 def get_pronunciation_recording(card_id: int, db: DB, request: Request):
-    clip = recordings.get(recording_key(pronunciation_card(db, card_id, request)))
+    return replay_recording(pronunciation_card(db, card_id, request))
+
+
+def replay_recording(card: Card) -> Response:
+    clip = recordings.get(recording_key(card))
     if clip is None:
         raise HTTPException(404, "Recording not found")
     media_type, audio = clip
@@ -622,7 +645,11 @@ def get_pronunciation_recording(card_id: int, db: DB, request: Request):
 
 @app.delete("/study/{card_id}/pronunciation/recording", status_code=204)
 def delete_pronunciation_recording(card_id: int, db: DB, request: Request):
-    key = recording_key(pronunciation_card(db, card_id, request))
+    return discard_recording(db, pronunciation_card(db, card_id, request))
+
+
+def discard_recording(db: Session, card: Card) -> Response:
+    key = recording_key(card)
     result = db.execute(
         update(Card)
         .where(Card.id == key[0], Card.pronunciation_revision == key[1])
@@ -641,6 +668,100 @@ def compare_pronunciation(
 ):
     card = pronunciation_card(db, card_id, request)
     return comparison(card, payload, recordings.get(recording_key(card)) is not None)
+
+
+def spoken_card(db: Session, card_id: int, request: Request) -> Card:
+    require_loopback(request, "Spoken drills require a direct loopback connection")
+    card = require(db, Card, card_id)
+    if card.kind not in SPOKEN_KINDS:
+        raise HTTPException(409, "Card is ineligible for spoken drills")
+    return card
+
+
+@app.post(
+    "/study/{card_id}/spoken/recording",
+    response_model=PronunciationRecordingOut,
+    status_code=201,
+)
+async def upload_spoken_recording(
+    card_id: int, db: DB, request: Request, recording_consent: Annotated[Literal["true"], Header()]
+):
+    return await store_recording(db, request, lambda: spoken_card(db, card_id, request))
+
+
+@app.get("/study/{card_id}/spoken/recording", response_class=Response)
+def get_spoken_recording(card_id: int, db: DB, request: Request):
+    return replay_recording(spoken_card(db, card_id, request))
+
+
+@app.delete("/study/{card_id}/spoken/recording", status_code=204)
+def delete_spoken_recording(card_id: int, db: DB, request: Request):
+    return discard_recording(db, spoken_card(db, card_id, request))
+
+
+@app.post(
+    "/study/{card_id}/spoken/transcribe",
+    response_model=SpokenTranscriptOut,
+    responses={
+        404: {"description": "Card or current recording not found"},
+        503: {"description": "Transcription disabled or failed. Type the transcript instead."},
+    },
+)
+def transcribe_spoken_recording(
+    card_id: int,
+    db: DB,
+    request: Request,
+    response: Response,
+    transcriber: OptionalTranscriber,
+    transcription_opt_in: Annotated[Literal["true"], Header()],
+):
+    card = spoken_card(db, card_id, request)
+    if transcriber is None:
+        raise HTTPException(503, "Transcription unavailable. Type your transcript instead.")
+    clip = recordings.get(recording_key(card))
+    if clip is None:
+        raise HTTPException(404, "Recording not found")
+    kind, reference = card.kind, card.back
+    # Release the database connection before the outbound call.
+    db.rollback()
+    try:
+        transcript = TypeAdapter(PrivateText).validate_python(transcriber.transcribe(*clip))
+    except (TranscriptionUnavailable, OSError, ValidationError) as exc:
+        raise HTTPException(503, "Transcription failed. Type your transcript instead.") from exc
+    response.headers["Cache-Control"] = "no-store"
+    return SpokenTranscriptOut(
+        card_id=card_id,
+        provider=transcriber.name,
+        transcript=transcript,
+        check_terms=check_terms(kind, reference, transcript),
+    )
+
+
+@app.post("/study/{card_id}/spoken/feedback", response_model=SpokenFeedbackOut)
+def spoken_drill_feedback(
+    card_id: int, payload: SpokenFeedbackInput, db: DB, request: Request, response: Response
+):
+    if not payload.transcript_reviewed:
+        raise HTTPException(422, "Review and correct the transcript before requesting feedback")
+    if payload.save_error_draft and not payload.consent:
+        raise HTTPException(422, "Consent is required to store the transcript as an error draft")
+    card = spoken_card(db, card_id, request)
+    response.headers["Cache-Control"] = "no-store"
+    result = SpokenFeedbackOut(
+        card_id=card.id,
+        kind=card.kind,
+        prompt=card.front,
+        transcript=payload.transcript,
+        feedback=spoken_feedback(card, payload.transcript),
+    )
+    if payload.save_error_draft:
+        result.error_suggestion = create_error_suggestion(
+            db,
+            answer=payload.transcript,
+            prompt=card.front,
+            category="star" if card.kind == "behavioral" else "technical",
+        )
+    return result
 
 
 @app.post("/study/{card_id}/grade", response_model=ReviewOut, status_code=201)
@@ -839,13 +960,32 @@ def list_errors(
 # Register static paths before /errors/{error_id}.
 @app.post("/errors/suggest", response_model=ErrorSuggestionOut, status_code=201)
 def suggest_error(payload: ErrorSuggestionInput, db: DB):
+    return create_error_suggestion(
+        db,
+        answer=payload.answer,
+        prompt=payload.prompt,
+        category=payload.category,
+        corrected=payload.corrected,
+        rationale=payload.rationale,
+    )
+
+
+def create_error_suggestion(
+    db: Session,
+    *,
+    answer: str,
+    prompt: str | None,
+    category: ErrorCategory,
+    corrected: str | None = None,
+    rationale: str | None = None,
+) -> ErrorSuggestionOut:
     try:
         draft = build_remediation_draft(
-            answer=payload.answer,
-            prompt=payload.prompt,
-            category=payload.category,
-            corrected=payload.corrected,
-            rationale=payload.rationale,
+            answer=answer,
+            prompt=prompt,
+            category=category,
+            corrected=corrected,
+            rationale=rationale,
         )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc

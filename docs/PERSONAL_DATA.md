@@ -84,6 +84,9 @@ the receipt and checking that the draft still matches the deck.
 
 ## Temporary pronunciation recordings
 
+Pronunciation practice and [spoken drills](SPOKEN_DRILLS.md) share one
+current clip per card. The controls below cover both.
+
 For a JSON export with audio, call
 `GET /personal-data/export?include_recordings=true` directly over loopback.
 The response uses format version 2 and adds `data.recordings`. Each entry

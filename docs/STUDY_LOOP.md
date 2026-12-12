@@ -154,3 +154,8 @@ a limit of 32 clips per worker. Use one worker if you need to replay across
 requests. Changing the reference, deck, or kind, or deleting the card, makes
 its prior clips inaccessible. Superseded bytes expire from memory or are
 evicted. Restarting the worker clears its recordings.
+
+## Spoken drills
+
+To record spoken explanations and STAR stories, get feedback on a corrected
+transcript, and log mistakes, see [Spoken drills](SPOKEN_DRILLS.md).
