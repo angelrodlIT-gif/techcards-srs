@@ -8,6 +8,7 @@ from app.models import Card
 from app.schemas import PronunciationCompareInput, PronunciationCompareOut
 
 MAX_BYTES = 512 * 1024
+# Each RecordingStore keeps its own queue, so this limit applies per clip kind.
 MAX_CLIPS = 32
 TTL = 3600
 MEDIA_TYPES = {"audio/webm", "audio/ogg", "audio/wav", "audio/x-wav", "audio/mpeg", "audio/mp4"}
@@ -81,7 +82,10 @@ class RecordingStore:
             self._clips.clear()
 
 
+# Pronunciation and spoken-drill clips use separate stores: each has its own
+# 32-clip eviction queue, so uploads of one kind never evict clips of the other.
 recordings = RecordingStore()
+spoken_recordings = RecordingStore()
 
 
 def require_loopback(request: Request, detail: str, *, gateway: str | None = None) -> None:

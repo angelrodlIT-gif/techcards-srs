@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.db import get_db, lock_personal_write
 from app.interviews import erase_session, require_interview_request
 from app.models import Card, Deck, ErrorLog, InterviewSession, Review, Source
-from app.pronunciation import recordings, require_loopback
+from app.pronunciation import recordings, require_loopback, spoken_recordings
 
 router = APIRouter(prefix="/personal-data", tags=["personal data"])
 DB = Annotated[Session, Depends(get_db)]
@@ -76,31 +76,39 @@ def export_personal_data(
         db.execute(text("BEGIN"))
 
     tables = {}
-    recording_keys = set()
+    recording_keys, spoken_keys = set(), set()
     for model, fields in EXPORT_FIELDS.items():
         columns = [model.__table__.c[name] for name in fields.split()]
         if model is Card and include_recordings:
-            columns.append(Card.pronunciation_revision)
+            columns.extend((Card.pronunciation_revision, Card.spoken_revision))
         rows = db.execute(select(*columns).order_by(model.id)).mappings()
         exported = []
         for row in rows:
             entry = {key: export_value(value) for key, value in row.items()}
             if model is Card and include_recordings:
                 recording_keys.add((entry["id"], entry.pop("pronunciation_revision")))
+                spoken_keys.add((entry["id"], entry.pop("spoken_revision")))
             exported.append(entry)
         if model is InterviewSession and exported:
             require_interview_request(request)
         tables[model.__tablename__] = exported
     if include_recordings:
+        # Pronunciation entries keep their original shape; spoken entries are tagged.
+        clips = [
+            (card_id, 0, media_type, audio, {})
+            for (card_id, _), (media_type, audio) in recordings.snapshot(recording_keys).items()
+        ] + [
+            (card_id, 1, media_type, audio, {"kind": "spoken"})
+            for (card_id, _), (media_type, audio) in spoken_recordings.snapshot(spoken_keys).items()
+        ]
         tables["recordings"] = [
             {
                 "card_id": card_id,
                 "media_type": media_type,
                 "audio_base64": b64encode(audio).decode("ascii"),
+                **tag,
             }
-            for (card_id, _), (media_type, audio) in sorted(
-                recordings.snapshot(recording_keys).items()
-            )
+            for card_id, _, media_type, audio, tag in sorted(clips, key=lambda clip: clip[:2])
         ]
     response.headers["Cache-Control"] = "no-store"
     version = 2 if include_recordings else 1
@@ -120,7 +128,9 @@ def delete_rows(db: Session, model, predicate) -> int:
     }.get(model)
     recording_keys = (
         db.execute(
-            select(Card.id, Card.pronunciation_revision).where(card_filter).with_for_update()
+            select(Card.id, Card.pronunciation_revision, Card.spoken_revision)
+            .where(card_filter)
+            .with_for_update()
         ).all()
         if card_filter is not None
         else []
@@ -129,8 +139,9 @@ def delete_rows(db: Session, model, predicate) -> int:
         db.execute(delete(Card).where(card_filter))
     result = db.execute(delete(model).where(predicate).execution_options(synchronize_session=False))
     db.commit()
-    for key in recording_keys:
-        recordings.delete(tuple(key))
+    for card_id, revision, spoken_revision in recording_keys:
+        recordings.delete((card_id, revision))
+        spoken_recordings.delete((card_id, spoken_revision))
     return result.rowcount
 
 
@@ -157,11 +168,15 @@ def erase_personal_row(
         if card is None:
             raise HTTPException(404, "Recording not found")
         key = (card.id, card.pronunciation_revision)
-        if not recordings.snapshot({key}):
+        spoken = (card.id, card.spoken_revision)
+        if not recordings.snapshot({key}) and not spoken_recordings.snapshot({spoken}):
             raise HTTPException(404, "Recording not found")
+        # Rotate both revisions so copies cached by other workers become unreachable.
         card.pronunciation_revision = uuid4().hex
+        card.spoken_revision = uuid4().hex
         db.commit()
         recordings.delete(key)
+        spoken_recordings.delete(spoken)
         return Response(status_code=204)
     model = MODELS[collection]
     predicate = model.id == identifier

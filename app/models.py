@@ -44,6 +44,9 @@ class Card(Base):
     pronunciation_revision: Mapped[str | None] = mapped_column(
         String(32), default=lambda: uuid4().hex
     )
+    # Rotated on every edit of the drill prompt or reference so spoken clips stored
+    # under an earlier revision can never be replayed or evict a fresh upload.
+    spoken_revision: Mapped[str | None] = mapped_column(String(32), default=lambda: uuid4().hex)
     source_label: Mapped[str | None] = mapped_column(String(255), nullable=True, default=None)
     accepted_answers: Mapped[list[str] | None] = mapped_column(JSON, nullable=True, default=list)
     explanation: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)

@@ -18,7 +18,7 @@ def test_sqlite_offline_upgrade_to_head(tmp_path):
     sql = alembic(f"sqlite:///{path}", "upgrade", "head", "--sql")
     with sqlite3.connect(path) as db:
         db.executescript(sql)
-        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == ("0009",)
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == ("0010",)
 
 
 def test_sqlite_offline_personal_data_round_trip(tmp_path):
@@ -159,7 +159,7 @@ def test_generated_review_offline_matches_online(tmp_path, db_engine, dialect):
                 if offline:
                     apply_offline_sql(db, url, "upgrade", "head")
                     alembic(url, "check")
-                    apply_offline_sql(db, url, "downgrade", "0009:0007")
+                    apply_offline_sql(db, url, "downgrade", "0010:0007")
                 else:
                     alembic(url, "upgrade", "0007")
 
@@ -262,7 +262,10 @@ def test_interviews_migration_round_trip(tmp_path, db_engine, offline, dialect):
         alembic(url, "upgrade", "0008")
         with engine.connect() as db:
             migrate(db, "upgrade", "0008", "0009")
+            # The models describe head, so check there and step back to 0009.
+            alembic(url, "upgrade", "head")
             alembic(url, "check")
+            alembic(url, "downgrade", "0009")
             db.exec_driver_sql(
                 "INSERT INTO interview_sessions VALUES "
                 "('sample', 'cloud_support', NULL, '2026-11-29 12:00:00', FALSE, '[]')"
@@ -292,3 +295,42 @@ def test_interviews_migration_round_trip(tmp_path, db_engine, offline, dialect):
         if schema is not None:
             with db_engine.begin() as db:
                 db.execute(sa.schema.DropSchema(schema, cascade=True))
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_spoken_revision_migration_round_trip(tmp_path, offline):
+    path = tmp_path / f"spoken-{offline}.sqlite"
+    url = f"sqlite:///{path}"
+    alembic(url, "upgrade", "0009")
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "INSERT INTO decks (id, name, description, incarnation) VALUES (1, 'D', '', 'a')"
+        )
+        db.execute(
+            "INSERT INTO cards (id, deck_id, front, back, kind, repetitions, interval_days,"
+            " ease_factor, due_date) VALUES (7, 1, 'F', 'B', 'basic', 0, 0, 2.5, CURRENT_DATE)"
+        )
+
+    def migrate(direction, start, end):
+        if offline:
+            with sqlite3.connect(path) as db:
+                db.executescript(alembic(url, direction, f"{start}:{end}", "--sql"))
+        else:
+            alembic(url, direction, end)
+
+    def columns():
+        with sqlite3.connect(path) as db:
+            return {row[1] for row in db.execute("PRAGMA table_info(cards)")}
+
+    migrate("upgrade", "0009", "0010")
+    alembic(url, "check")
+    assert "spoken_revision" in columns()
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT id, front, spoken_revision FROM cards").fetchall() == [
+            (7, "F", None)
+        ]
+    migrate("downgrade", "0010", "0009")
+    assert "spoken_revision" not in columns()
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT id, front FROM cards").fetchall() == [(7, "F")]
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == ("0009",)
