@@ -686,6 +686,10 @@ def replay_recording(store: RecordingStore, key: RecordingKey) -> Response:
     clip = store.get(key)
     if clip is None:
         raise HTTPException(404, "Recording not found")
+    return clip_response(clip)
+
+
+def clip_response(clip: tuple[str, bytes]) -> Response:
     media_type, audio = clip
     return Response(
         audio,
@@ -754,9 +758,23 @@ async def upload_spoken_recording(
     )
 
 
+def current_spoken_clip(db: Session, key: RecordingKey) -> tuple[str, bytes]:
+    # This worker's cache may still hold a clip whose revision an edit on another
+    # worker already superseded, so recheck the committed revision after the lookup.
+    # Ending the transaction first gives the recheck a fresh snapshot.
+    db.rollback()
+    clip = spoken_recordings.get(key)
+    current = db.scalar(select(Card.spoken_revision).where(Card.id == key[0]))
+    db.rollback()
+    if clip is None or current != key[1]:
+        raise HTTPException(404, "Recording not found")
+    return clip
+
+
 @app.get("/study/{card_id}/spoken/recording", response_class=Response)
 def get_spoken_recording(card_id: int, db: DB, request: Request):
-    return replay_recording(spoken_recordings, spoken_key(spoken_card(db, card_id, request)))
+    key = spoken_key(spoken_card(db, card_id, request))
+    return clip_response(current_spoken_clip(db, key))
 
 
 @app.delete("/study/{card_id}/spoken/recording", status_code=204)
@@ -788,18 +806,17 @@ def transcribe_spoken_recording(
     card = spoken_card(db, card_id, request)
     if transcriber is None:
         raise HTTPException(503, "Transcription unavailable. Type your transcript instead.")
-    clip = spoken_recordings.get(spoken_key(card))
-    if clip is None:
-        raise HTTPException(404, "Recording not found")
+    kind, reference, key = card.kind, card.back, spoken_key(card)
+    # Also releases the database connection before the outbound call.
+    clip = current_spoken_clip(db, key)
     # Bind the opt-in to the exact bytes the learner replayed: the ETag is
     # computed from the clip that is sent, so a replaced clip never leaves.
     if if_match is None:
         raise HTTPException(428, "Send If-Match with the ETag of the recording you replayed")
-    if not compare_digest(if_match.strip(), clip_etag(clip[1])):
+    # Header values are decoded as Latin-1; compare bytes so non-ASCII values fail cleanly.
+    sent = if_match.strip().encode("latin-1", "replace")
+    if not compare_digest(sent, clip_etag(clip[1]).encode("ascii")):
         raise HTTPException(412, "Recording changed since you replayed it. Replay it again.")
-    kind, reference = card.kind, card.back
-    # Release the database connection before the outbound call.
-    db.rollback()
     try:
         transcript = TypeAdapter(PrivateText).validate_python(transcriber.transcribe(*clip))
     except (TranscriptionUnavailable, OSError, ValidationError) as exc:

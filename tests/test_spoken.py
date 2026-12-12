@@ -2,9 +2,10 @@ import asyncio
 import os
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Semaphore
+from uuid import uuid4
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, update
 from sqlalchemy.orm import Session
 from starlette.requests import Request
 
@@ -552,3 +553,42 @@ def test_edit_cleanup_preserves_upload_accepted_after_commit(client, monkeypatch
         assert edit.result(timeout=5).status_code == 200
     assert client.get(spoken).content == b"valid"
     assert client.get(pronunciation).content == b"accent"
+
+
+@pytest.mark.parametrize("route", ["replay", "transcribe"])
+def test_edit_committed_after_revision_read_never_serves_cached_clip(
+    client, db_engine, transcriber, monkeypatch, route
+):
+    card = drill_card(client)
+    path = f"/study/{card['id']}/spoken"
+    clip = client.post(f"{path}/recording", content=b"stale", headers=RECORD)
+    assert clip.status_code == 201
+    original = spoken_recordings.get
+
+    def get_then_edit_elsewhere(key):
+        found = original(key)
+        # Another worker commits an edit between this request's revision read and the
+        # cache lookup; its cleanup never reaches this worker's cache.
+        with Session(db_engine) as other:
+            other.execute(update(Card).where(Card.id == key[0]).values(spoken_revision=uuid4().hex))
+            other.commit()
+        return found
+
+    monkeypatch.setattr(spoken_recordings, "get", get_then_edit_elsewhere)
+    if route == "replay":
+        assert client.get(f"{path}/recording").status_code == 404
+    else:
+        response = client.post(f"{path}/transcribe", headers=approve(clip))
+        assert response.status_code == 404
+    assert transcriber.calls == []
+
+
+def test_transcription_rejects_non_ascii_if_match(client, transcriber):
+    card = drill_card(client)
+    path = f"/study/{card['id']}/spoken"
+    assert client.post(f"{path}/recording", content=b"clip", headers=RECORD).status_code == 201
+    assert client.get(f"{path}/recording").content == b"clip"
+
+    response = client.post(f"{path}/transcribe", headers={**OPT_IN, "If-Match": b"\xe9"})
+    assert response.status_code == 412
+    assert transcriber.calls == []
