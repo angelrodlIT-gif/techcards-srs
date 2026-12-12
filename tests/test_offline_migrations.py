@@ -18,7 +18,7 @@ def test_sqlite_offline_upgrade_to_head(tmp_path):
     sql = alembic(f"sqlite:///{path}", "upgrade", "head", "--sql")
     with sqlite3.connect(path) as db:
         db.executescript(sql)
-        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == ("0009",)
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == ("0010",)
 
 
 def test_sqlite_offline_personal_data_round_trip(tmp_path):
@@ -159,7 +159,7 @@ def test_generated_review_offline_matches_online(tmp_path, db_engine, dialect):
                 if offline:
                     apply_offline_sql(db, url, "upgrade", "head")
                     alembic(url, "check")
-                    apply_offline_sql(db, url, "downgrade", "0009:0007")
+                    apply_offline_sql(db, url, "downgrade", "0010:0007")
                 else:
                     alembic(url, "upgrade", "0007")
 
@@ -262,7 +262,10 @@ def test_interviews_migration_round_trip(tmp_path, db_engine, offline, dialect):
         alembic(url, "upgrade", "0008")
         with engine.connect() as db:
             migrate(db, "upgrade", "0008", "0009")
+            # The models describe head, so check there and step back to 0009.
+            alembic(url, "upgrade", "head")
             alembic(url, "check")
+            alembic(url, "downgrade", "0009")
             db.exec_driver_sql(
                 "INSERT INTO interview_sessions VALUES "
                 "('sample', 'cloud_support', NULL, '2026-11-29 12:00:00', FALSE, '[]')"
@@ -287,6 +290,87 @@ def test_interviews_migration_round_trip(tmp_path, db_engine, offline, dialect):
             db.commit()
             migrate(db, "upgrade", "0008", "0009")
             assert db.exec_driver_sql("SELECT count(*) FROM interview_sessions").scalar_one() == 0
+    finally:
+        engine.dispose()
+        if schema is not None:
+            with db_engine.begin() as db:
+                db.execute(sa.schema.DropSchema(schema, cascade=True))
+
+
+@pytest.mark.parametrize("offline", [False, True])
+@pytest.mark.parametrize("dialect", ["sqlite", "postgresql"])
+def test_spoken_revision_migration_backfills_and_round_trips(tmp_path, db_engine, offline, dialect):
+    schema = None
+    if dialect == "sqlite":
+        engine = sa.create_engine(f"sqlite:///{tmp_path / 'spoken.sqlite'}")
+    else:
+        if db_engine.dialect.name != dialect:
+            pytest.skip("Requires the disposable PostgreSQL test database")
+        schema = f"offline_{uuid4().hex}"
+        with db_engine.begin() as db:
+            db.execute(sa.schema.CreateSchema(schema))
+        engine = sa.create_engine(
+            db_engine.url.update_query_dict({"options": f"-csearch_path={schema}"})
+        )
+
+    def migrate(db, direction, start, end):
+        if offline:
+            apply_offline_sql(db, url, direction, f"{start}:{end}")
+        else:
+            alembic(url, direction, end)
+
+    cards = "SELECT id, front, spoken_revision FROM cards ORDER BY id"
+    insert = (
+        "INSERT INTO cards (id, deck_id, front, back, kind, repetitions, interval_days,"
+        " ease_factor, due_date) VALUES ({id}, 1, 'F{id}', 'B', 'basic', 0, 0, 2.5, CURRENT_DATE)"
+    )
+    try:
+        url = engine.url.render_as_string(hide_password=False)
+        alembic(url, "upgrade", "0009")
+        with engine.connect() as db:
+            db.exec_driver_sql("INSERT INTO decks (id, name, description) VALUES (1, 'D', '')")
+            for card_id in (7, 8):
+                db.exec_driver_sql(insert.format(id=card_id))
+            db.commit()
+
+            migrate(db, "upgrade", "0009", "0010")
+            alembic(url, "check")
+            rows = db.exec_driver_sql(cards).all()
+            # Existing cards get a distinct random revision each; none stays NULL.
+            assert [(row.id, row.front) for row in rows] == [(7, "F7"), (8, "F8")]
+            revisions = [row.spoken_revision for row in rows]
+            assert len(set(revisions)) == 2
+            for revision in revisions:
+                assert len(revision) == 32 and int(revision, 16) >= 0
+            column = next(
+                column
+                for column in sa.inspect(db).get_columns("cards")
+                if column["name"] == "spoken_revision"
+            )
+            assert column["nullable"] is False
+            # Rows inserted without the column get the server default, never NULL.
+            db.exec_driver_sql(insert.format(id=9))
+            db.commit()
+            assert db.exec_driver_sql(cards).all()[-1] == (9, "F9", "0")
+            with pytest.raises(sa.exc.IntegrityError):
+                db.exec_driver_sql("UPDATE cards SET spoken_revision = NULL WHERE id = 7")
+            db.rollback()
+
+            migrate(db, "downgrade", "0010", "0009")
+            assert "spoken_revision" not in {
+                column["name"] for column in sa.inspect(db).get_columns("cards")
+            }
+            assert db.exec_driver_sql("SELECT id, front FROM cards ORDER BY id").all() == [
+                (7, "F7"),
+                (8, "F8"),
+                (9, "F9"),
+            ]
+            db.commit()
+            migrate(db, "upgrade", "0009", "0010")
+            assert None not in {row.spoken_revision for row in db.exec_driver_sql(cards)}
+            assert db.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == (
+                "0010"
+            )
     finally:
         engine.dispose()
         if schema is not None:

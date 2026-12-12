@@ -150,7 +150,13 @@ These endpoints require a direct loopback connection to the API process.
 Forwarded requests and requests arriving through the Docker bridge are
 rejected. For local clients on the host, run the API directly on loopback.
 Recording bytes stay in the serving worker's memory for up to one hour, with
-a limit of 32 clips per worker. Use one worker if you need to replay across
-requests. Changing the reference, deck, or kind, or deleting the card, makes
-its prior clips inaccessible. Superseded bytes expire from memory or are
-evicted. Restarting the worker clears its recordings.
+a limit of 32 pronunciation clips per worker. Spoken drill clips have their
+own separate limit, so they never evict pronunciation clips. Use one worker if
+you need to replay across requests. Changing the reference, deck, or kind, or
+deleting the card, makes its prior clips inaccessible. Superseded bytes expire
+from memory or are evicted. Restarting the worker clears its recordings.
+
+## Spoken drills
+
+To record spoken explanations and STAR stories, get feedback on a corrected
+transcript, and log mistakes, see [Spoken drills](SPOKEN_DRILLS.md).

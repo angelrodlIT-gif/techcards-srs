@@ -44,6 +44,13 @@ class Card(Base):
     pronunciation_revision: Mapped[str | None] = mapped_column(
         String(32), default=lambda: uuid4().hex
     )
+    # Rotated with every edit of the drill prompt, reference, kind or deck, in the same
+    # transaction as the edit. Spoken clips are keyed by it, so a clip recorded for an
+    # earlier revision is never replayed, transcribed or able to evict a fresh upload.
+    # NOT NULL keeps a deleted card (no row) distinct from any stored revision.
+    spoken_revision: Mapped[str] = mapped_column(
+        String(32), default=lambda: uuid4().hex, server_default="0"
+    )
     source_label: Mapped[str | None] = mapped_column(String(255), nullable=True, default=None)
     accepted_answers: Mapped[list[str] | None] = mapped_column(JSON, nullable=True, default=list)
     explanation: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
