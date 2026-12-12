@@ -18,7 +18,7 @@ from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError, SQLAlch
 from sqlalchemy.orm import InstrumentedAttribute, Session, contains_eager, joinedload, selectinload
 from starlette.concurrency import run_in_threadpool
 
-from app.card_locks import card_locks, card_write
+from app.card_locks import card_lock_path, card_locks, card_write
 from app.db import (
     get_database_dialect,
     get_db,
@@ -379,7 +379,7 @@ def get_card(card_id: int, db: DB):
 
 @app.put("/cards/{card_id}", response_model=CardOut)
 def update_card(card_id: int, payload: CardInput, db: DB):
-    # Waits for a replay or transcription of this card in this process to finish.
+    # Waits for a replay or transcription of this card, in any worker, to finish.
     with card_write(db, Card.id == card_id):
         card = db.get(Card, card_id, with_for_update=True)
         if card is None:
@@ -769,7 +769,8 @@ def read_spoken_card(db: Session, card_id: int):
     deletion or revision change from any worker waits until the clip is no longer in
     use. SQLite has no row locks, so the read ends its transaction at once: no
     database lock is held while the clip is replayed or transcribed, and writes to
-    other cards never wait for it.
+    other cards never wait for it. There, the card lock, which also spans worker
+    processes, orders the writes instead.
     """
     query = select(Card.spoken_revision, Card.kind, Card.back).where(Card.id == card_id)
     try:
@@ -789,14 +790,15 @@ def spoken_clip_in_use(db: Session, key: RecordingKey):
     """Yield the cached clip for ``key`` and the card row while the clip is current.
 
     This worker's cache can still hold a clip that another worker superseded by an
-    edit, a deletion of the clip or a deletion of the card. The card's in-process
-    lock is taken first, then the row is rechecked, and only then is the clip read.
-    The lock is held for the whole ``with`` block. Writes in this process that
-    delete the card or rotate its spoken revision take the same lock before they
-    commit (``card_write``), so they either commit before the recheck, which then
-    fails, or wait until the clip is no longer in use.
+    edit, a deletion of the clip or a deletion of the card. The card lock is taken
+    first, then the row is rechecked, and only then is the clip read. The lock is
+    held for the whole ``with`` block. Writes that delete the card or rotate its
+    spoken revision take the same lock before they commit (``card_write``): in this
+    process, and on a SQLite file database in every worker process. On PostgreSQL,
+    writes from other workers wait for the row instead. Either way they commit before
+    the recheck, which then fails, or wait until the clip is no longer in use.
     """
-    with card_locks.hold([key[0]]):
+    with card_locks.hold([key[0]], card_lock_path(db)):
         db.rollback()
         try:
             row = read_spoken_card(db, key[0])
@@ -896,7 +898,7 @@ def transcribe_spoken_recording(
         except (TranscriptionUnavailable, OSError, ValidationError) as exc:
             raise HTTPException(503, "Transcription failed. Type your transcript instead.") from exc
         # A call in flight cannot be recalled. If the card changed meanwhile (possible
-        # only from another SQLite worker process), discard the transcript.
+        # only from a write that bypasses the API on SQLite), discard the transcript.
         if db.scalar(select(Card.spoken_revision).where(Card.id == key[0])) != key[1]:
             raise HTTPException(
                 409, "Card changed during transcription. The transcript was discarded."

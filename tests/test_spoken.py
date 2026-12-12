@@ -1,7 +1,11 @@
 import asyncio
+import json
 import os
+import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Event, Semaphore
 from uuid import uuid4
 
@@ -940,13 +944,145 @@ def test_change_committed_after_replay_response_is_built_is_never_sent(
     assert replay.json() == {"detail": detail}
 
 
+# Another API worker process, serving one card write through the app's own code path.
+WORKER_PROCESS = """
+import json, sys
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import Session
+from app.db import get_db
+from app.main import app
+
+url, card, change = sys.argv[1], json.loads(sys.argv[2]), sys.argv[3]
+engine = create_engine(url, connect_args={"timeout": 10} if url.startswith("sqlite") else {})
+if url.startswith("sqlite"):
+    event.listen(engine, "connect", lambda conn, _: conn.execute("PRAGMA foreign_keys=ON"))
+
+def override_db():
+    with Session(engine) as session:
+        yield session
+
+app.dependency_overrides[get_db] = override_db
+fields = "deck_id front back kind source_label accepted_answers explanation".split()
+with TestClient(app) as client:
+    print("ready", flush=True)
+    sys.stdin.readline()
+    if change == "edit":
+        payload = {name: card[name] for name in fields}
+        payload["front"] = "Explain a VPC in one minute."
+        response = client.put(f"/cards/{card['id']}", json=payload)
+    else:
+        response = client.delete(f"/cards/{card['id']}")
+    print(response.status_code, flush=True)
+"""
+
+
+class WorkerProcess:
+    """A separate API worker process; ``start`` makes it send one write through the API."""
+
+    def __init__(self, engine, card, change):
+        url = engine.url.render_as_string(hide_password=False)
+        self.process = subprocess.Popen(
+            [sys.executable, "-c", WORKER_PROCESS, url, json.dumps(card), change],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            cwd=Path(__file__).resolve().parent.parent,
+        )
+        assert self.process.stdout.readline().strip() == "ready"
+
+    def start(self):
+        self.process.stdin.write("go\n")
+        self.process.stdin.flush()
+
+    def status(self, timeout=15):
+        output, _ = self.process.communicate(timeout=timeout)
+        return int(output.strip())
+
+    def stop(self):
+        if self.process.poll() is None:
+            self.process.kill()
+        self.process.communicate()
+
+
+def changes_within(engine, card_id, initial, seconds):
+    """Whether the committed card state changes within ``seconds``."""
+    deadline = time.monotonic() + seconds
+    while card_state(engine, card_id) == initial:
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
+    return True
+
+
+@pytest.mark.parametrize("change", ["edit", "delete_card"])
+@pytest.mark.parametrize("route", ["replay", "transcribe"])
+def test_change_from_another_worker_process_waits_until_clip_is_out(
+    client, other_worker, slow_transcriber, monkeypatch, route, change
+):
+    card = drill_card(client)
+    path = f"/study/{card['id']}/spoken"
+    clip = client.post(f"{path}/recording", content=b"in flight", headers=RECORD)
+    initial = card_state(other_worker, card["id"])
+    worker = WorkerProcess(other_worker, card, change)
+    observed = {}
+    original = spoken_recordings.get
+    try:
+
+        def start_change_after_recheck(key):
+            # The recheck passed and the clip was not read yet: the other process
+            # starts its write now, with its own connections and no shared memory.
+            monkeypatch.setattr(spoken_recordings, "get", original)
+            worker.start()
+            observed["before_use"] = changes_within(other_worker, card["id"], initial, 1)
+            return original(key)
+
+        async def before_send(message):
+            if message["type"] == "http.response.body":
+                observed["before_body"] = await asyncio.to_thread(
+                    changes_within, other_worker, card["id"], initial, 0.5
+                )
+
+        monkeypatch.setattr(spoken_recordings, "get", start_change_after_recheck)
+        if route == "replay":
+            restore = watch_replay_send(monkeypatch, before_send)
+            response = client.get(f"{path}/recording")
+            restore()
+        else:
+            with ThreadPoolExecutor(1) as pool:
+                job = pool.submit(client.post, f"{path}/transcribe", headers=approve(clip))
+                assert slow_transcriber.entered.wait(5)
+                observed["during_call"] = changes_within(other_worker, card["id"], initial, 0.5)
+                slow_transcriber.release.set()
+                response = job.result(timeout=10)
+        assert worker.status() in {200, 204}
+    finally:
+        worker.stop()
+
+    # The other process committed only once the clip was no longer in use.
+    assert observed["before_use"] is False
+    assert response.status_code == 200
+    if route == "replay":
+        assert response.content == b"in flight"
+        assert observed["before_body"] is False
+    else:
+        assert observed["during_call"] is False
+        assert response.json()["transcript"] == "Traffic leaves through the NAT gateway."
+        assert slow_transcriber.calls == [("audio/webm", b"in flight")]
+    assert card_state(other_worker, card["id"]) != initial
+    assert client.get(f"{path}/recording").status_code == 404
+    assert client.post(f"{path}/transcribe", headers=approve(clip)).status_code == 404
+    # Nothing was sent to the transcriber after the change.
+    assert len(slow_transcriber.calls) == (route == "transcribe")
+    assert card_locks._locks == {} and card_locks._files == {}
+
+
 @pytest.mark.parametrize("change", ["delete_card", "rotate_revision"])
 @pytest.mark.parametrize("route", ["replay", "transcribe"])
-def test_change_from_another_worker_after_recheck(
+def test_raw_sql_change_from_another_worker_after_recheck(
     client, db_engine, other_worker, slow_transcriber, monkeypatch, route, change
 ):
-    if is_sqlite(db_engine) and route == "replay":
-        pytest.skip("SQLite has no row locks; docs/SPOKEN_DRILLS.md states this limit")
+    """A write that bypasses the API: ordered by row locks on PostgreSQL only."""
     card = drill_card(client)
     path = f"/study/{card['id']}/spoken"
     clip = client.post(f"{path}/recording", content=b"in flight", headers=RECORD)
@@ -984,14 +1120,18 @@ def test_change_from_another_worker_after_recheck(
 
     assert committed.is_set()
     if is_sqlite(db_engine):
-        # Nothing holds a database lock, so the other worker commits at once. The call
-        # already in flight cannot be recalled; its transcript is discarded.
+        # SQLite has no row locks and raw SQL takes no card lock, so the write commits
+        # at once. docs/SPOKEN_DRILLS.md states this limit; the clip was already
+        # checked out, and a transcript returned after the change is discarded.
         assert observed["committed_before_use"] is True
-        assert response.status_code == 409
-        assert response.json() == {
-            "detail": "Card changed during transcription. The transcript was discarded."
-        }
-        assert slow_transcriber.calls == [("audio/webm", b"in flight")]
+        if route == "replay":
+            assert (response.status_code, response.content) == (200, b"in flight")
+        else:
+            assert response.status_code == 409
+            assert response.json() == {
+                "detail": "Card changed during transcription. The transcript was discarded."
+            }
+            assert slow_transcriber.calls == [("audio/webm", b"in flight")]
     else:
         # The row lock makes the other worker wait until the clip is no longer in use.
         assert observed["committed_before_use"] is False
@@ -1004,6 +1144,137 @@ def test_change_from_another_worker_after_recheck(
             assert slow_transcriber.calls == [("audio/webm", b"in flight")]
     assert client.get(f"{path}/recording").status_code == 404
     assert client.post(f"{path}/transcribe", headers=approve(clip)).status_code == 404
+
+
+# Holds the cross-process lock of one card, as a replay in another worker would.
+LOCK_HOLDER = """
+import sys
+from app.card_locks import card_locks
+assert card_locks.acquire([int(sys.argv[2])], 0, sys.argv[1])
+print("held", flush=True)
+sys.stdin.readline()
+card_locks.release([int(sys.argv[2])], sys.argv[1])
+"""
+
+
+def test_sqlite_card_locks_span_worker_processes(client, db_engine, monkeypatch):
+    if not is_sqlite(db_engine):
+        pytest.skip("PostgreSQL orders worker processes with row locks")
+    card = drill_card(client)
+    other = drill_card(client, "net-dns", deck_id=card["deck_id"])
+    with Session(db_engine) as db:
+        path = card_locks_module.card_lock_path(db)
+    assert path == f"{Path(db_engine.url.database).resolve()}.card-locks"
+    holder = subprocess.Popen(
+        [sys.executable, "-c", LOCK_HOLDER, path, str(card["id"])],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        cwd=Path(__file__).resolve().parent.parent,
+    )
+    try:
+        assert holder.stdout.readline().strip() == "held"
+        monkeypatch.setattr(card_locks_module, "CARD_LOCK_TIMEOUT", 0.3)
+        busy = (503, {"detail": "Card is busy. Retry in a moment."})
+        spoken = f"/study/{card['id']}/spoken/recording"
+        assert client.post(spoken, content=b"clip", headers=RECORD).status_code == 201
+        edited = card_payload(card, front="Explain a VPC in one minute.")
+        for response in (
+            client.get(spoken),
+            client.put(f"/cards/{card['id']}", json=edited),
+            client.delete(f"/cards/{card['id']}"),
+        ):
+            assert (response.status_code, response.json()) == busy
+        # Other cards are never held up by the busy one.
+        started = time.monotonic()
+        edited_other = card_payload(other, front="Explain DNS resolution step by step.")
+        assert client.put(f"/cards/{other['id']}", json=edited_other).status_code == 200
+        assert time.monotonic() - started < 1
+        holder.stdin.write("release\n")
+        holder.stdin.flush()
+        assert holder.wait(10) == 0
+    finally:
+        if holder.poll() is None:
+            holder.kill()
+        holder.communicate()
+    assert client.get(spoken).content == b"clip"
+    assert client.put(f"/cards/{card['id']}", json=edited).status_code == 200
+    assert card_locks._locks == {} and card_locks._files == {}
+
+
+def postgres_waiting_backends(engine):
+    with engine.connect() as connection:
+        return connection.scalar(
+            text(
+                "SELECT count(*) FROM pg_stat_activity "
+                "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+            )
+        )
+
+
+def postgres_write_lock_holders(engine):
+    with engine.connect() as connection:
+        return connection.scalar(
+            text("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted")
+        )
+
+
+def test_postgres_card_write_waits_for_a_card_in_use_without_the_write_lock(
+    client, db_engine, other_worker
+):
+    if is_sqlite(db_engine):
+        pytest.skip("Only PostgreSQL orders worker processes with row locks")
+    card = drill_card(client)
+    other = drill_card(client, "net-dns", deck_id=card["deck_id"])
+    with ThreadPoolExecutor(1) as pool, Session(other_worker) as transcription:
+        # Another worker is transcribing the card: it holds FOR SHARE on the row.
+        transcription.execute(
+            select(Card.id).where(Card.id == card["id"]).with_for_update(read=True)
+        )
+        edited = card_payload(card, front="Explain a VPC in one minute.")
+        waiting = pool.submit(client.put, f"/cards/{card['id']}", json=edited)
+        deadline = time.monotonic() + 5
+        while postgres_waiting_backends(other_worker) < 1:
+            assert time.monotonic() < deadline and not waiting.done()
+            time.sleep(0.02)
+        # The waiting edit holds no personal-data write lock.
+        assert postgres_write_lock_holders(other_worker) == 0
+        started = time.monotonic()
+        edited_other = card_payload(other, front="Explain DNS resolution step by step.")
+        assert client.put(f"/cards/{other['id']}", json=edited_other).status_code == 200
+        assert client.post("/decks", json={"name": "Another deck"}).status_code == 201
+        assert time.monotonic() - started < 2
+        assert not waiting.done()
+        transcription.rollback()
+        assert waiting.result(timeout=10).status_code == 200
+    assert client.get(f"/cards/{card['id']}").json()["front"] == "Explain a VPC in one minute."
+    assert card_locks._locks == {}
+
+
+def test_postgres_card_write_waits_a_bounded_time_for_a_card_in_use(
+    client, db_engine, other_worker, monkeypatch
+):
+    if is_sqlite(db_engine):
+        pytest.skip("Only PostgreSQL orders worker processes with row locks")
+    card = drill_card(client)
+    monkeypatch.setattr(card_locks_module, "CARD_LOCK_TIMEOUT", 0.3)
+    busy = (503, {"detail": "Card is busy. Retry in a moment."})
+    edited = card_payload(card, front="Explain a VPC in one minute.")
+    with Session(other_worker) as transcription:
+        transcription.execute(
+            select(Card.id).where(Card.id == card["id"]).with_for_update(read=True)
+        )
+        started = time.monotonic()
+        for response in (
+            client.put(f"/cards/{card['id']}", json=edited),
+            client.delete(f"/cards/{card['id']}"),
+            client.delete(f"/decks/{card['deck_id']}"),
+        ):
+            assert (response.status_code, response.json()) == busy
+        assert time.monotonic() - started < 3
+        transcription.rollback()
+    assert card_locks._locks == {}
+    assert client.put(f"/cards/{card['id']}", json=edited).status_code == 200
 
 
 def test_slow_transcription_never_blocks_writes_to_other_cards(

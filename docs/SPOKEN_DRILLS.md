@@ -58,26 +58,36 @@ kinds.
   has been passed to the server; for transcription, until the transcriber
   returns. The recheck runs when the replay is actually sent, not when the
   endpoint returns, and replays use `Cache-Control: no-store`. Each request
-  first takes the card's in-process lock, then rechecks the card row and its
-  spoken revision in the database, and only then reads the clip. A missing
-  card returns `404 Card not found`; a changed revision returns
+  first takes the card's lock, then rechecks the card row and its spoken
+  revision in the database, and only then reads the clip. A missing card
+  returns `404 Card not found`; a changed revision returns
   `404 Recording not found`.
 - Writes that delete a card (the card itself, its deck, a personal-data erase,
   retention, or an error log deleted with its card) or rotate its spoken
   revision (an edit, `DELETE /recording`, `DELETE /personal-data/recordings`)
-  take the same in-process lock of every affected card before they commit.
-  They never wait for it while holding the database write lock: if a card is
-  in use, the write rolls back, waits for the card with no database lock held,
-  and starts over. Replay and transcription hold no database write lock either,
-  so a slow transcriber never makes writes to other cards wait or hit SQLite's
-  busy timeout.
+  take the same lock of every affected card before they commit.
+- The card lock is an in-process lock. On a SQLite file database it is also a
+  POSIX record lock on the card's byte in a lock file next to the database
+  (`<database file>.card-locks`, created on first use), so it is shared by
+  every worker process on the host. On PostgreSQL, worker processes are
+  ordered by the card row instead: replay and transcription hold
+  `SELECT ... FOR SHARE` on it while the clip is in use, and a write locks the
+  rows of its cards `FOR UPDATE`.
+- No write ever waits for a card in use while holding the database write lock
+  (SQLite's write transaction, PostgreSQL's personal-data write lock). If a
+  card is in use (or, on PostgreSQL, its row is locked by another worker), the
+  write rolls back, waits for that card with no database lock held, and starts
+  over. Replay and transcription hold no database write lock either. A slow
+  transcriber therefore never makes writes to other cards wait or hit
+  SQLite's busy timeout.
 
-What this guarantees for a change committed while a clip is in use:
+What this guarantees for a change committed through the API while a clip is
+in use:
 
-| Where the change comes from | PostgreSQL | SQLite |
+| Where the change comes from | PostgreSQL | SQLite file database |
 | --- | --- | --- |
 | Same worker process | Waits until the clip is no longer in use | Waits until the clip is no longer in use |
-| Another worker process | Waits: the in-use request also holds `SELECT ... FOR SHARE` on the card row | **Not ordered.** See below |
+| Another worker process | Waits: the card row is held `FOR SHARE` | Waits: the card's record lock is held |
 
 In every case, a change that commits before the recheck makes the request
 return `404`: nothing is replayed and nothing is sent to the transcriber. A
@@ -87,26 +97,33 @@ that change commits. "Out" means handed to the ASGI server or returned by the
 transcriber: the server may still be writing an already handed-off body to the
 client's socket when the change commits.
 
-SQLite has no row locks, and holding its database-wide write lock during a
-transcription would block every other write. With several worker processes on
-SQLite, a change committed by another process after the recheck therefore
-cannot stop bytes that are already being replayed or sent. A transcription
-request already in flight cannot be recalled either. The API rechecks the
-revision when the transcriber returns and, if the card changed, discards the
-transcript and returns `409`. Run a single worker on SQLite. Recordings live in
-each worker's memory anyway, so replay across requests already needs one
-worker.
+Limits of these guarantees:
+
+- On SQLite, the lock file orders worker processes on one host that open the
+  database through the same path on a local file system, as SQLite itself
+  requires for safe locking. Processes on other hosts or network file systems
+  are not ordered; do not share a SQLite database that way.
+- On SQLite, a write that bypasses the API (raw SQL, another tool) takes no
+  card lock, so it is not ordered with a clip already in use. A transcription
+  in flight cannot be recalled: if the revision changed when the transcriber
+  returns, the API discards the transcript and returns `409`. On PostgreSQL,
+  such a write still waits for the row lock.
+- Recordings live in the memory of the worker that received them, so replay
+  across requests needs requests to reach that worker. The locks only make
+  sure no worker serves a superseded clip.
 
 - Waits have time limits. Replay and transcription wait up to 35 seconds for
-  the card's in-process lock, which covers a running transcription of the same
-  card. On PostgreSQL they also wait up to 5 seconds for the card row. After
-  either limit they return `503`; retry. Edits and deletions of a card wait up
-  to 35 seconds for a replay or transcription of that card to finish, then
-  return `503`. On PostgreSQL, other writes to that same card row, such as
-  grading it, also wait for the transcription, and personal-data writes queued
-  behind such a write wait with it. A provider must therefore time out its own
-  calls (see below). A copy another worker still holds in memory is never
-  served and expires on its own.
+  the card's lock, which covers a running transcription of the same card. On
+  PostgreSQL they also wait up to 5 seconds for the card row. After either
+  limit they return `503`; retry. Edits and deletions of a card wait up to
+  35 seconds for a replay or transcription of that card, in any worker, to
+  finish, then return `503`. On PostgreSQL, each lock such a write then waits
+  for under the personal-data write lock (its card rows, for example) is also
+  limited to 35 seconds (`lock_timeout`), after which it returns `503`. Other
+  writes to that same card row, such as grading it, also wait for the
+  transcription on PostgreSQL. Writes to other cards never wait for it. A
+  provider must therefore time out its own calls (see below). A copy another
+  worker still holds in memory is never served and expires on its own.
 - An upload that started before such an edit is rejected with `409`; record
   again. The edit's cleanup only removes the previous revision's clip, so an
   upload accepted after the edit is never deleted.
