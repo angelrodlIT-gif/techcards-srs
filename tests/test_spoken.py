@@ -5,7 +5,7 @@ from threading import Event, Semaphore
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import create_engine, delete, event, text, update
+from sqlalchemy import create_engine, delete, event, select, text, update
 from sqlalchemy.orm import Session
 from starlette.requests import Request
 
@@ -569,18 +569,19 @@ def test_edit_committed_after_revision_read_never_serves_cached_clip(
     path = f"/study/{card['id']}/spoken"
     clip = client.post(f"{path}/recording", content=b"stale", headers=RECORD)
     assert clip.status_code == 201
-    original = spoken_recordings.get
+    original = api.lock_spoken_card
 
-    def get_then_edit_elsewhere(key):
-        found = original(key)
-        # Another worker commits an edit between this request's revision read and the
-        # cache lookup; its cleanup never reaches this worker's cache.
+    def edit_elsewhere_then_lock(db, card_id):
+        # Another worker commits an edit after this request read the revision and
+        # before the recheck; its cleanup never reaches this worker's cache.
         with Session(db_engine) as other:
-            other.execute(update(Card).where(Card.id == key[0]).values(spoken_revision=uuid4().hex))
+            other.execute(
+                update(Card).where(Card.id == card_id).values(spoken_revision=uuid4().hex)
+            )
             other.commit()
-        return found
+        return original(db, card_id)
 
-    monkeypatch.setattr(spoken_recordings, "get", get_then_edit_elsewhere)
+    monkeypatch.setattr(api, "lock_spoken_card", edit_elsewhere_then_lock)
     if route == "replay":
         assert client.get(f"{path}/recording").status_code == 404
     else:
@@ -600,22 +601,26 @@ def test_transcription_rejects_non_ascii_if_match(client, transcriber):
     assert transcriber.calls == []
 
 
-def legacy_card(client, db_engine):
-    """A card inserted without a spoken revision, as rows written before 0010 or raw SQL."""
-    deck_id = client.post("/decks", json={"name": "Legacy"}).json()["id"]
+def legacy_card(client, db_engine, card_id=None, deck_id=None):
+    """A card inserted by raw SQL without a spoken revision, optionally with a given ID."""
+    if deck_id is None:
+        deck_id = client.post("/decks", json={"name": "Legacy"}).json()["id"]
     template = client.get("/templates").json()
     vpc = next(item for item in template if item["id"] == "net-vpc")
     with Session(db_engine) as db:
         card_id = db.execute(
             text(
-                "INSERT INTO cards (deck_id, front, back, kind, repetitions, interval_days,"
-                " ease_factor, due_date) VALUES (:deck, :front, :back, 'interview_phrase',"
-                " 0, 0, 2.5, CURRENT_DATE) RETURNING id"
+                "INSERT INTO cards (id, deck_id, front, back, kind, repetitions, interval_days,"
+                " ease_factor, due_date) VALUES (COALESCE(:id, (SELECT COALESCE(MAX(id), 0) + 1"
+                " FROM cards)), :deck, :front, :back, 'interview_phrase', 0, 0, 2.5,"
+                " CURRENT_DATE) RETURNING id"
             ),
-            {"deck": deck_id, "front": vpc["front"], "back": vpc["back"]},
+            {"id": card_id, "deck": deck_id, "front": vpc["front"], "back": vpc["back"]},
         ).scalar_one()
         db.commit()
-    assert spoken_revision(db_engine, card_id) == "0"
+    # The database default gives the row its own random revision.
+    revision = spoken_revision(db_engine, card_id)
+    assert len(revision) == 32 and int(revision, 16) >= 0
     return client.get(f"/cards/{card_id}").json()
 
 
@@ -633,19 +638,19 @@ def test_card_deleted_before_recheck_never_serves_cached_clip(
     path = f"/study/{card['id']}/spoken"
     clip = client.post(f"{path}/recording", content=b"private", headers=RECORD)
     assert clip.status_code == 201
-    original = spoken_recordings.get
+    original = api.lock_spoken_card
 
-    def get_then_delete_elsewhere(key):
-        found = original(key)
-        assert found is not None
+    def delete_elsewhere_then_lock(db, card_id):
+        assert spoken_recordings.get(spoken_key) is not None
         # Another worker deletes the card after this request read its revision; that
         # worker's cleanup never reaches this worker's cache, which keeps the clip.
         with Session(db_engine) as other:
-            other.execute(delete(Card).where(Card.id == key[0]))
+            other.execute(delete(Card).where(Card.id == card_id))
             other.commit()
-        return found
+        return original(db, card_id)
 
-    monkeypatch.setattr(spoken_recordings, "get", get_then_delete_elsewhere)
+    spoken_key = (card["id"], spoken_revision(db_engine, card["id"]))
+    monkeypatch.setattr(api, "lock_spoken_card", delete_elsewhere_then_lock)
     if route == "replay":
         response = client.get(f"{path}/recording")
     else:
@@ -669,9 +674,10 @@ def test_legacy_card_with_default_revision_still_works(client, db_engine, transc
     assert [entry.get("kind") for entry in export["data"]["recordings"]] == ["spoken"]
 
     # Deleting rotates the default revision away; a stale copy elsewhere stays unreachable.
+    default = spoken_revision(db_engine, card["id"])
     assert client.delete(f"{path}/recording").status_code == 204
-    assert spoken_revision(db_engine, card["id"]) != "0"
-    spoken_recordings.put((card["id"], "0"), "audio/webm", b"legacy")
+    assert spoken_revision(db_engine, card["id"]) != default
+    spoken_recordings.put((card["id"], default), "audio/webm", b"legacy")
     assert client.get(f"{path}/recording").status_code == 404
 
     assert client.post(f"{path}/recording", content=b"again", headers=RECORD).status_code == 201
@@ -702,3 +708,145 @@ def test_deck_deletion_discards_spoken_clips(client, db_engine):
     assert client.delete(f"/decks/{card['deck_id']}").status_code == 204
     assert spoken_recordings.snapshot({key}) == {}
     assert client.get(spoken).status_code == 404
+
+
+def test_recreated_card_with_reused_id_never_serves_old_clip(client, db_engine, transcriber):
+    first = legacy_card(client, db_engine)
+    path = f"/study/{first['id']}/spoken"
+    clip = client.post(f"{path}/recording", content=b"deleted card", headers=RECORD)
+    assert clip.status_code == 201
+    old_key = (first["id"], spoken_revision(db_engine, first["id"]))
+    # Another worker deletes the card by raw SQL and re-creates it with the same ID and
+    # no explicit revision; this worker's cache still holds the old incarnation's clip.
+    with Session(db_engine) as other:
+        other.execute(delete(Card).where(Card.id == first["id"]))
+        other.commit()
+    second = legacy_card(client, db_engine, card_id=first["id"], deck_id=first["deck_id"])
+    assert second["id"] == first["id"]
+    assert spoken_recordings.get(old_key) == ("audio/webm", b"deleted card")
+    assert spoken_revision(db_engine, second["id"]) != old_key[1]
+
+    replay = client.get(f"{path}/recording")
+    assert replay.status_code == 404
+    assert b"deleted card" not in replay.content
+    assert client.post(f"{path}/transcribe", headers=approve(clip)).status_code == 404
+    assert transcriber.calls == []
+
+
+def test_rows_inserted_without_revision_get_distinct_revisions(client, db_engine):
+    deck_id = client.post("/decks", json={"name": "Raw"}).json()["id"]
+    cards = [legacy_card(client, db_engine, deck_id=deck_id) for _ in range(3)]
+    revisions = {spoken_revision(db_engine, card["id"]) for card in cards}
+    assert len(revisions) == 3
+
+
+@pytest.fixture
+def other_worker(db_engine):
+    """A separate connection pool, as another API worker would have."""
+    engine = create_engine(
+        db_engine.url, connect_args={"timeout": 10} if is_sqlite(db_engine) else {}
+    )
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+
+
+def is_sqlite(engine):
+    return engine.dialect.name == "sqlite"
+
+
+@pytest.mark.parametrize("change", ["delete_card", "rotate_revision"])
+@pytest.mark.parametrize("route", ["replay", "transcribe"])
+def test_change_after_recheck_waits_until_clip_is_no_longer_used(
+    client, db_engine, other_worker, monkeypatch, route, change
+):
+    card = drill_card(client)
+    path = f"/study/{card['id']}/spoken"
+    clip = client.post(f"{path}/recording", content=b"in flight", headers=RECORD)
+    assert clip.status_code == 201
+    committed, observed = Event(), {}
+    statements = {
+        "delete_card": delete(Card).where(Card.id == card["id"]),
+        # An edit, a clip deletion and a personal-data erase all rotate the revision.
+        "rotate_revision": update(Card)
+        .where(Card.id == card["id"])
+        .values(spoken_revision=uuid4().hex),
+    }
+
+    def change_elsewhere():
+        with Session(other_worker) as other:
+            other.execute(statements[change])
+            other.commit()
+        committed.set()
+
+    pool = ThreadPoolExecutor(1)
+    original = spoken_recordings.get
+
+    def get_after_recheck(key):
+        # The recheck already passed. Another worker now tries to change the card.
+        observed["pending"] = pool.submit(change_elsewhere)
+        observed["committed_before_use"] = committed.wait(1)
+        return original(key)
+
+    class SlowTranscriber(FakeTranscriber):
+        def transcribe(self, media_type, audio):
+            # The change must still be waiting while the bytes are handed over.
+            observed["committed_during_call"] = committed.wait(1)
+            return super().transcribe(media_type, audio)
+
+    build_response = api.clip_response
+
+    def slow_clip_response(found):
+        # The change must still be waiting while the replay response is built.
+        observed["committed_during_response"] = committed.wait(1)
+        return build_response(found)
+
+    slow = SlowTranscriber()
+    app.dependency_overrides[get_transcriber] = lambda: slow
+    monkeypatch.setattr(spoken_recordings, "get", get_after_recheck)
+    monkeypatch.setattr(api, "clip_response", slow_clip_response)
+    try:
+        if route == "replay":
+            response = client.get(f"{path}/recording")
+        else:
+            response = client.post(f"{path}/transcribe", headers=approve(clip))
+        assert response.status_code == 200
+        assert observed["committed_before_use"] is False
+        if route == "replay":
+            assert response.content == b"in flight"
+            assert observed["committed_during_response"] is False
+        else:
+            assert observed["committed_during_call"] is False
+            assert slow.calls == [("audio/webm", b"in flight")]
+        # Once the clip is no longer used, the change commits and later reads see it.
+        observed["pending"].result(timeout=10)
+    finally:
+        pool.shutdown(wait=True)
+    assert committed.is_set()
+    monkeypatch.setattr(spoken_recordings, "get", original)
+    monkeypatch.setattr(api, "clip_response", build_response)
+    assert client.get(f"{path}/recording").status_code == 404
+    assert client.post(f"{path}/transcribe", headers=approve(clip)).status_code == 404
+    assert slow.calls == ([("audio/webm", b"in flight")] if route == "transcribe" else [])
+
+
+def test_transcription_waits_a_bounded_time_for_a_busy_card(
+    client, db_engine, other_worker, transcriber, monkeypatch
+):
+    card = drill_card(client)
+    path = f"/study/{card['id']}/spoken"
+    clip = client.post(f"{path}/recording", content=b"busy", headers=RECORD)
+    assert clip.status_code == 201
+    monkeypatch.setattr(api, "SPOKEN_LOCK_TIMEOUT_MS", 200)
+    with Session(other_worker) as writer:
+        # Another worker is in the middle of changing the card and holds its lock.
+        if is_sqlite(other_worker):
+            writer.execute(text("BEGIN IMMEDIATE"))
+        writer.execute(select(Card.id).where(Card.id == card["id"]).with_for_update())
+        response = client.post(f"{path}/transcribe", headers=approve(clip))
+        writer.rollback()
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Card is busy. Retry in a moment."}
+    assert transcriber.calls == []
+    assert client.post(f"{path}/transcribe", headers=approve(clip)).status_code == 200

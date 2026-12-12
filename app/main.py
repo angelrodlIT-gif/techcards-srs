@@ -1,6 +1,6 @@
 import logging
 from collections.abc import Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, date, datetime
 from hashlib import sha256
 from hmac import compare_digest
@@ -12,8 +12,8 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import select, update
-from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
+from sqlalchemy import select, text, update
+from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import InstrumentedAttribute, Session, contains_eager, joinedload, selectinload
 from starlette.concurrency import run_in_threadpool
 
@@ -754,33 +754,63 @@ async def upload_spoken_recording(
     )
 
 
+# How long replay or transcription waits for a card row that a writer holds.
+SPOKEN_LOCK_TIMEOUT_MS = 5000
+
+
+def lock_spoken_card(db: Session, card_id: int):
+    """Read the card's spoken state and hold a lock on it until the transaction ends.
+
+    PostgreSQL takes ``FOR SHARE`` on the row: deleting the card or changing its
+    spoken revision (edit, clip deletion, personal-data erase) waits until this
+    transaction ends. SQLite has no row locks, so ``BEGIN IMMEDIATE`` takes the
+    database write lock, which blocks every writer the same way in any journal mode.
+    """
+    try:
+        if db.get_bind().dialect.name == "postgresql":
+            db.execute(text(f"SET LOCAL lock_timeout = {SPOKEN_LOCK_TIMEOUT_MS}"))
+        else:
+            lock_sqlite_write(db)
+        return db.execute(
+            select(Card.spoken_revision, Card.kind, Card.back)
+            .where(Card.id == card_id)
+            .with_for_update(read=True)
+        ).one_or_none()
+    except OperationalError as exc:
+        db.rollback()
+        raise HTTPException(503, "Card is busy. Retry in a moment.") from exc
+
+
+@contextmanager
 def current_spoken_clip(db: Session, key: RecordingKey):
-    """Return the cached clip for ``key`` and the card row, if both are still current.
+    """Yield the cached clip for ``key`` and the card row while both stay current.
 
     This worker's cache can still hold a clip that another worker superseded by an
-    edit, a deletion of the clip or a deletion of the card. The clip is read first and
-    the committed row is rechecked afterwards in a fresh transaction, so a clip that
-    passes was current when the recheck ran. The final rollback also releases the
-    database connection before any outbound call.
+    edit, a deletion of the clip or a deletion of the card. The card row is locked
+    and rechecked first, and only then is the clip read. The lock is held for the
+    whole ``with`` block, so no edit or deletion can commit until the caller has
+    built its response or the transcriber has returned. Either the change commits
+    first and the recheck fails, or it waits until the clip is no longer used.
     """
     db.rollback()
-    clip = spoken_recordings.get(key)
-    row = db.execute(
-        select(Card.spoken_revision, Card.kind, Card.back).where(Card.id == key[0])
-    ).one_or_none()
-    db.rollback()
-    if row is None:
-        # The card was deleted after the first read; its cached clip must not leave.
-        raise HTTPException(404, "Card not found")
-    if clip is None or row.spoken_revision != key[1] or row.kind not in SPOKEN_KINDS:
-        raise HTTPException(404, "Recording not found")
-    return clip, row
+    try:
+        row = lock_spoken_card(db, key[0])
+        if row is None:
+            # The card was deleted after the first read; its cached clip must not leave.
+            raise HTTPException(404, "Card not found")
+        current = row.spoken_revision == key[1] and row.kind in SPOKEN_KINDS
+        clip = spoken_recordings.get(key) if current else None
+        if clip is None:
+            raise HTTPException(404, "Recording not found")
+        yield clip, row
+    finally:
+        db.rollback()
 
 
 @app.get("/study/{card_id}/spoken/recording", response_class=Response)
 def get_spoken_recording(card_id: int, db: DB, request: Request):
-    clip, _ = current_spoken_clip(db, spoken_key(spoken_card(db, card_id, request)))
-    return clip_response(clip)
+    with current_spoken_clip(db, spoken_key(spoken_card(db, card_id, request))) as (clip, _):
+        return clip_response(clip)
 
 
 @app.delete("/study/{card_id}/spoken/recording", status_code=204)
@@ -816,25 +846,25 @@ def transcribe_spoken_recording(
     if transcriber is None:
         raise HTTPException(503, "Transcription unavailable. Type your transcript instead.")
     key = spoken_key(card)
-    clip, current = current_spoken_clip(db, key)
-    # Bind the opt-in to the exact bytes the learner replayed: the ETag is computed
-    # from the clip that would be sent, so a replaced clip never leaves.
-    if if_match is None:
-        raise HTTPException(428, "Send If-Match with the ETag of the recording you replayed")
-    # Header values are decoded as Latin-1; compare bytes so non-ASCII values fail cleanly.
-    sent = if_match.strip().encode("latin-1", "replace")
-    if not compare_digest(sent, clip_etag(clip[1]).encode("ascii")):
-        raise HTTPException(412, "Recording changed since you replayed it. Replay it again.")
-    try:
-        transcript = TRANSCRIPT.validate_python(transcriber.transcribe(*clip))
-    except (TranscriptionUnavailable, OSError, ValidationError) as exc:
-        raise HTTPException(503, "Transcription failed. Type your transcript instead.") from exc
+    # The card row stays locked until the transcriber returns, so the clip can only
+    # leave while the card and this exact revision still exist.
+    with current_spoken_clip(db, key) as (clip, current):
+        # Bind the opt-in to the exact bytes the learner replayed: the ETag is computed
+        # from the clip that would be sent, so a replaced clip never leaves.
+        if if_match is None:
+            raise HTTPException(428, "Send If-Match with the ETag of the recording you replayed")
+        # Header values are decoded as Latin-1; compare bytes so non-ASCII values fail.
+        sent = if_match.strip().encode("latin-1", "replace")
+        if not compare_digest(sent, clip_etag(clip[1]).encode("ascii")):
+            raise HTTPException(412, "Recording changed since you replayed it. Replay it again.")
+        try:
+            transcript = TRANSCRIPT.validate_python(transcriber.transcribe(*clip))
+        except (TranscriptionUnavailable, OSError, ValidationError) as exc:
+            raise HTTPException(503, "Transcription failed. Type your transcript instead.") from exc
+        terms = check_terms(current.kind, current.back, transcript)
     response.headers["Cache-Control"] = "no-store"
     return SpokenTranscriptOut(
-        card_id=key[0],
-        provider=transcriber.name,
-        transcript=transcript,
-        check_terms=check_terms(current.kind, current.back, transcript),
+        card_id=key[0], provider=transcriber.name, transcript=transcript, check_terms=terms
     )
 
 

@@ -2,7 +2,26 @@ from datetime import UTC, date, datetime
 from uuid import uuid4
 
 from sqlalchemy import JSON, CheckConstraint, Date, DateTime, ForeignKey, Index, String, Text, text
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy.sql.functions import FunctionElement
+
+
+class RandomRevision(FunctionElement):
+    """A random 32-hex value the database computes for every inserted row."""
+
+    type = String(32)
+    inherit_cache = True
+
+
+@compiles(RandomRevision, "sqlite")
+def _sqlite_random_revision(_element, _compiler, **_kw):
+    return "lower(hex(randomblob(16)))"
+
+
+@compiles(RandomRevision, "postgresql")
+def _postgres_random_revision(_element, _compiler, **_kw):
+    return "replace(CAST(gen_random_uuid() AS TEXT), '-', '')"
 
 
 class Base(DeclarativeBase):
@@ -47,9 +66,11 @@ class Card(Base):
     # Rotated with every edit of the drill prompt, reference, kind or deck, in the same
     # transaction as the edit. Spoken clips are keyed by it, so a clip recorded for an
     # earlier revision is never replayed, transcribed or able to evict a fresh upload.
-    # NOT NULL keeps a deleted card (no row) distinct from any stored revision.
+    # NOT NULL keeps a deleted card (no row) distinct from any stored revision, and the
+    # database default gives every row inserted without one (raw SQL included) its own
+    # random revision, so a card re-created with a reused ID never matches the old key.
     spoken_revision: Mapped[str] = mapped_column(
-        String(32), default=lambda: uuid4().hex, server_default="0"
+        String(32), default=lambda: uuid4().hex, server_default=RandomRevision()
     )
     source_label: Mapped[str | None] = mapped_column(String(255), nullable=True, default=None)
     accepted_answers: Mapped[list[str] | None] = mapped_column(JSON, nullable=True, default=list)

@@ -24,7 +24,12 @@ class TranscriptionUnavailable(Exception):
 
 
 class Transcriber(Protocol):
-    """Speech-to-text adapter. Implementations may call a remote service."""
+    """Speech-to-text adapter. Implementations may call a remote service.
+
+    The card row stays locked while ``transcribe`` runs, so edits and deletions of
+    that card wait for it. Implementations must bound every network call with a
+    timeout (30 seconds or less) and raise ``TranscriptionUnavailable`` when it expires.
+    """
 
     name: str
 

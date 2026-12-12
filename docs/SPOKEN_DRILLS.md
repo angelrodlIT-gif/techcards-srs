@@ -53,11 +53,28 @@ kinds.
   database. Editing the card's front, back, kind or deck rotates that revision
   in the same transaction as the edit. Other edits, such as the explanation,
   keep the current clip.
-- Replay and transcription look up the clip, then recheck the card in the
-  database. If the card was edited, its clip deleted, or the card itself
-  deleted in the meantime, even by another worker, the API returns `404` and
-  sends nothing to the transcriber. A copy another worker still holds in memory
-  is never served and expires on its own.
+- Replay and transcription lock the card row, recheck its spoken revision
+  in the database, and only then read the clip. The lock is held until the
+  replay response is built, or until the transcriber returns. On PostgreSQL
+  this is `SELECT ... FOR SHARE` on the card row. On SQLite, which has no row
+  locks, it is `BEGIN IMMEDIATE`, the database write lock. This gives two
+  cases, even when the change comes from another worker:
+  - **The change commits first.** This covers a card edit, a clip deletion,
+    a personal-data erase, or deleting the card (or its deck, source or error
+    log). The recheck fails and the API returns `404`. Nothing is replayed
+    and nothing is sent to the transcriber.
+  - **The change starts after the recheck.** The change waits until the clip
+    is no longer in use. A deleted or edited card's audio is therefore never
+    replayed or sent after the change commits.
+
+  A copy another worker still holds in memory is never served and expires on
+  its own.
+- Locks have time limits. If a writer already holds the card, replay and
+  transcription wait up to 5 seconds and then return `503`; retry. On SQLite
+  the limit is the driver's busy timeout, 5 seconds by default. While a
+  transcription runs, edits and deletions of that card wait for it. On
+  SQLite, all writes wait, and give up after their own busy timeout. A
+  provider must therefore time out its own calls (see below).
 - An upload that started before such an edit is rejected with `409`; record
   again. The edit's cleanup only removes the previous revision's clip, so an
   upload accepted after the edit is never deleted.
@@ -75,17 +92,25 @@ implement the `app.spoken.Transcriber` protocol (`name` and
 `app.spoken.TranscriptionUnavailable` on failure. The API then returns `503`
 and the learner types the transcript instead.
 
-The API releases its database connection before calling the transcriber. A
-remote provider receives the recording bytes, so use it only for audio you
-may send to that service. The opt-in is checked against the card state at the
-moment of the recheck; a card edit or deletion that commits while a provider
-call is already running does not cancel that call. Feedback stays offline in
-every case.
+The API keeps the card row locked while it calls the transcriber, as
+described above. A provider must bound each network call with a timeout of 30
+seconds or less and raise `TranscriptionUnavailable` when it expires. A remote
+provider receives the recording bytes, so use it only for audio you may send to
+that service. Feedback stays offline in every case.
 
 ## Schema
 
 Alembic revision `0010` adds the `cards.spoken_revision` column. Run
 `uv run alembic upgrade head` before starting the API. The column is
-`NOT NULL`: the migration gives every existing card a random revision, and
-rows inserted without a value get the server default `0`. A deleted card
-therefore never matches a stored clip.
+`NOT NULL`, and every card gets its own random revision:
+
+- the migration backfills existing cards;
+- the application sets one on every card it creates;
+- the database sets one on every row inserted without a value, including raw
+  SQL that reuses the ID of a deleted card. On PostgreSQL this is a volatile
+  column default. On SQLite, which cannot add a column with such a default, the
+  placeholder default `0` is replaced by a trigger in the same statement.
+
+Clips are cached under the card ID and that revision. A deleted card has no
+row, so it never matches. A card re-created with the same ID has a different
+revision, so it never matches the old card's clip either.

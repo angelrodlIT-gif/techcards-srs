@@ -348,10 +348,7 @@ def test_spoken_revision_migration_backfills_and_round_trips(tmp_path, db_engine
                 if column["name"] == "spoken_revision"
             )
             assert column["nullable"] is False
-            # Rows inserted without the column get the server default, never NULL.
-            db.exec_driver_sql(insert.format(id=9))
-            db.commit()
-            assert db.exec_driver_sql(cards).all()[-1] == (9, "F9", "0")
+            assert_unique_default(db, insert, (9, 10), revisions)
             with pytest.raises(sa.exc.IntegrityError):
                 db.exec_driver_sql("UPDATE cards SET spoken_revision = NULL WHERE id = 7")
             db.rollback()
@@ -364,10 +361,17 @@ def test_spoken_revision_migration_backfills_and_round_trips(tmp_path, db_engine
                 (7, "F7"),
                 (8, "F8"),
                 (9, "F9"),
+                (10, "F10"),
             ]
             db.commit()
             migrate(db, "upgrade", "0009", "0010")
-            assert None not in {row.spoken_revision for row in db.exec_driver_sql(cards)}
+            alembic(url, "check")
+            revisions = [row.spoken_revision for row in db.exec_driver_sql(cards)]
+            assert len(set(revisions)) == 4 and None not in revisions
+            # After a round trip, new rows still get a fresh revision; with the deleted
+            # IDs reused, they never match a revision a cached clip could be keyed by.
+            db.exec_driver_sql("DELETE FROM cards WHERE id IN (9, 10)")
+            assert_unique_default(db, insert, (9, 10), revisions)
             assert db.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == (
                 "0010"
             )
@@ -376,3 +380,22 @@ def test_spoken_revision_migration_backfills_and_round_trips(tmp_path, db_engine
         if schema is not None:
             with db_engine.begin() as db:
                 db.execute(sa.schema.DropSchema(schema, cascade=True))
+
+
+def assert_unique_default(db, insert, card_ids, existing):
+    """Rows inserted without a revision each get a new random one, never NULL or shared."""
+    for card_id in card_ids:
+        db.exec_driver_sql(insert.format(id=card_id))
+    db.commit()
+    placeholders = ", ".join(str(card_id) for card_id in card_ids)
+    added = [
+        revision
+        for (revision,) in db.exec_driver_sql(
+            f"SELECT spoken_revision FROM cards WHERE id IN ({placeholders}) ORDER BY id"
+        )
+    ]
+    assert len(added) == len(card_ids)
+    for revision in added:
+        assert len(revision) == 32 and int(revision, 16) >= 0
+    assert len(set(added)) == len(added)
+    assert not set(added) & set(existing)
