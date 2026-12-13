@@ -95,16 +95,30 @@ For a JSON export with audio, call
 The response uses format version 2 and adds `data.recordings`. Each entry
 contains the card ID, media type and base64-encoded audio bytes. Spoken drill
 clips also carry `"kind": "spoken"`; pronunciation entries have no `kind`
-field. The export includes clips available in the serving process at capture
-time that match the exported card revisions. Card revisions themselves are not
-exported. The regular version 1 export keeps its existing
-coverage. Audio exports use `Cache-Control: no-store`.
+field. Card revisions themselves are not exported. The regular version 1
+export keeps its existing coverage. Audio exports use
+`Cache-Control: no-store`.
+
+The tables come from one consistent snapshot. Clips are not read with it.
+When the response is sent, the API copies each candidate clip from the serving
+process's memory and encodes it, then rereads every card row in a fresh, short
+read and keeps a clip only if its card still exists with the same revision.
+Spoken clips use the same check as spoken replay and transcription. A clip of
+a card edited or deleted after the snapshot, in any worker, is left out, even
+though the card itself can still appear in the snapshot's `cards` table. The
+snapshot transaction ends before the response is sent, and no lock is held
+while the body is built. A short window remains between those rereads and the
+first byte: only the remaining rereads and a join of the already-encoded
+entries run in it. A change that commits inside it is not seen, and the export
+is then ordered before the change, like any read that finished before a write.
 
 Delete the current clips with `DELETE /personal-data/recordings/{card_id}`
 over direct loopback. This removes both the pronunciation clip and the spoken
 drill clip of that card, and rotates both card revisions so copies held by
 other workers become unreachable. The card and its reviews are preserved. If
-the serving worker holds neither clip, the API returns 404. Deleting the card
+the serving worker holds neither clip, the API still rotates both revisions,
+so a copy that another worker holds can no longer be replayed, transcribed or
+exported, and then returns 404. Deleting the card
 or a verified parent also discards both clips. Changing the card's
 pronunciation reference, deck or kind discards both previous clips; changing
 only its front discards the previous spoken clip.

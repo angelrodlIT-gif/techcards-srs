@@ -61,15 +61,19 @@ kinds.
 
 ## Consistency model
 
-The API never holds a database transaction or lock while a clip is replayed
-or sent to a transcriber, on SQLite or on PostgreSQL. Instead, every use of a
-clip rereads the card row in its own short transaction (a *recheck*) and uses
-the clip only if the row still exists with the same spoken revision. A missing
-row returns `404 Card not found`; a changed revision returns
-`404 Recording not found`. Because the recheck reads the database, it sees
-changes committed by any worker process and by writes that bypass the API
-(raw SQL), even when that writer could not remove this worker's cached copy.
+The API never holds a database transaction or lock while a clip is replayed,
+exported or sent to a transcriber, on SQLite or on PostgreSQL. Instead, every
+use of a clip rereads the card row in its own short transaction (a *recheck*)
+and uses the clip only if the row still exists with the same spoken revision.
+A missing row returns `404 Card not found`; a changed revision returns
+`404 Recording not found`. Because the recheck reads the database, it sees changes
+committed by any worker process and by writes that bypass the API (raw SQL),
+even when that writer could not remove this worker's cached copy.
 
+- **One check for every path.** Replay, transcription (before the first
+  byte and after the provider returns) and the personal-data export all run
+  the same recheck, `app.spoken.current_spoken_clip`. Each runs it as the last
+  step before the audio leaves the process.
 - **Replay.** Nothing is read when the endpoint returns. When the response
   is sent, the API first copies the clip from memory and then rechecks the
   card row, as the last step before the first byte goes out. Clips are cached
@@ -87,6 +91,19 @@ changes committed by any worker process and by writes that bypass the API
   the API rechecks again, discards the transcript and returns `409`; the text
   is never returned or stored. The API also discards the result (`503`) of an
   adapter that never calls `before_send`.
+- **Personal-data export.** With `include_recordings=true`, the tables come
+  from a snapshot, but clips are captured only when the response is sent.
+  Each clip is then rechecked against a fresh read of its card row, and a
+  clip whose card was edited or deleted after the snapshot, in any worker, is
+  left out. See [Personal data controls](PERSONAL_DATA.md#temporary-pronunciation-recordings).
+- **Erase.** `DELETE /recording` and `DELETE /personal-data/recordings/{card_id}`
+  serve no audio. They rotate the spoken revision, so every later recheck in
+  any worker fails for copies cached under the old revision. The personal-data
+  erase rotates it even when the serving worker holds no clip.
+- **Paths that never send audio.** Feedback uses only the reviewed text.
+  Eviction and expiry only drop clips. Card edits and deletions rotate the
+  revision or remove the row in their own transaction, and source deletion
+  only sets `cards.source_id` to `NULL`, which keeps the drill and its clip.
 - **Writes never wait for a clip in use.** Since no lock is held while a clip
   is used, an edit or deletion of the card being transcribed commits at once.
   So do writes to other cards and writes that cascade to card rows, such as
@@ -113,6 +130,10 @@ first byte written. A change that commits inside it is not seen:
   adapter's first socket write, which should be the next step. The provider
   may receive the audio. The API still discards the transcript and returns
   `409`.
+- **Personal-data export.** The window runs from the end of each clip's
+  recheck to the moment the server writes the response. The rechecks of the
+  remaining clips and a join of the already-encoded entries run in it, with
+  no network work. The export is then ordered before the change.
 
 The window is the same on SQLite and PostgreSQL and with one or many
 workers. Each recheck is a new read that sees every change committed before
