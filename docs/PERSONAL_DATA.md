@@ -84,6 +84,10 @@ the receipt and checking that the draft still matches the deck.
 
 ## Temporary pronunciation recordings
 
+For every audio artifact and derivative (saved transcripts, the Polly cache)
+with its retention, access checks, export and deletion, see
+[Audio privacy and limits](AUDIO_PRIVACY.md).
+
 A card can hold one current pronunciation clip and, separately, one current
 [spoken drill](SPOKEN_DRILLS.md) clip. The two kinds use separate in-memory
 stores, each with its own 32-clip limit per worker, so recording, replaying,
@@ -118,12 +122,14 @@ is then ordered before the change, like any read that finished before a write.
 
 Delete the current clips with `DELETE /personal-data/recordings/{card_id}`
 over direct loopback. This removes both the pronunciation clip and the spoken
-drill clip of that card, and rotates both card revisions so copies held by
-other workers become unreachable. The card and its reviews are preserved. If
-the serving worker holds neither clip, the API still rotates both revisions,
-so a copy that another worker holds can no longer be replayed, transcribed or
-exported, and then returns 404. Deleting the card
-or a verified parent also discards both clips. Changing the card's
+drill clip of that card, and rotates both card revisions so later rechecks
+in other workers refuse their copies. The card and its reviews are preserved.
+If the serving worker holds neither clip, the API still rotates both
+revisions and then returns 404. A copy that another worker holds stays in
+its memory until it expires, is evicted or the process stops, and a request
+whose final recheck already ran can still deliver it (see
+[Residual window](SPOKEN_DRILLS.md#residual-window)). Deleting the card or a
+verified parent also discards both clips. Changing the card's
 pronunciation reference, deck or kind discards both previous clips; changing
 only its front discards the previous spoken clip.
 
