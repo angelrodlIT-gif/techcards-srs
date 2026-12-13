@@ -6,6 +6,7 @@ the learner-confirmed text and the offline interview rubric.
 """
 
 import re
+from collections.abc import Callable
 from typing import Annotated, Literal, Protocol
 from uuid import uuid4
 
@@ -26,6 +27,12 @@ class TranscriptionUnavailable(Exception):
 class Transcriber(Protocol):
     """Speech-to-text adapter. Implementations may call a remote service.
 
+    ``before_send`` rechecks that the card and its clip are still current. Call it as
+    the very last step before the audio leaves the process: after the request is built
+    and the connection is open, right before the first byte is written. Let its
+    exception propagate and send nothing if it raises. The API discards the result of
+    an adapter that never calls it (503).
+
     The API holds no database transaction or lock while ``transcribe`` runs, so a
     slow call never delays other requests. Implementations should still bound every
     network call with a timeout and raise ``TranscriptionUnavailable`` on failure.
@@ -33,7 +40,7 @@ class Transcriber(Protocol):
 
     name: str
 
-    def transcribe(self, media_type: str, audio: bytes) -> str: ...
+    def transcribe(self, media_type: str, audio: bytes, before_send: Callable[[], None]) -> str: ...
 
 
 def get_transcriber() -> Transcriber | None:

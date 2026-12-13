@@ -36,7 +36,8 @@ class FakeTranscriber:
         self.result = result
         self.calls = []
 
-    def transcribe(self, media_type, audio):
+    def transcribe(self, media_type, audio, before_send):
+        before_send()  # The request is built; the audio leaves only if this passes.
         self.calls.append((media_type, audio))
         if isinstance(self.result, Exception):
             raise self.result
@@ -783,16 +784,16 @@ def change_card(client, db_engine, card, change, worker="this"):
     return response
 
 
-@pytest.mark.parametrize(
-    ("worker", "change"),
-    [
-        ("this", "edit"),
-        ("this", "delete_card"),
-        ("this", "delete_clip"),
-        ("other", "edit"),
-        ("other", "delete_card"),
-    ],
-)
+REPLAY_CHANGES = [
+    ("this", "edit"),
+    ("this", "delete_card"),
+    ("this", "delete_clip"),
+    ("other", "edit"),
+    ("other", "delete_card"),
+]
+
+
+@pytest.mark.parametrize(("worker", "change"), REPLAY_CHANGES)
 def test_change_committed_after_replay_response_is_built_is_never_sent(
     client, db_engine, monkeypatch, worker, change
 ):
@@ -830,7 +831,8 @@ class BlockingTranscriber:
         self.started, self.release = Event(), Event()
         self.calls = []
 
-    def transcribe(self, media_type, audio):
+    def transcribe(self, media_type, audio, before_send):
+        before_send()
         self.calls.append((media_type, audio))
         self.started.set()
         assert self.release.wait(15)
@@ -977,3 +979,115 @@ def test_change_committed_before_provider_call_never_sends_audio(
     assert response.status_code == 404
     assert len(rechecks) == 1
     assert transcriber.calls == []
+
+
+@pytest.mark.parametrize(("worker", "change"), REPLAY_CHANGES)
+def test_change_committed_after_replay_clip_is_captured_is_never_sent(
+    client, db_engine, monkeypatch, worker, change
+):
+    card = drill_card(client)
+    spoken = f"/study/{card['id']}/spoken/recording"
+    assert client.post(spoken, content=b"private clip", headers=RECORD).status_code == 201
+    original = api.CurrentSpokenClip.revalidate
+    captured = []
+
+    def change_then_revalidate(self, clip):
+        # resolve() has captured the bytes; the change commits after that and before
+        # anything is sent. Only the final reread stands between the bytes and the client.
+        captured.append(clip)
+        change_card(client, db_engine, card, change, worker)
+        return original(self, clip)
+
+    monkeypatch.setattr(api.CurrentSpokenClip, "revalidate", change_then_revalidate)
+    response = client.get(spoken)
+    assert captured == [("audio/webm", b"private clip")]
+    assert response.status_code == 404
+    assert b"private clip" not in response.content
+    assert "etag" not in response.headers
+    assert response.headers["cache-control"] == "no-store"
+    if change == "delete_card":
+        assert response.json() == {"detail": "Card not found"}
+
+
+class DispatchingTranscriber:
+    """A provider adapter that builds its request, then rechecks right before sending."""
+
+    name = "dispatching"
+
+    def __init__(self, before_recheck=lambda: None, after_recheck=lambda: None):
+        self.before_recheck, self.after_recheck = before_recheck, after_recheck
+        self.built, self.sent = [], []
+
+    def transcribe(self, media_type, audio, before_send):
+        self.built.append(media_type)  # Request built and connection open.
+        self.before_recheck()
+        before_send()
+        self.after_recheck()
+        self.sent.append(audio)  # First byte written.
+        return "Traffic leaves a private subnet through the NAT gateway."
+
+
+def use_transcriber(fake):
+    app.dependency_overrides[get_transcriber] = lambda: fake
+    return fake
+
+
+@pytest.mark.parametrize("change", ["edit", "delete_card"])
+@pytest.mark.parametrize("worker", ["this", "other"])
+def test_change_committed_right_before_dispatch_never_sends_audio(
+    client, db_engine, worker, change
+):
+    card = drill_card(client)
+    path = f"/study/{card['id']}/spoken"
+    clip = client.post(f"{path}/recording", content=b"private", headers=RECORD)
+    fake = use_transcriber(
+        DispatchingTranscriber(lambda: change_card(client, db_engine, card, change, worker))
+    )
+
+    response = client.post(f"{path}/transcribe", headers=approve(clip))
+    # The change committed after the request was built but before the recheck that
+    # precedes the first byte: nothing is sent.
+    assert fake.built == ["audio/webm"]
+    assert fake.sent == []
+    assert response.status_code == 404
+    if change == "delete_card":
+        assert response.json() == {"detail": "Card not found"}
+
+
+@pytest.mark.parametrize("worker", ["this", "other"])
+def test_delete_between_dispatch_recheck_and_send_discards_transcript(client, db_engine, worker):
+    """The documented residual window: the provider may get the bytes, never the API."""
+    card = drill_card(client)
+    path = f"/study/{card['id']}/spoken"
+    clip = client.post(f"{path}/recording", content=b"private", headers=RECORD)
+    fake = use_transcriber(
+        DispatchingTranscriber(
+            after_recheck=lambda: change_card(client, db_engine, card, "delete_card", worker)
+        )
+    )
+
+    response = client.post(f"{path}/transcribe", headers=approve(clip))
+    assert fake.sent == [b"private"]
+    assert response.status_code == 409
+    assert "transcript was discarded" in response.json()["detail"]
+    assert "NAT gateway" not in response.text
+
+
+class SkippingTranscriber:
+    """An adapter that breaks the contract by never calling ``before_send``."""
+
+    name = "skipping"
+
+    def transcribe(self, media_type, audio, before_send):
+        return "Traffic leaves a private subnet through the NAT gateway."
+
+
+def test_adapter_that_skips_the_recheck_is_never_trusted(client):
+    card = drill_card(client)
+    path = f"/study/{card['id']}/spoken"
+    clip = client.post(f"{path}/recording", content=b"private", headers=RECORD)
+    use_transcriber(SkippingTranscriber())
+
+    response = client.post(f"{path}/transcribe", headers=approve(clip))
+    assert response.status_code == 503
+    assert "NAT gateway" not in response.text
