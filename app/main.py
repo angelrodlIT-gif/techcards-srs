@@ -105,6 +105,7 @@ from app.spoken import (
     Transcriber,
     TranscriptionUnavailable,
     check_terms,
+    current_spoken_clip,
     get_transcriber,
     spoken_feedback,
 )
@@ -745,27 +746,6 @@ async def upload_spoken_recording(
     )
 
 
-def current_spoken_row(db: Session, key: RecordingKey):
-    """Reread the card right before its clip is used, in a transaction that ends at once.
-
-    No database lock outlives this call, so replay and transcription never make a
-    write wait. A missing row (the card was deleted, possibly by another worker whose
-    cache cleanup never reaches this one) is told apart from a changed revision.
-    """
-    db.rollback()
-    try:
-        row = db.execute(
-            select(Card.spoken_revision, Card.kind, Card.back).where(Card.id == key[0])
-        ).one_or_none()
-    finally:
-        db.rollback()
-    if row is None:
-        raise HTTPException(404, "Card not found")
-    if row.spoken_revision != key[1] or row.kind not in SPOKEN_KINDS:
-        raise HTTPException(404, "Recording not found")
-    return row
-
-
 class CurrentSpokenClip(Response):
     """Replay that captures the clip and revalidates it as the last step before sending.
 
@@ -785,11 +765,7 @@ class CurrentSpokenClip(Response):
         return spoken_recordings.get(self.key)
 
     def revalidate(self, clip: tuple[str, bytes] | None) -> Response:
-        with Session(self.bind) as db:
-            current_spoken_row(db, self.key)
-        if clip is None:
-            raise HTTPException(404, "Recording not found")
-        media_type, audio = clip
+        _, (media_type, audio) = current_spoken_clip(self.bind, self.key, clip)
         return Response(
             audio,
             media_type=media_type,
@@ -851,7 +827,7 @@ def transcribe_spoken_recording(
     card = spoken_card(db, card_id, request)
     if transcriber is None:
         raise HTTPException(503, "Transcription unavailable. Type your transcript instead.")
-    key = spoken_key(card)
+    key, bind = spoken_key(card), db.get_bind()
     db.rollback()
     clip = spoken_recordings.get(key)
     if clip is None:
@@ -869,7 +845,7 @@ def transcribe_spoken_recording(
         # The adapter calls this right before the first byte of audio leaves: an edit
         # or deletion committed by then, in any worker, stops the audio. No lock is
         # held during the call (see docs/SPOKEN_DRILLS.md).
-        current_spoken_row(db, key)
+        current_spoken_clip(bind, key, clip)
         rechecked.append(key)
 
     try:
@@ -882,7 +858,7 @@ def transcribe_spoken_recording(
     # A call in flight cannot be recalled. If the card was edited or deleted meanwhile,
     # discard the transcript instead of returning text for a superseded drill.
     try:
-        current = current_spoken_row(db, key)
+        current, _ = current_spoken_clip(bind, key, clip)
     except HTTPException as exc:
         raise HTTPException(
             409, "Card changed during transcription. The transcript was discarded."

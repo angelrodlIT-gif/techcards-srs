@@ -10,14 +10,50 @@ from collections.abc import Callable
 from typing import Annotated, Literal, Protocol
 from uuid import uuid4
 
+from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.interviews import Feedback, PrivateText, Turn, evaluate
+from app.models import Card
+from app.pronunciation import RecordingKey, reread_card, spoken_recordings
 from app.schemas import ErrorSuggestionOut, Kind
 
 SPOKEN_KINDS = frozenset({"interview_phrase", "behavioral"})
 STAR_TERMS = ("situation", "task", "action", "result")
 ACRONYM = re.compile(r"\b[A-Z][A-Z0-9]*[A-Z][A-Za-z0-9]*\b|/\d{1,3}\b")
+
+
+Clip = tuple[str, bytes]
+_CAPTURE = object()
+
+
+def current_spoken_clip(bind, key: RecordingKey, clip: Clip | None = _CAPTURE):
+    """Return the card row and the clip cached under ``key`` only if both are still current.
+
+    This is the single check for every path that lets spoken audio leave the process:
+    replay, transcription (before the first byte and again after the provider returns)
+    and the personal-data export. Callers run it as late as possible, right before the
+    bytes are written.
+
+    The clip is captured first, unless the caller passes the exact bytes it is about to
+    send. The card row is reread after that, in a transaction of its own that ends before
+    this returns, so the check never holds a database lock. Clips are cached under the
+    card's spoken revision and revisions are random and never reused, so a row that still
+    has ``key``'s revision proves the captured bytes belong to the current drill.
+
+    Raises 404 ``Card not found`` if the row is gone (the card was deleted, possibly by
+    another worker whose cache cleanup never reaches this one), and 404
+    ``Recording not found`` if the revision changed, the card is no longer a spoken
+    drill or no clip is cached.
+    """
+    if clip is _CAPTURE:
+        clip = spoken_recordings.get(key)
+    row = reread_card(bind, key[0], Card.spoken_revision, Card.kind, Card.back)
+    if row is None:
+        raise HTTPException(404, "Card not found")
+    if row.spoken_revision != key[1] or row.kind not in SPOKEN_KINDS or clip is None:
+        raise HTTPException(404, "Recording not found")
+    return row, clip
 
 
 class TranscriptionUnavailable(Exception):

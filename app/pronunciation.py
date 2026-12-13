@@ -3,6 +3,8 @@ from collections import OrderedDict
 from threading import Lock, Timer
 
 from fastapi import HTTPException, Request
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from app.models import Card
 from app.schemas import PronunciationCompareInput, PronunciationCompareOut
@@ -86,6 +88,19 @@ class RecordingStore:
 # 32-clip eviction queue, so uploads of one kind never evict clips of the other.
 recordings = RecordingStore()
 spoken_recordings = RecordingStore()
+
+
+def reread_card(bind, card_id: int, *columns):
+    """Read one card row in a transaction that ends before this returns; None if it is gone.
+
+    Used to revalidate a cached clip right before its bytes leave the process. The read
+    sees every change committed before it starts, in any worker, and no lock outlives it.
+    """
+    with Session(bind) as db:
+        try:
+            return db.execute(select(*columns).where(Card.id == card_id)).one_or_none()
+        finally:
+            db.rollback()
 
 
 def require_loopback(request: Request, detail: str, *, gateway: str | None = None) -> None:

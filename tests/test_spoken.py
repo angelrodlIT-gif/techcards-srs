@@ -12,9 +12,10 @@ from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 
 import app.main as api
+import app.personal_data as personal_data
 from app.main import app
 from app.models import Base, Card
-from app.pronunciation import MAX_CLIPS, spoken_recordings
+from app.pronunciation import MAX_CLIPS, recordings, spoken_recordings
 from app.spoken import TranscriptionUnavailable, get_transcriber
 
 RECORD = {"Recording-Consent": "true", "Content-Type": "audio/webm"}
@@ -571,17 +572,17 @@ def test_edit_committed_after_revision_read_never_serves_cached_clip(
     path = f"/study/{card['id']}/spoken"
     clip = client.post(f"{path}/recording", content=b"stale", headers=RECORD)
     assert clip.status_code == 201
-    original = api.current_spoken_row
+    original = api.current_spoken_clip
 
-    def edit_elsewhere_then_recheck(db, key):
+    def edit_elsewhere_then_recheck(bind, key, *clip):
         # Another worker commits an edit after this request read the revision and
         # before the recheck; its cleanup never reaches this worker's cache.
         with Session(db_engine) as other:
             other.execute(update(Card).where(Card.id == key[0]).values(spoken_revision=uuid4().hex))
             other.commit()
-        return original(db, key)
+        return original(bind, key, *clip)
 
-    monkeypatch.setattr(api, "current_spoken_row", edit_elsewhere_then_recheck)
+    monkeypatch.setattr(api, "current_spoken_clip", edit_elsewhere_then_recheck)
     if route == "replay":
         assert client.get(f"{path}/recording").status_code == 404
     else:
@@ -638,9 +639,9 @@ def test_card_deleted_before_recheck_never_serves_cached_clip(
     path = f"/study/{card['id']}/spoken"
     clip = client.post(f"{path}/recording", content=b"private", headers=RECORD)
     assert clip.status_code == 201
-    original = api.current_spoken_row
+    original = api.current_spoken_clip
 
-    def delete_elsewhere_then_recheck(db, key):
+    def delete_elsewhere_then_recheck(bind, key, *clip):
         assert spoken_recordings.get(spoken_key) is not None
         # Another worker deletes the card after this request read its revision (and,
         # for transcription, after If-Match was validated, right before the provider
@@ -648,10 +649,10 @@ def test_card_deleted_before_recheck_never_serves_cached_clip(
         with Session(db_engine) as other:
             other.execute(delete(Card).where(Card.id == key[0]))
             other.commit()
-        return original(db, key)
+        return original(bind, key, *clip)
 
     spoken_key = (card["id"], spoken_revision(db_engine, card["id"]))
-    monkeypatch.setattr(api, "current_spoken_row", delete_elsewhere_then_recheck)
+    monkeypatch.setattr(api, "current_spoken_clip", delete_elsewhere_then_recheck)
     if route == "replay":
         response = client.get(f"{path}/recording")
     else:
@@ -963,18 +964,18 @@ def test_change_committed_before_provider_call_never_sends_audio(
     card = drill_card(client)
     path = f"/study/{card['id']}/spoken"
     clip = client.post(f"{path}/recording", content=b"private", headers=RECORD)
-    original = api.current_spoken_row
+    original = api.current_spoken_clip
     rechecks = []
 
-    def change_then_recheck(db, key):
+    def change_then_recheck(bind, key, *clip):
         # If-Match has been validated; this recheck is the last step before the audio
         # would be handed to the provider.
         if not rechecks:
             change_card(client, db_engine, card, "delete_card", worker)
         rechecks.append(key)
-        return original(db, key)
+        return original(bind, key, *clip)
 
-    monkeypatch.setattr(api, "current_spoken_row", change_then_recheck)
+    monkeypatch.setattr(api, "current_spoken_clip", change_then_recheck)
     response = client.post(f"{path}/transcribe", headers=approve(clip))
     assert response.status_code == 404
     assert len(rechecks) == 1
@@ -1091,3 +1092,128 @@ def test_adapter_that_skips_the_recheck_is_never_trusted(client):
     response = client.post(f"{path}/transcribe", headers=approve(clip))
     assert response.status_code == 503
     assert "NAT gateway" not in response.text
+
+
+# Personal-data export: every clip is revalidated as the last step before it is included.
+
+AUDIO_EXPORT = "/personal-data/export?include_recordings=true"
+
+
+def spoken_entry(card_id, audio_base64):
+    return {
+        "card_id": card_id,
+        "media_type": "audio/webm",
+        "audio_base64": audio_base64,
+        "kind": "spoken",
+    }
+
+
+@pytest.mark.parametrize("moment", ["before_capture", "after_capture"])
+@pytest.mark.parametrize("change", ["edit", "delete_card"])
+@pytest.mark.parametrize("worker", ["this", "other"])
+def test_export_leaves_out_clip_of_card_changed_after_keys_are_read(
+    client, db_engine, monkeypatch, worker, change, moment
+):
+    deck_id = client.post("/decks", json={"name": "Spoken drills"}).json()["id"]
+    changed = drill_card(client, deck_id=deck_id)
+    kept = drill_card(client, "net-dns", deck_id=deck_id)
+    for card, audio in ((changed, b"private"), (kept, b"story")):
+        spoken = f"/study/{card['id']}/spoken/recording"
+        assert client.post(spoken, content=audio, headers=RECORD).status_code == 201
+    pronunciation = f"/study/{kept['id']}/pronunciation/recording"
+    assert client.post(pronunciation, content=b"accent", headers=RECORD).status_code == 201
+    old_key = (changed["id"], spoken_revision(db_engine, changed["id"]))
+    events = []
+
+    def apply_change():
+        # The export has read its snapshot and the spoken keys. The change commits now,
+        # in this worker (cache cleaned) or another one (this cache keeps the clip).
+        if is_postgres(db_engine):
+            assert postgres_open_transactions(db_engine) == 0
+        change_card(client, db_engine, changed, change, worker)
+        events.append(change)
+
+    if moment == "before_capture":
+        original_snapshot = spoken_recordings.snapshot
+
+        def change_then_capture(keys):
+            apply_change()
+            return original_snapshot(keys)
+
+        monkeypatch.setattr(spoken_recordings, "snapshot", change_then_capture)
+    else:
+        original_check = personal_data.current_spoken_clip
+
+        def change_then_check(bind, key, *clip):
+            # The clip bytes are already captured and encoded; only this reread remains.
+            if key == old_key:
+                assert clip == (("audio/webm", b"private"),)
+                apply_change()
+            return original_check(bind, key, *clip)
+
+        monkeypatch.setattr(personal_data, "current_spoken_clip", change_then_check)
+
+    response = client.get(AUDIO_EXPORT)
+    assert events == [change]
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert "v2.json" in response.headers["content-disposition"]
+    export = response.json()
+    assert export["format_version"] == 2
+    # The tables come from the snapshot, which still lists the card ...
+    assert [card["id"] for card in export["data"]["cards"]] == [changed["id"], kept["id"]]
+    # ... but its clip is left out; clips of unchanged cards are still exported.
+    assert export["data"]["recordings"] == [
+        {"card_id": kept["id"], "media_type": "audio/webm", "audio_base64": "YWNjZW50"},
+        spoken_entry(kept["id"], "c3Rvcnk="),
+    ]
+    assert b"cHJpdmF0ZQ" not in response.content
+    if worker == "other":
+        assert spoken_recordings.get(old_key) == ("audio/webm", b"private")
+
+
+def test_export_leaves_out_pronunciation_clip_of_card_deleted_after_keys_are_read(
+    client, db_engine, monkeypatch
+):
+    card = drill_card(client)
+    with Session(db_engine) as db:
+        # A legacy card without a pronunciation revision: a deleted row must not match.
+        db.execute(update(Card).where(Card.id == card["id"]).values(pronunciation_revision=None))
+        db.commit()
+    pronunciation = f"/study/{card['id']}/pronunciation/recording"
+    assert client.post(pronunciation, content=b"accent", headers=RECORD).status_code == 201
+    assert recordings.get((card["id"], None)) == ("audio/webm", b"accent")
+    assert client.get(AUDIO_EXPORT).json()["data"]["recordings"] == [
+        {"card_id": card["id"], "media_type": "audio/webm", "audio_base64": "YWNjZW50"}
+    ]
+    original_snapshot = recordings.snapshot
+
+    def delete_then_capture(keys):
+        change_card(client, db_engine, card, "delete_card", "other")
+        return original_snapshot(keys)
+
+    monkeypatch.setattr(recordings, "snapshot", delete_then_capture)
+    export = client.get(AUDIO_EXPORT).json()
+    assert [row["id"] for row in export["data"]["cards"]] == [card["id"]]
+    assert export["data"]["recordings"] == []
+
+
+def test_erase_in_a_worker_without_the_clip_reaches_other_workers(client, db_engine, transcriber):
+    card = drill_card(client)
+    spoken = f"/study/{card['id']}/spoken/recording"
+    clip = client.post(spoken, content=b"private", headers=RECORD)
+    assert clip.status_code == 201
+    key = (card["id"], spoken_revision(db_engine, card["id"]))
+    # This worker holds no copy; another worker still does.
+    spoken_recordings.delete(key)
+    assert client.delete(f"/personal-data/recordings/{card['id']}").status_code == 404
+    spoken_recordings.put(key, "audio/webm", b"private")
+
+    assert spoken_revision(db_engine, card["id"]) != key[1]
+    assert client.get(spoken).status_code == 404
+    assert (
+        client.post(f"/study/{card['id']}/spoken/transcribe", headers=approve(clip)).status_code
+        == 404
+    )
+    assert client.get(AUDIO_EXPORT).json()["data"]["recordings"] == []
+    assert transcriber.calls == []
