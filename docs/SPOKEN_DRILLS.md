@@ -14,19 +14,21 @@ kinds.
    `POST /recording` with `Recording-Consent: true` and an audio content type
    (WebM, Ogg, WAV, MPEG, or MP4, up to 512 KiB). Use `GET /recording` to
    replay and `DELETE /recording` to discard it. Upload and replay responses
-   include an `ETag`, the SHA-256 of the exact clip bytes. Recordings are kept
+   include an `ETag`, the SHA-256 of the clip bytes only: two takes with
+   identical bytes share it, whatever their media type. Recordings are kept
    in memory for up to one hour, as described in
    [Personal data controls](PERSONAL_DATA.md#temporary-pronunciation-recordings).
 2. **Transcribe (optional).** Replay the clip first. Then send
    `POST /transcribe` with the header `Transcription-Opt-In: true` and
    `If-Match` set to the `ETag` from that replay (or from the upload). The
-   opt-in applies only to that request and that clip. Without the opt-in
-   header, the API returns `422`. If the serving worker holds no current clip,
-   it returns `404`; otherwise, without `If-Match`, it returns `428`. If the
-   serving worker holds a different take when the API compares `If-Match`
+   opt-in applies only to that request. Without the opt-in header, the API
+   returns `422`. If the serving worker holds no current clip, it returns
+   `404`; otherwise, without `If-Match`, it returns `428`. If the take that
+   the serving worker holds when the API compares `If-Match` has other bytes
    (for example, another tab uploaded a new take to it), it returns `412`;
-   replay the new clip and try again. In all of these cases no audio is sent
-   anywhere. The comparison uses only that worker's take at that moment, so an
+   replay the new clip and try again. A new take with identical bytes passes
+   the comparison and is sent with its own media type. In all of these `4xx`
+   cases no audio is sent anywhere. The comparison uses only that worker's take at that moment, so an
    older take can still be sent when the new one went to another worker or
    arrived after the comparison. Only the spoken clip is ever sent, never the
    card's pronunciation clip. The response contains the machine `transcript`

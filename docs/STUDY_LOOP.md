@@ -108,12 +108,14 @@ The Standard engine synthesizes MP3. Each worker keeps up to 64 successful
 clips in RAM, capped at 512 KiB each. Clips are reused by transcript, region
 and voice. After 24 hours a clip is never served again, but its bytes stay
 in the cache until the next lookup on that worker with Polly enabled and a region
-and voice set, eviction or restart. Least recently used clips are evicted at
+and voice set, or until restart. Least recently used clips are evicted at
 capacity. Restarting the worker clears both the cache and budget. Use one
-worker for a single shared limit. Deleted cards, and cards whose transcript
-(`back`) changed, stop getting the old clip, but its bytes may remain in
-the cache until that purge, eviction, or restart, and another card with the same
-transcript reuses them.
+worker for a single shared limit. Requests that start after a card is deleted
+or its transcript (`back`) changes no longer get the old clip. A request that
+already read the card keeps the old transcript: on a cache miss it sends that
+text to Polly, even after the change commits, and returns its audio. The old
+clip's bytes may remain in the cache until that purge, eviction, or restart,
+and another card with the same transcript reuses them.
 
 ## Read-only template catalog (`/templates`)
 

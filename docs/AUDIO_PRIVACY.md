@@ -9,19 +9,19 @@ read from the code.
 
 | Data | Where and for how long | Read or exported by | Deleted by |
 | --- | --- | --- | --- |
-| Learner clips (pronunciation and spoken) | RAM of the worker that received the upload, never the database or its backups. Up to 32 per kind, least recently used evicted (`app/pronunciation.py:MAX_CLIPS`). A 1-hour timer per upload removes the entry from the store (`TTL`); a request that captured the clip earlier can still send it, for example a transcription whose timer fires before `before_send` (TAL `test_recordings_expire_after_their_ttl`, `test_clip_captured_before_expiry_still_reaches_the_transcriber`). Shutdown clears both stores (`app/main.py:lifespan`) | Replay and `GET /personal-data/export?include_recordings=true` (base64, format 2), both behind the loopback check. A configured transcriber receives spoken clips; none ships (`app/spoken.py:get_transcriber`) | Per-kind `DELETE .../recording`, `DELETE /personal-data/recordings/{card_id}` (both kinds), card deletion and `PUT /cards/{id}`: a change to `deck_id`, `kind` or `back` rotates both revisions, `front` alone only the spoken one, and `explanation`, `accepted_answers` or `source_label` neither (`app/main.py:update_card`; TAL `test_card_edit_rotates_only_the_documented_revisions`). A deletion or rotation frees only the serving worker's copy; rechecks that start after the commit refuse the old clip on every worker |
+| Learner clips (pronunciation and spoken) | RAM of the worker that received the upload, never the database or its backups. Up to 32 per kind, least recently used evicted (`app/pronunciation.py:MAX_CLIPS`). A 1-hour timer per upload removes the entry from the store (`TTL`); a request that captured the clip earlier can still send it, for example a transcription whose timer fires before `before_send` (TAL `test_recordings_expire_after_their_ttl`, `test_clip_captured_before_expiry_still_reaches_the_transcriber`). Shutdown clears both stores (`app/main.py:lifespan`) | Replay and `GET /personal-data/export?include_recordings=true` (base64, format 2), both behind the loopback check. A configured transcriber receives spoken clips; none ships (`app/spoken.py:get_transcriber`) | Per-kind `DELETE .../recording`, `DELETE /personal-data/recordings/{card_id}` (both kinds), card deletion and `PUT /cards/{id}`: a change to `deck_id`, `kind` or `back` rotates both revisions, `front` alone only the spoken one, and `explanation`, `accepted_answers` or `source_label` neither (`app/main.py:update_card`; TAL `test_card_edit_rotates_only_the_documented_revisions`). These free only the serving worker's copy; see [Concurrency](#concurrency-and-multi-worker-limits) |
 | Machine transcript | Not stored by the API (`app/main.py:transcribe_spoken_recording`) | The caller of the loopback-checked `POST /study/{id}/spoken/transcribe` | Nothing to delete |
 | Transcript saved from feedback | With `save_error_draft` and `consent`, `POST /study/{id}/spoken/feedback` stores it in `error_logs.attempted` (`Prompt: <front>` and `Answer: <transcript>`) and a rewritten `corrected`, only on local PostgreSQL (`app/main.py:create_error_suggestion`). Kept until deleted, so later database backups contain it | `GET /errors`, `GET /errors/{id}` and `GET /errors/export`, which run no loopback check, and the personal-data exports. Approval with defaults copies `attempted` to a card front (`Correct: <attempted>`) and `corrected` to its back, readable through `GET /cards/{id}` (TAL `test_saved_transcript_is_readable_without_the_loopback_check`) | `DELETE /errors/{id}`, `DELETE /personal-data/error_logs/{id}`, error-log retention. A plain `DELETE /errors/{id}` keeps the approved card; `?delete_card=true` removes it (same test) |
-| Polly reference audio | The card `back` goes to AWS on a cache miss (`app/listening.py:synthesize`). Cache: RAM per worker, keyed by region, voice and SHA-256 of the text, up to 64 entries, least recently used evicted (`CACHE_ENTRIES`). After 24 hours an entry is never served again, but its bytes stay in the cache until the next `ListeningAudio.get` call on that worker with Polly enabled and a region and voice set, eviction or the process ending (TAL `test_expired_polly_entry_is_never_served_and_is_purged_only_by_a_later_lookup`) | Loopback-checked `POST /study/{id}/audio` and `POST /study/{id}/pronunciation/audio` with `Polly-Opt-In: true`. Any card with the same text, region and voice reuses an entry | Not removed by card, deck or personal-data deletion (TAL `test_polly_cache_is_bounded_and_outlives_card_deletion`); only by eviction, that purge or the process ending |
+| Polly reference audio | The card `back` goes to AWS on a cache miss (`app/listening.py:synthesize`). A request that already read the card uses that text: on a cache miss it sends it to AWS, and it returns the audio even if the card is deleted or its `back` changes in the meantime (TAL `test_polly_request_in_flight_completes_with_the_text_it_read`). Cache: RAM per worker, keyed by region, voice and SHA-256 of the text, up to 64 entries, least recently used evicted (`CACHE_ENTRIES`). After 24 hours an entry is never served again, but its bytes stay in the cache until the next `ListeningAudio.get` call on that worker with Polly enabled and a region and voice set, or until the process ends (TAL `test_expired_polly_entry_is_never_served_and_is_purged_only_by_a_later_lookup`) | Loopback-checked `POST /study/{id}/audio` and `POST /study/{id}/pronunciation/audio` with `Polly-Opt-In: true`. Any card with the same text, region and voice reuses an entry | Not removed by card, deck or personal-data deletion (TAL `test_polly_cache_is_bounded_and_outlives_card_deletion`); only by eviction, that purge or the process ending |
 | Reference audio in the browser | Object URL in `state.study.audioUrl` (`app/static/ui/app.js`) | The tab | A Polly response that arrives after the learner leaves study can still create a new object URL (`loadListeningAudio` does not check the view). Fixing it is UI work |
-| Logs | The application's only log call writes `Database operation failed` (`app/main.py:database_failure`) (TAL `test_application_logs_carry_no_audio_or_transcript`). Uvicorn's access log, on by default, can record client addresses and paths with card IDs | Whoever reads the process output | Outside the API |
+| Logs | The application's only log call writes the fixed text `Database operation failed`, without the exception or its message (`app/main.py:database_failure`; TAL `test_database_failure_log_omits_the_exception_text`). Successful upload, replay, feedback and export log neither the clip nor the transcript (TAL `test_application_logs_carry_no_audio_or_transcript`). Uvicorn's access log, on by default, can record client addresses and paths with card IDs | Whoever reads the process output | Outside the API |
 
 `Cache-Control: no-store` is set on the `200` responses of Polly audio, replay,
 transcription, feedback and both personal-data exports, and on the replay `404`
-from its send-time recheck. Other error responses of these routes do not set
-it; a validation `422`, such as a feedback `transcript` over 5,000 characters,
-repeats the rejected text in `detail[].input` (TAL
-`test_no_store_covers_successes_but_not_errors`).
+from its send-time recheck. Other error responses can lack it: a loopback
+`403`, a Polly `503` and a validation `422` carry no `Cache-Control`, and the
+`422` for a feedback `transcript` over 5,000 characters repeats the rejected
+text in `detail[].input` (TAL `test_no_store_covers_successes_but_not_errors`).
 
 **Access.** `/study/{id}/audio`, `/study/{id}/pronunciation/*`,
 `/study/{id}/spoken/*`, the export with recordings and the recordings erase call
@@ -36,7 +36,7 @@ and strips forwarding headers passes the check. Keep these routes off proxies.
 | --- | --- | --- |
 | Recording size and type | 512 KiB; WebM, Ogg, WAV, MPEG or MP4 (`app/pronunciation.py:MAX_BYTES`, `MEDIA_TYPES`) | `413` / `415` (TAL `test_spoken_upload_limits`) |
 | Recording consent and body | `Recording-Consent: true`, non-empty body (`app/main.py:receive_recording`) | `422` (same test) |
-| Polly attempts | 20 per worker per rolling hour (reset by a restart), failures included, cache hits free, shared by listening and pronunciation (`app/listening.py:SYNTHESIS_ATTEMPTS_PER_HOUR`) | `429` (TAL `test_hourly_budget_is_shared_and_cache_hits_are_free`) |
+| Polly attempts | 20 per worker per rolling hour (reset by a restart), failures included, cache hits free, shared by listening and pronunciation (`app/listening.py:SYNTHESIS_ATTEMPTS_PER_HOUR`) | `429` (TAL `test_hourly_budget_is_shared_and_cache_hits_are_free`, `test_failed_synthesis_counts_against_the_budget`) |
 | Polly call | 3 s connect, 5 s read, one attempt, `audio/mpeg` of 1 byte to 512 KiB (`app/listening.py:synthesize`) | `503`, nothing cached (TAL `test_failed_synthesis_falls_back_to_the_transcript`) |
 | Polly text | 1 to 1,000 characters (`app/schemas.py:MAX_LISTENING_CHARS`) | No synthesis: the card is not eligible |
 | Machine transcript | 1 to 5,000 characters of valid text (`app/interviews.py:PrivateText`) | `503` (TAL `test_transcription_failure_falls_back_to_typed_text`) |
@@ -59,15 +59,23 @@ TAL `test_text_learning_works_without_audio_or_cloud_credentials` uploads no cli
 
 ## Concurrency and multi-worker limits
 
-- Replay, export and transcription read only the serving worker's copy of a
-  clip; deletion frees bytes only there (TAL `test_worker_with_an_older_take_keeps_serving_it`).
-- Revision rechecks are best effort. Their residual windows are described only
-  in [Spoken drills](SPOKEN_DRILLS.md#consistency-model) and
-  [Personal data](PERSONAL_DATA.md#temporary-pronunciation-recordings).
-- After a deletion, a rotating edit or a new take, nothing guarantees that
-  other workers stop serving, exporting or transcribing their copy before it
-  expires, is evicted or the worker restarts (TAL
-  `test_change_in_another_worker_leaves_its_bytes`).
+- Replay, export and transcription use only the serving worker's copy of a
+  clip.
+- A clip deletion, an erase, a rotating edit or a card deletion removes the
+  affected clips only on the worker that runs it. Other workers keep their
+  copies in RAM until they expire, are evicted or the worker restarts, but
+  every recheck that starts after the commit refuses them (TAL
+  `test_change_in_another_worker_leaves_its_bytes` for spoken clips,
+  `test_card_edit_rotates_only_the_documented_revisions` for both kinds after
+  an edit). For operations already in progress, see the
+  [consistency model](SPOKEN_DRILLS.md#consistency-model).
+- A new take rotates no revision and replaces the clip only on the worker
+  that receives it. Another worker that holds the previous take can keep
+  replaying, exporting and transcribing it, with that take's `ETag` (TAL
+  `test_worker_with_an_older_take_keeps_serving_it`).
+- An `ETag` covers only the clip bytes, not the media type: `If-Match` with
+  the `ETag` of an earlier take authorizes sending a later take with identical
+  bytes, whatever its media type (TAL `test_etag_covers_only_the_clip_bytes`).
 - Run a single worker for the private demo.
 
 ## Accessibility

@@ -9,6 +9,7 @@ database is always in-memory SQLite: this module never reads ``TEST_DATABASE_URL
 import logging
 import os
 import socket
+import sqlite3
 import urllib.request
 from base64 import b64encode
 from contextlib import contextmanager
@@ -255,6 +256,22 @@ def test_hourly_budget_is_shared_and_cache_hits_are_free(client, polly, monkeypa
     assert polly.call_count == 3
 
 
+def test_failed_synthesis_counts_against_the_budget(client, polly, monkeypatch):
+    monkeypatch.setattr(listening, "monotonic", lambda: 0)
+    monkeypatch.setattr(listening, "SYNTHESIS_ATTEMPTS_PER_HOUR", 2)
+    first = f"/study/{create_card(client)['id']}/audio"
+    second = f"/study/{create_card(client, back='Routers forward packets.')['id']}/audio"
+
+    polly.side_effect = OSError("down")
+    assert client.post(first, headers=OPT_IN).status_code == 503
+    polly.side_effect = lambda **_: stream(b"mock-mp3")
+    assert client.post(first, headers=OPT_IN).status_code == 200
+
+    # One failed and one successful attempt used the whole budget of two.
+    assert client.post(second, headers=OPT_IN).status_code == 429
+    assert polly.call_count == 2
+
+
 def test_polly_cache_is_bounded_and_outlives_card_deletion(client, polly, monkeypatch):
     card = create_card(client)
     assert client.post(f"/study/{card['id']}/audio", headers=OPT_IN).status_code == 200
@@ -300,6 +317,34 @@ def test_expired_polly_entry_is_never_served_and_is_purged_only_by_a_later_looku
     assert polly.call_args.kwargs["Text"] == "Routers forward packets."
     assert client.post(first, headers=OPT_IN).status_code == 200
     assert polly.call_count == 3
+
+
+@pytest.mark.parametrize(
+    ("kind", "route"), [("listening", "audio"), ("sentence", "pronunciation/audio")]
+)
+@pytest.mark.parametrize("change", ["delete-card", "edit-back"])
+def test_polly_request_in_flight_completes_with_the_text_it_read(
+    client, polly, kind, route, change
+):
+    card = create_card(client, kind=kind)
+    edited = {**{name: card[name] for name in FIELDS}, "back": "Routers forward packets."}
+    changes = {
+        "delete-card": lambda: client.delete(f"/cards/{card['id']}"),
+        "edit-back": lambda: client.put(f"/cards/{card['id']}", json=edited),
+    }
+
+    def synthesize_after_the_change(**request):
+        # The change commits after the route read the card and before AWS answers.
+        assert changes[change]().status_code in {200, 204}
+        return stream(b"old-text-mp3")
+
+    polly.side_effect = synthesize_after_the_change
+
+    response = client.post(f"/study/{card['id']}/{route}", headers=OPT_IN)
+
+    assert response.status_code == 200
+    assert response.content == b"old-text-mp3"
+    assert polly.call_args.kwargs["Text"] == TRANSCRIPT
 
 
 def test_spoken_upload_limits(client):
@@ -678,6 +723,34 @@ def test_worker_with_an_older_take_keeps_serving_it(client):
         assert exported_clips(client) == set()
 
 
+def test_etag_covers_only_the_clip_bytes(client):
+    received = []
+
+    class Transcriber:
+        name = "fake"
+
+        def transcribe(self, media_type, audio, before_send):
+            before_send()
+            received.append((media_type, audio))
+            return "Transcript of the sent take."
+
+    app.dependency_overrides[get_transcriber] = Transcriber
+    path = f"/study/{create_drill(client)['id']}/spoken"
+    first = client.post(f"{path}/recording", content=b"same-bytes", headers=RECORD)
+    ogg = {**RECORD, "Content-Type": "audio/ogg"}
+    second = client.post(f"{path}/recording", content=b"same-bytes", headers=ogg)
+    assert second.headers["ETag"] == first.headers["ETag"]
+
+    # The first take's ETag authorizes sending the second take, with its own media type.
+    headers = {"Transcription-Opt-In": "true", "If-Match": first.headers["ETag"]}
+    assert client.post(f"{path}/transcribe", headers=headers).status_code == 200
+    assert received == [("audio/ogg", b"same-bytes")]
+
+    assert client.post(f"{path}/recording", content=b"other-bytes", headers=ogg).is_success
+    assert client.post(f"{path}/transcribe", headers=headers).status_code == 412
+    assert len(received) == 1
+
+
 @pytest.mark.parametrize(
     "change", ["delete-spoken-recording", "erase-recordings", "rotating-edit", "delete-card"]
 )
@@ -723,6 +796,34 @@ def test_application_logs_carry_no_audio_or_transcript(client, caplog):
 
     assert clip.decode() not in caplog.text
     assert encoded(clip) not in caplog.text
+    assert typed not in caplog.text
+
+
+def test_database_failure_log_omits_the_exception_text(client, db_engine, caplog, monkeypatch):
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setattr(main, "uses_local_postgres", lambda db: True)
+    path = f"/study/{create_drill(client)['id']}/spoken/feedback"
+    typed = "My private spoken answer about the NAT gateway."
+
+    @event.listens_for(db_engine, "before_cursor_execute")
+    def fail_on_saving_the_transcript(conn, cursor, statement, parameters, context, many):
+        if statement.lstrip().upper().startswith("INSERT INTO ERROR_LOGS"):
+            # The driver error, and the SQLAlchemy error wrapping it, both carry the text.
+            raise sqlite3.OperationalError(f"disk I/O error while saving {typed}")
+
+    payload = {
+        "transcript": typed,
+        "transcript_reviewed": True,
+        "save_error_draft": True,
+        "consent": True,
+    }
+    response = client.post(path, json=payload)
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "Database operation failed"}
+    records = [record for record in caplog.records if record.name == "app.main"]
+    assert [record.getMessage() for record in records] == ["Database operation failed"]
+    assert records[0].exc_info is None
     assert typed not in caplog.text
 
 
