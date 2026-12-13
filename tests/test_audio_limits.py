@@ -141,7 +141,8 @@ def test_spoken_upload_limits(client):
     path = f"/study/{card['id']}/spoken/recording"
     too_big = b"x" * (pronunciation.MAX_BYTES + 1)
 
-    assert client.post(path, content=b"clip").status_code == 422
+    no_consent = {"Content-Type": "audio/webm"}
+    assert client.post(path, content=b"clip", headers=no_consent).status_code == 422
     assert client.post(path, content=too_big, headers=RECORD).status_code == 413
     assert client.post(path, content=b"", headers=RECORD).status_code == 422
     wrong_type = {**RECORD, "Content-Type": "video/mp4"}
@@ -227,9 +228,14 @@ def is_loopback(host: str) -> bool:
 
 @pytest.fixture
 def offline(monkeypatch):
-    """No cloud credentials or audio settings, and no outbound network except loopback."""
+    """No cloud credentials or audio settings, and no outbound network except loopback.
+
+    Settings ignore any local ``.env`` file here, so a checkout that enables Polly or an
+    external generator in ``.env`` still runs the default, credential-free configuration.
+    """
     for key in CLOUD_ENV:
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setitem(Settings.model_config, "env_file", None)
     monkeypatch.setenv("AWS_CONFIG_FILE", "/nonexistent")
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", "/nonexistent")
     get_settings.cache_clear()
