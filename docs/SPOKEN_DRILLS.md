@@ -152,8 +152,10 @@ Limits:
 
 - Recordings live in the memory of the worker that received them, so replay
   across requests needs requests to reach that worker. A copy that another
-  worker still holds is never served after the revision changes and expires
-  on its own (one hour) or is evicted.
+  worker still holds is refused by every recheck that starts after the
+  revision changes (apart from the window above, for a recheck that already
+  ran), but its bytes stay in that worker's memory until they expire (one
+  hour), are evicted or the process stops.
 - The rechecks compare revisions only. A raw SQL write that changes a drill's
   text without rotating `spoken_revision` is not detected; edit cards through
   the API.
@@ -175,7 +177,10 @@ provider is treated the same way.
 
 A provider should bound each network call with a timeout. A remote provider
 receives the recording bytes, so use it only for audio you may send to that
-service. Feedback stays offline in every case.
+service. Feedback stays offline in every case. See
+[Audio privacy and limits](AUDIO_PRIVACY.md) for retention, access limits,
+quotas and failure fallbacks across all audio features, and for who can read
+a transcript saved with `save_error_draft`.
 
 ## Schema
 
