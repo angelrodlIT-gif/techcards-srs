@@ -106,13 +106,15 @@ Each worker allows at most 20 synthesis attempts per rolling hour (including
 failures), at most 1,000 characters per attempt, and zero SDK synthesis retries.
 The Standard engine synthesizes MP3. Each worker keeps up to 64 successful
 clips in RAM, capped at 512 KiB each. Clips are reused by transcript, region
-and voice, expire after 24 hours and are purged on the next enabled audio
-request. Least recently used clips are evicted at capacity. Restarting the
+and voice. After 24 hours a clip is never served again, but its bytes leave
+RAM only when the next audio request reaches the cache with Polly enabled and
+a region and voice set, or when the worker stops; an idle or disabled worker
+keeps them. Least recently used clips are evicted at capacity. Restarting the
 worker clears both the cache and budget. Use one worker for a single shared
 limit. A deleted card, or one whose transcript (`back`) changed, no longer
-gets the old clip, but the bytes may remain in memory until expiry, eviction,
-or restart, and a card with the same transcript, region and voice reuses
-them. See [Audio privacy and limits](AUDIO_PRIVACY.md).
+gets the old clip, but the bytes may remain in memory until that purge,
+eviction, or restart, and a card with the same transcript, region and voice
+reuses them. See [Audio privacy and limits](AUDIO_PRIVACY.md).
 
 ## Read-only template catalog (`/templates`)
 
@@ -159,8 +161,9 @@ if you need to replay across requests. Changing the reference, deck, or kind,
 or deleting the card, rotates or removes the revision, so rechecks that start
 afterwards refuse the prior clips on any worker; other edits keep them on the
 worker that holds them ([card edits](AUDIO_PRIVACY.md#card-edits)).
-Superseded bytes stay until they expire or are evicted. Restarting the worker
-clears its recordings.
+Superseded bytes stay in each worker that holds them until their one-hour
+timer fires or they are evicted. Restarting the worker clears its
+recordings.
 
 Clips are cached under the card's `pronunciation_revision`, which is never
 `NULL` and is random per row (also for rows inserted by raw SQL, so a card

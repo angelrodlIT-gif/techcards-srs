@@ -9,8 +9,10 @@ private text. Store it with the same access controls as a database backup.
 - `DELETE /personal-data/{collection}/{id}` accepts a row ID from the snapshot.
   A deck removes its linked cards. A source or error log removes cards with
   verified approval provenance. Removing a card removes its reviews and the
-  serving worker's copies of its recordings; other workers refuse their copies
-  afterwards (see [Audio privacy](AUDIO_PRIVACY.md)). A missing row returns 404.
+  serving worker's copies of its recordings. Copies held by other workers are
+  refused by rechecks that start after the commit but stay in their memory
+  until expiry, eviction or restart (see [Audio privacy](AUDIO_PRIVACY.md)).
+  A missing row returns 404.
 - `POST /personal-data/retention` deletes matching rows immediately. Send
   `collection` as `reviews` or `error_logs` and `before` as an ISO 8601
   timestamp with a timezone. The cutoff is exclusive. Error logs without a
@@ -103,8 +105,8 @@ out. Each entry
 contains the card ID, media type and base64-encoded audio bytes. Spoken drill
 clips also carry `"kind": "spoken"`; pronunciation entries have no `kind`
 field. Card revisions themselves are not exported. The regular version 1
-export keeps its existing coverage. Audio exports use
-`Cache-Control: no-store`.
+export keeps its existing coverage. Successful (`200`) exports use
+`Cache-Control: no-store`; error responses such as the `403` do not.
 
 The tables come from one consistent snapshot. Clips are not read with it.
 When the response is sent, the API copies each candidate clip from the serving
@@ -191,9 +193,10 @@ connects over loopback, sends `Host: localhost` and strips all such headers
 is indistinguishable from a direct local client, so the API cannot verify a
 direct connection. Keep these routes off reverse proxies.
 
-Each worker's in-memory store expires clips one hour after upload, evicts
-the least recently used clips at capacity, and clears them on process
-shutdown. Backups restore the database only. Save the audio export before
+Each worker's in-memory store removes a clip when its one-hour timer, started
+at upload, fires; evicts the least recently used clips at capacity; and
+clears them on process shutdown. Other workers' copies follow their own
+timers. Backups restore the database only. Save the audio export before
 expiry if you need a portable copy. Decode `audio_base64` to recover the
 original bytes.
 

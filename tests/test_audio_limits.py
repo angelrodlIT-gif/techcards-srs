@@ -29,7 +29,7 @@ from app.config import Settings, get_settings
 from app.db import get_database_dialect, get_db
 from app.main import app
 from app.models import Base, Card
-from app.spoken import get_transcriber
+from app.spoken import TranscriptionUnavailable, get_transcriber
 
 LOCAL = "http://127.0.0.1"
 REMOTE_PEER = ("203.0.113.7", 50000)
@@ -238,6 +238,32 @@ def test_polly_cache_is_bounded_and_outlives_card_deletion(client, polly, monkey
     assert polly.call_count == 4
 
 
+def test_expired_polly_entry_is_never_served_and_is_purged_only_by_a_later_lookup(
+    client, polly, monkeypatch
+):
+    """Pins the Polly cache row of docs/AUDIO_PRIVACY.md: 24 h is a logical expiry."""
+    now = 0
+    monkeypatch.setattr(listening, "monotonic", lambda: now)
+    enabled = listening.get_settings
+    first = f"/study/{create_card(client)['id']}/audio"
+    second = f"/study/{create_card(client, back='Routers forward packets.')['id']}/audio"
+    assert client.post(first, headers=OPT_IN).status_code == 200
+
+    now = listening.CACHE_TTL_SECONDS
+    # A request that never reaches the lookup (Polly disabled) leaves the bytes in RAM.
+    monkeypatch.setattr(listening, "get_settings", lambda: Settings(_env_file=None))
+    assert client.post(first, headers=OPT_IN).status_code == 503
+    assert len(main.listening_audio._cache) == 1
+
+    # The next lookup with Polly enabled and configured purges it before it could be served.
+    monkeypatch.setattr(listening, "get_settings", enabled)
+    assert client.post(second, headers=OPT_IN).status_code == 200
+    assert len(main.listening_audio._cache) == 1
+    assert polly.call_args.kwargs["Text"] == "Routers forward packets."
+    assert client.post(first, headers=OPT_IN).status_code == 200
+    assert polly.call_count == 3
+
+
 def test_spoken_upload_limits(client):
     path = f"/study/{create_drill(client, 'net-dns')['id']}/spoken/recording"
 
@@ -279,6 +305,8 @@ def test_recordings_expire_after_their_ttl(client, monkeypatch):
     assert [timer.interval for timer in timers] == [3600]
     timers[0].function()
 
+    # The timer removes the bytes from the store itself, not only from replay.
+    assert not main.spoken_recordings._clips
     assert client.get(path).status_code == 404
 
 
@@ -754,7 +782,7 @@ def test_change_in_another_worker_refuses_the_clip_but_leaves_its_bytes(
     ids=["non-rotating", "rotating"],
 )
 def test_edit_while_the_transcriber_runs(client, worker, changes, status):
-    """Pins the transcription row of docs/AUDIO_PRIVACY.md#failure-behaviour."""
+    """Pins the transcription rows of docs/AUDIO_PRIVACY.md#several-workers-and-replaced-takes."""
     a, b = Worker(), Worker()
     card = create_drill(client)
     path = f"/study/{card['id']}/spoken"
@@ -775,6 +803,71 @@ def test_edit_while_the_transcriber_runs(client, worker, changes, status):
     assert response.status_code == status
     assert sent == [b"answer"]
     assert ("Transcript of the sent take." in response.text) is (status == 200)
+
+
+@pytest.mark.parametrize("change", ["delete-card", "rotating-edit", "erase-recordings"])
+@pytest.mark.parametrize(
+    ("moment", "status", "provider_gets_audio"),
+    [
+        ("before-request", 404, False),
+        ("before-send", 404, False),
+        ("after-send", 409, True),
+        ("after-send-then-provider-fails", 503, True),
+    ],
+)
+def test_change_in_another_worker_around_before_send(
+    client, change, moment, status, provider_gets_audio
+):
+    """Pins the transcription rows of docs/AUDIO_PRIVACY.md#several-workers-and-replaced-takes.
+
+    Worker A holds the clip and serves the transcription; worker B commits the change.
+    """
+    a, b = Worker(), Worker()
+    card = create_drill(client)
+    path = f"/study/{card['id']}/spoken"
+    fields = "deck_id front back kind source_label accepted_answers explanation".split()
+    requests = {
+        "delete-card": lambda: client.delete(f"/cards/{card['id']}"),
+        "rotating-edit": lambda: client.put(
+            f"/cards/{card['id']}",
+            json={**{name: card[name] for name in fields}, "front": "Explain a VPC briefly."},
+        ),
+        # B holds neither clip, so the erase answers 404 after rotating both revisions.
+        "erase-recordings": lambda: client.delete(f"/personal-data/recordings/{card['id']}"),
+    }
+
+    def change_in_b():
+        with serving(b):
+            assert requests[change]().status_code in {200, 204, 404}
+
+    sent = []
+
+    class Transcriber:
+        name = "fake"
+
+        def transcribe(self, media_type, audio, before_send):
+            if moment == "before-send":
+                change_in_b()
+            before_send()
+            sent.append(audio)  # First byte written: the provider has the audio.
+            if moment.startswith("after-send"):
+                change_in_b()
+            if moment == "after-send-then-provider-fails":
+                raise TranscriptionUnavailable
+            return "Transcript of the sent take."
+
+    app.dependency_overrides[get_transcriber] = Transcriber
+    with serving(a):
+        clip = client.post(f"{path}/recording", content=b"answer", headers=RECORD)
+        if moment == "before-request":
+            change_in_b()
+        headers = {"Transcription-Opt-In": "true", "If-Match": clip.headers["ETag"]}
+        response = client.post(f"{path}/transcribe", headers=headers)
+
+    assert response.status_code == status
+    assert sent == ([b"answer"] if provider_gets_audio else [])
+    assert "Transcript of the sent take." not in response.text
+    assert "cache-control" not in response.headers
 
 
 def test_application_logs_carry_no_audio_or_transcript(client, caplog):
@@ -818,3 +911,34 @@ def test_audio_responses_send_no_store(client, polly):
         response = client.get(url)
         assert response.status_code == 200
         assert "cache-control" not in response.headers, url
+
+
+def test_no_store_is_only_on_the_documented_responses(client, remote):
+    """Pins the caching-headers row of docs/AUDIO_PRIVACY.md for error responses."""
+    listen = create_card(client)["id"]
+    path = f"/study/{create_drill(client)['id']}/spoken"
+    rejected = "My private spoken answer. " + "x" * 5000
+
+    # Validation runs before the endpoint sets the header and echoes the rejected text.
+    invalid = client.post(
+        f"{path}/feedback", json={"transcript": rejected, "transcript_reviewed": True}
+    )
+    assert invalid.status_code == 422
+    assert invalid.json()["detail"][0]["input"] == rejected
+    assert "cache-control" not in invalid.headers
+
+    errors = [
+        remote.post(f"{path}/feedback", json={"transcript": "Hi.", "transcript_reviewed": True}),
+        client.post(f"/study/{listen}/audio", headers=OPT_IN),  # Polly disabled: 503.
+        client.post(f"{path}/transcribe", headers={"Transcription-Opt-In": "true"}),  # 503.
+        remote.get(f"{path}/recording"),
+        remote.get("/personal-data/export?include_recordings=true"),
+    ]
+    assert [response.status_code for response in errors] == [403, 503, 503, 403, 403]
+    for response in errors:
+        assert "cache-control" not in response.headers, response.url
+
+    # Replay's final recheck answers with no-store even when it finds no clip.
+    missing = client.get(f"{path}/recording")
+    assert missing.status_code == 404
+    assert missing.headers["Cache-Control"] == "no-store"

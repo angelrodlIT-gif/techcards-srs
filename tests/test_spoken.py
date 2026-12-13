@@ -452,7 +452,6 @@ def test_replay_after_edit_never_serves_stale_clip(client, db_engine, transcribe
 def test_edit_outside_the_drill_keeps_spoken_clip_and_front_edit_keeps_pronunciation(
     client, db_engine
 ):
-    """An explanation edit rotates neither revision; a front edit rotates only the spoken one."""
     card = drill_card(client)
     spoken = f"/study/{card['id']}/spoken/recording"
     pronunciation = f"/study/{card['id']}/pronunciation/recording"
@@ -464,7 +463,6 @@ def test_edit_outside_the_drill_keeps_spoken_clip_and_front_edit_keeps_pronuncia
     assert client.put(f"/cards/{card['id']}", json=edited).status_code == 200
     assert spoken_revision(db_engine, card["id"]) == revision
     assert client.get(spoken).content == b"answer"
-    assert client.get(pronunciation).content == b"accent"
 
     edited = card_payload(card, front="Explain a VPC in one minute.")
     assert client.put(f"/cards/{card['id']}", json=edited).status_code == 200

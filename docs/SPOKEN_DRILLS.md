@@ -60,7 +60,11 @@ return `409` for other card kinds.
   32-clip limits per worker. Recording, replaying, deleting
   (`DELETE /recording`) or evicting a spoken clip does not read, replace,
   delete or evict a pronunciation clip, and vice versa.
-  `DELETE /personal-data/recordings/{card_id}` removes both.
+  `DELETE /personal-data/recordings/{card_id}` acts on both kinds: it rotates
+  both revisions, so rechecks that start afterwards refuse both clips on any
+  worker, and removes the serving worker's copies. Copies held by other
+  workers stay in their memory until expiry, eviction or restart, and the
+  erase returns `404` when the serving worker held neither clip.
 - Spoken clips are cached under the card ID and the card's spoken revision,
   which is stored in the database. `PUT /cards/{id}` rotates that revision, in
   the same transaction as the edit, only when it changes the front, back, kind
@@ -114,12 +118,16 @@ capture or held by another worker (see
   `If-Match` check; it does not reread the store. A deletion or a rotating
   edit committed before that recheck, in any worker, returns `404`, and
   nothing is sent. A call that has started cannot be recalled. If a deletion
-  or a rotating edit commits while the transcriber runs, the provider may
-  already have received the audio; when the call returns, the API rechecks
-  again, discards the transcript and returns `409` without returning or
-  storing the text. A non-rotating edit during the call does not change the
-  revision, and the API returns the transcript (`200`). The API also discards
-  the result (`503`) of an adapter that does not call `before_send`.
+  or a rotating edit commits after `before_send` and before the API's final
+  recheck, the provider may already have received the audio. When the call
+  returns a valid transcript, the API rechecks again, discards it and returns
+  `409` without returning or storing the text; when the provider fails or
+  returns invalid text, the API returns `503` before that recheck. A change
+  that commits after the final recheck does not affect the response (`200`).
+  A non-rotating edit at any point does not change the revision, and the API
+  returns the transcript (`200`). The API also discards the result (`503`) of
+  an adapter that does not call `before_send`. See the timing table in
+  [Several workers and replaced takes](AUDIO_PRIVACY.md#several-workers-and-replaced-takes).
 - **Personal-data export.** With `include_recordings=true`, the tables come
   from a snapshot, but clips are captured only when the response is sent.
   Only clips held by the serving worker are candidates. Each is then
@@ -129,8 +137,10 @@ capture or held by another worker (see
 - **Erase.** `DELETE /recording` and `DELETE /personal-data/recordings/{card_id}`
   serve no audio. They rotate the spoken revision, so rechecks that start
   after the commit, in any worker, fail for copies cached under the old
-  revision; those copies stay in memory until expiry, eviction or restart. The
-  personal-data erase rotates it even when the serving worker holds no clip.
+  revision. Only the serving worker removes its copy; copies on other workers
+  stay in memory until expiry, eviction or restart. The personal-data erase
+  rotates it even when the serving worker holds no clip, and then returns
+  `404`.
 - **Paths that never send audio.** Feedback uses only the reviewed text.
   Eviction and expiry only drop clips. Rotating card edits rotate the
   revision and card deletions remove the row, each in its own transaction;
@@ -161,8 +171,9 @@ first byte written. A change that commits inside it is not seen:
   before the change, as for any read that finished before a write.
 - **Transcription.** The window runs from the end of `before_send` to the
   adapter's first socket write, which should be the next step. The provider
-  may receive the audio. For a deletion or a rotating edit, the API still
-  discards the transcript and returns `409`.
+  may receive the audio. For a deletion or a rotating edit, the API's final
+  recheck still discards a valid transcript and returns `409`; a provider
+  failure returns `503`.
 - **Personal-data export.** The window runs from the end of each clip's
   recheck to the moment the server writes the response. The rechecks of the
   remaining clips and a join of the already-encoded entries run in it, with
