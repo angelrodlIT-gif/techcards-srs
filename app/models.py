@@ -60,14 +60,15 @@ class Card(Base):
     front: Mapped[str] = mapped_column(Text)
     back: Mapped[str] = mapped_column(Text)
     kind: Mapped[str] = mapped_column(String(30), default="vocabulary")
-    pronunciation_revision: Mapped[str | None] = mapped_column(
-        String(32), default=lambda: uuid4().hex
+    # Pronunciation clips are cached under (id, pronunciation_revision) and spoken-drill
+    # clips under (id, spoken_revision). Edits rotate the matching revision in the same
+    # transaction, so a clip of an earlier revision is never replayed, transcribed or
+    # exported. Both are NOT NULL: a NULL could never tell a card re-created with a reused
+    # ID from the deleted one. The database default gives each row inserted without a
+    # value (raw SQL included) its own random revision.
+    pronunciation_revision: Mapped[str] = mapped_column(
+        String(32), default=lambda: uuid4().hex, server_default=RandomRevision()
     )
-    # Spoken-drill clips are cached under (id, spoken_revision). Edits of the drill
-    # (front, back, kind or deck) rotate it in the same transaction, so a clip of an
-    # earlier revision is never replayed or transcribed. NOT NULL keeps a deleted card
-    # (no row) distinct from every stored revision, and the database default gives each
-    # row inserted without a value (raw SQL included) its own random revision.
     spoken_revision: Mapped[str] = mapped_column(
         String(32), default=lambda: uuid4().hex, server_default=RandomRevision()
     )

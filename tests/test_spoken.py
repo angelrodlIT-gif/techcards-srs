@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import create_engine, delete, event, text, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
@@ -15,7 +16,7 @@ import app.main as api
 import app.personal_data as personal_data
 from app.main import app
 from app.models import Base, Card
-from app.pronunciation import MAX_CLIPS, recordings, spoken_recordings
+from app.pronunciation import MAX_CLIPS, recordings, same_revision, spoken_recordings
 from app.spoken import TranscriptionUnavailable, get_transcriber
 
 RECORD = {"Recording-Consent": "true", "Content-Type": "audio/webm"}
@@ -1172,30 +1173,202 @@ def test_export_leaves_out_clip_of_card_changed_after_keys_are_read(
         assert spoken_recordings.get(old_key) == ("audio/webm", b"private")
 
 
-def test_export_leaves_out_pronunciation_clip_of_card_deleted_after_keys_are_read(
-    client, db_engine, monkeypatch
+# Pronunciation clips: the same send-time revalidation as spoken clips, and no NULL key.
+
+
+def pronunciation_revision(db_engine, card_id):
+    with Session(db_engine) as db:
+        return db.get(Card, card_id).pronunciation_revision
+
+
+def change_pronunciation(client, db_engine, card, change, worker):
+    """Delete or edit a card, or erase its clips, in this worker or another one."""
+    if worker == "other":
+        # Another worker commits directly; its cache cleanup never reaches this worker.
+        with Session(db_engine) as other:
+            if change == "delete_card":
+                other.execute(delete(Card).where(Card.id == card["id"]))
+            else:
+                rotated = {"pronunciation_revision": uuid4().hex}
+                other.execute(update(Card).where(Card.id == card["id"]).values(rotated))
+            other.commit()
+        return
+    if change == "delete_card":
+        response = client.delete(f"/cards/{card['id']}")
+    elif change == "edit":
+        edited = card_payload(card, back="Traffic leaves through an internet gateway.")
+        response = client.put(f"/cards/{card['id']}", json=edited)
+    elif change == "delete_clip":
+        response = client.delete(f"/study/{card['id']}/pronunciation/recording")
+    else:
+        response = client.delete(f"/personal-data/recordings/{card['id']}")
+    assert response.status_code in {200, 204}, response.text
+
+
+PRONUNCIATION_CHANGES = [
+    ("other", "delete_card"),
+    ("other", "edit"),
+    ("this", "delete_card"),
+    ("this", "edit"),
+    ("this", "delete_clip"),
+    ("this", "erase_recordings"),
+]
+
+
+def test_revisions_are_never_null(db_engine):
+    card_columns = Card.__table__.c
+    for column in (card_columns.pronunciation_revision, card_columns.spoken_revision):
+        assert column.nullable is False
+        assert column.server_default is not None
+    deck = text("INSERT INTO decks (id, name, description) VALUES (1, 'D', '')")
+    with Session(db_engine) as db:
+        db.execute(deck)
+        db.add(Card(deck_id=1, front="F", back="B"))
+        db.commit()
+        for column in ("pronunciation_revision", "spoken_revision"):
+            with pytest.raises(IntegrityError):
+                db.execute(text(f"UPDATE cards SET {column} = NULL"))
+            db.rollback()
+
+
+def test_null_revision_never_matches():
+    assert not same_revision(None, None)
+    assert not same_revision("a" * 32, None)
+    assert same_revision("a" * 32, "a" * 32)
+    # A NULL-keyed copy, however it got there, is never served.
+    recordings._clips[(1, None)] = ("audio/webm", b"orphan", None)
+    try:
+        assert recordings.get((1, None)) is None
+        assert recordings.snapshot({(1, None)}) == {}
+    finally:
+        recordings._clips.pop((1, None))
+
+
+@pytest.mark.parametrize("moment", ["before_capture", "after_capture"])
+@pytest.mark.parametrize(("worker", "change"), PRONUNCIATION_CHANGES)
+def test_pronunciation_replay_after_change_elsewhere_is_never_sent(
+    client, db_engine, monkeypatch, worker, change, moment
 ):
     card = drill_card(client)
-    with Session(db_engine) as db:
-        # A legacy card without a pronunciation revision: a deleted row must not match.
-        db.execute(update(Card).where(Card.id == card["id"]).values(pronunciation_revision=None))
-        db.commit()
-    pronunciation = f"/study/{card['id']}/pronunciation/recording"
-    assert client.post(pronunciation, content=b"accent", headers=RECORD).status_code == 201
-    assert recordings.get((card["id"], None)) == ("audio/webm", b"accent")
-    assert client.get(AUDIO_EXPORT).json()["data"]["recordings"] == [
-        {"card_id": card["id"], "media_type": "audio/webm", "audio_base64": "YWNjZW50"}
+    recording = f"/study/{card['id']}/pronunciation/recording"
+    assert client.post(recording, content=b"private accent", headers=RECORD).status_code == 201
+    assert client.get(recording).content == b"private accent"
+    old_key = (card["id"], pronunciation_revision(db_engine, card["id"]))
+    events = []
+
+    if moment == "before_capture":
+        original_call = api.CurrentPronunciationClip.__call__
+
+        async def change_then_send(self, scope, receive, send):
+            # The endpoint read the revision and returned; the change commits before
+            # the clip is captured.
+            await run_in_threadpool(change_pronunciation, client, db_engine, card, change, worker)
+            events.append(self.key)
+            await original_call(self, scope, receive, send)
+
+        monkeypatch.setattr(api.CurrentPronunciationClip, "__call__", change_then_send)
+    else:
+        original_check = api.current_pronunciation_clip
+
+        def change_then_check(bind, key, clip):
+            # The clip bytes are captured; only the reread remains before they are sent.
+            if worker == "other":
+                assert clip == ("audio/webm", b"private accent")
+            change_pronunciation(client, db_engine, card, change, worker)
+            events.append(key)
+            return original_check(bind, key, clip)
+
+        monkeypatch.setattr(api, "current_pronunciation_clip", change_then_check)
+
+    response = client.get(recording)
+    assert events == [old_key]
+    assert response.status_code == 404
+    assert b"private accent" not in response.content
+    assert "etag" not in response.headers
+    assert response.headers["cache-control"] == "no-store"
+    if worker == "other":
+        assert recordings.get(old_key) == ("audio/webm", b"private accent")
+
+
+@pytest.mark.parametrize("moment", ["before_capture", "after_capture"])
+@pytest.mark.parametrize("change", ["delete_card", "edit"])
+def test_export_leaves_out_pronunciation_clip_changed_after_keys_are_read(
+    client, db_engine, monkeypatch, change, moment
+):
+    deck_id = client.post("/decks", json={"name": "Pronunciation"}).json()["id"]
+    changed = drill_card(client, deck_id=deck_id)
+    kept = drill_card(client, "net-dns", deck_id=deck_id)
+    for card, audio in ((changed, b"private"), (kept, b"accent")):
+        path = f"/study/{card['id']}/pronunciation/recording"
+        assert client.post(path, content=audio, headers=RECORD).status_code == 201
+    old_key = (changed["id"], pronunciation_revision(db_engine, changed["id"]))
+    events = []
+
+    if moment == "before_capture":
+        original_snapshot = recordings.snapshot
+
+        def change_then_capture(keys):
+            change_pronunciation(client, db_engine, changed, change, "other")
+            events.append(change)
+            return original_snapshot(keys)
+
+        monkeypatch.setattr(recordings, "snapshot", change_then_capture)
+    else:
+        original_check = personal_data.current_pronunciation_clip
+
+        def change_then_check(bind, key, clip):
+            if key == old_key:
+                assert clip == ("audio/webm", b"private")
+                change_pronunciation(client, db_engine, changed, change, "other")
+                events.append(change)
+            return original_check(bind, key, clip)
+
+        monkeypatch.setattr(personal_data, "current_pronunciation_clip", change_then_check)
+
+    response = client.get(AUDIO_EXPORT)
+    assert events == [change]
+    export = response.json()
+    assert [row["id"] for row in export["data"]["cards"]] == [changed["id"], kept["id"]]
+    assert export["data"]["recordings"] == [
+        {"card_id": kept["id"], "media_type": "audio/webm", "audio_base64": "YWNjZW50"}
     ]
-    original_snapshot = recordings.snapshot
+    assert b"cHJpdmF0ZQ" not in response.content
+    assert recordings.get(old_key) == ("audio/webm", b"private")
 
-    def delete_then_capture(keys):
-        change_card(client, db_engine, card, "delete_card", "other")
-        return original_snapshot(keys)
 
-    monkeypatch.setattr(recordings, "snapshot", delete_then_capture)
-    export = client.get(AUDIO_EXPORT).json()
-    assert [row["id"] for row in export["data"]["cards"]] == [card["id"]]
-    assert export["data"]["recordings"] == []
+def test_reinserted_card_with_reused_id_never_inherits_cached_clips(client, db_engine, transcriber):
+    first = legacy_card(client, db_engine)
+    path = f"/study/{first['id']}"
+    pronunciation = client.post(
+        f"{path}/pronunciation/recording", content=b"old accent", headers=RECORD
+    )
+    spoken = client.post(f"{path}/spoken/recording", content=b"old answer", headers=RECORD)
+    assert (pronunciation.status_code, spoken.status_code) == (201, 201)
+    old_pronunciation = (first["id"], pronunciation_revision(db_engine, first["id"]))
+    old_spoken = (first["id"], spoken_revision(db_engine, first["id"]))
+    # Another worker deletes the card by raw SQL and inserts a row with the same ID and
+    # no revisions; this worker's caches still hold the deleted card's clips.
+    with Session(db_engine) as other:
+        other.execute(delete(Card).where(Card.id == first["id"]))
+        other.commit()
+    second = legacy_card(client, db_engine, card_id=first["id"], deck_id=first["deck_id"])
+    assert second["id"] == first["id"]
+    new_pronunciation = pronunciation_revision(db_engine, second["id"])
+    assert len(new_pronunciation) == 32 and int(new_pronunciation, 16) >= 0
+    assert new_pronunciation != old_pronunciation[1]
+    assert spoken_revision(db_engine, second["id"]) != old_spoken[1]
+    assert recordings.get(old_pronunciation) == ("audio/webm", b"old accent")
+    assert spoken_recordings.get(old_spoken) == ("audio/webm", b"old answer")
+
+    for kind in ("pronunciation", "spoken"):
+        replay = client.get(f"{path}/{kind}/recording")
+        assert replay.status_code == 404
+        assert b"old" not in replay.content
+    assert client.post(f"{path}/spoken/transcribe", headers=approve(spoken)).status_code == 404
+    assert transcriber.calls == []
+    export = client.get(AUDIO_EXPORT)
+    assert [row["id"] for row in export.json()["data"]["cards"]] == [first["id"]]
+    assert export.json()["data"]["recordings"] == []
 
 
 def test_erase_in_a_worker_without_the_clip_reaches_other_workers(client, db_engine, transcriber):

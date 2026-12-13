@@ -73,8 +73,12 @@ even when that writer could not remove this worker's cached copy.
 - **One check for every path.** Replay, transcription (before the first
   byte and after the provider returns) and the personal-data export all run
   the same recheck, `app.spoken.current_spoken_clip`. Each runs it as the last
-  step before the audio leaves the process.
-- **Replay.** Nothing is read when the endpoint returns. When the response
+  step before the audio leaves the process. Pronunciation replay and the
+  export of pronunciation clips follow the same pattern with
+  `app.pronunciation.current_pronunciation_clip`, which compares the
+  pronunciation revision. A `NULL` revision never matches (`same_revision`),
+  and both revision columns are `NOT NULL`.
+- **Replay** (spoken and pronunciation). Nothing is read when the endpoint returns. When the response
   is sent, the API first copies the clip from memory and then rechecks the
   card row, as the last step before the first byte goes out. Clips are cached
   under the revision, so a revision that is still current after the copy
@@ -175,17 +179,24 @@ service. Feedback stays offline in every case.
 
 ## Schema
 
-Alembic revision `0010` adds the `cards.spoken_revision` column. Run
-`uv run alembic upgrade head` before starting the API. The column is
-`NOT NULL`, and every card gets its own random revision:
+Alembic revision `0010` adds the `cards.spoken_revision` column and makes
+the existing `cards.pronunciation_revision` column `NOT NULL` with the same
+per-row random default. Run `uv run alembic upgrade head` before starting the
+API. Both columns are `NOT NULL`, and every card gets its own random revisions:
 
-- the migration backfills existing cards, one random value per row;
+- the migration backfills existing cards, one random value per row (a stored
+  pronunciation revision is kept; a legacy `NULL` one is replaced);
 - the application sets one on every card it creates;
 - the database sets one on every row inserted without a value, including raw
   SQL that reuses the ID of a deleted card. On PostgreSQL this is a volatile
   column default. On SQLite, which cannot add a column with such a default, the
-  placeholder default `0` is replaced by a trigger in the same statement.
+  placeholder default `0` is replaced by a trigger in the same statement, and
+  the `NOT NULL` pronunciation column is rebuilt next to the old one and
+  renamed over it.
 
 A deleted card has no row, so it never matches a cached clip. A card
-re-created with the same ID has a different revision, so it never matches the
-old card's clip either.
+re-created with the same ID has different revisions, so it never matches the
+old card's clips either, in replay, transcription or export. No revision is
+ever `NULL`, so two cards can never match through a shared `NULL`. Downgrading
+`0010` keeps the stored pronunciation revisions and makes the column nullable
+again.

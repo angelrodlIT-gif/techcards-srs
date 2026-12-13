@@ -103,7 +103,11 @@ The tables come from one consistent snapshot. Clips are not read with it.
 When the response is sent, the API copies each candidate clip from the serving
 process's memory and encodes it, then rereads every card row in a fresh, short
 read and keeps a clip only if its card still exists with the same revision.
-Spoken clips use the same check as spoken replay and transcription. A clip of
+Each clip uses the same check as its replay: `current_pronunciation_clip` for
+pronunciation clips and `current_spoken_clip` (also used by transcription) for
+spoken clips. Revisions are never `NULL` and never reused, so a card deleted
+and re-created with the same ID, even by raw SQL, never matches a clip cached
+for the deleted card. A clip of
 a card edited or deleted after the snapshot, in any worker, is left out, even
 though the card itself can still appear in the snapshot's `cards` table. The
 snapshot transaction ends before the response is sent, and no lock is held

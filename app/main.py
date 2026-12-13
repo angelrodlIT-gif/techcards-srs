@@ -54,6 +54,8 @@ from app.pronunciation import (
     RecordingKey,
     RecordingStore,
     comparison,
+    current_pronunciation_clip,
+    pronunciation_eligible,
     recordings,
     require_loopback,
     spoken_recordings,
@@ -576,11 +578,7 @@ def reference_audio(text: str) -> Response:
 def pronunciation_card(db: Session, card_id: int, request: Request) -> Card:
     require_loopback(request, "Pronunciation practice requires a direct loopback connection")
     card = require(db, Card, card_id)
-    if (
-        card.kind
-        not in {"pronunciation", "vocabulary", "sentence", "interview_phrase", "listening"}
-        or not 1 <= len(card.back) <= MAX_LISTENING_CHARS
-    ):
+    if not pronunciation_eligible(card.kind, card.back):
         raise HTTPException(409, "Card is ineligible for pronunciation practice")
     return card
 
@@ -643,6 +641,9 @@ async def receive_recording(
             db.rollback()
 
     initial = await run_in_threadpool(snapshot)
+    if initial[1] is None:
+        # Revisions are NOT NULL; a NULL written by hand never identifies a clip.
+        raise HTTPException(409, "Card changed during recording upload; retry recording")
     media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if media_type not in MEDIA_TYPES:
         raise HTTPException(415, "Unsupported recording media type")
@@ -674,13 +675,72 @@ async def receive_recording(
     return initial, media_type, bytes(audio)
 
 
+class CurrentClip(Response):
+    """Replay that captures the clip and revalidates it as the last step before sending.
+
+    Nothing is captured when the endpoint returns. When the response is sent, the
+    cached clip is captured first and the card row is reread after that, right before
+    the first byte goes out. Clips are keyed by revision, so a revision that is still
+    current after the capture proves the captured bytes are current. An edit or
+    deletion committed before that reread, in any worker, makes the replay return 404
+    without the bytes or an ETag.
+    """
+
+    store: RecordingStore
+    etag = False
+
+    def __init__(self, bind, key: RecordingKey):
+        super().__init__()
+        self.bind, self.key = bind, key
+
+    def resolve(self) -> tuple[str, bytes] | None:
+        """Capture the cached clip. It is not served until ``revalidate`` passes."""
+        return self.store.get(self.key)
+
+    def check(self, clip: tuple[str, bytes] | None) -> tuple[str, bytes]:
+        raise NotImplementedError
+
+    def revalidate(self, clip: tuple[str, bytes] | None) -> Response:
+        media_type, audio = self.check(clip)
+        headers = {"Cache-Control": "no-store"}
+        if self.etag:
+            headers["ETag"] = clip_etag(audio)
+        return Response(audio, media_type=media_type, headers=headers)
+
+    async def __call__(self, scope, receive, send):
+        clip = self.resolve()
+        try:
+            # The last step before the bytes leave: nothing else runs between this
+            # reread and the send below (see docs/SPOKEN_DRILLS.md).
+            response = await run_in_threadpool(self.revalidate, clip)
+        except HTTPException as exc:
+            response = JSONResponse(
+                {"detail": exc.detail},
+                status_code=exc.status_code,
+                headers={"Cache-Control": "no-store"},
+            )
+        await response(scope, receive, send)
+
+
+class CurrentPronunciationClip(CurrentClip):
+    store = recordings
+
+    def check(self, clip):
+        return current_pronunciation_clip(self.bind, self.key, clip)[1]
+
+
+class CurrentSpokenClip(CurrentClip):
+    store, etag = spoken_recordings, True
+
+    def check(self, clip):
+        return current_spoken_clip(self.bind, self.key, clip)[1]
+
+
 @app.get("/study/{card_id}/pronunciation/recording", response_class=Response)
 def get_pronunciation_recording(card_id: int, db: DB, request: Request):
-    clip = recordings.get(recording_key(pronunciation_card(db, card_id, request)))
-    if clip is None:
-        raise HTTPException(404, "Recording not found")
-    media_type, audio = clip
-    return Response(audio, media_type=media_type, headers={"Cache-Control": "no-store"})
+    key = recording_key(pronunciation_card(db, card_id, request))
+    db.rollback()
+    return CurrentPronunciationClip(db.get_bind(), key)
 
 
 @app.delete("/study/{card_id}/pronunciation/recording", status_code=204)
@@ -744,47 +804,6 @@ async def upload_spoken_recording(
     return PronunciationRecordingOut(
         card_id=key[0], media_type=media_type, size_bytes=len(audio), expires_in_seconds=TTL
     )
-
-
-class CurrentSpokenClip(Response):
-    """Replay that captures the clip and revalidates it as the last step before sending.
-
-    Nothing is captured when the endpoint returns. When the response is sent, the
-    cached clip is captured first and the card row is reread after that, right before
-    the first byte goes out. Clips are keyed by revision, so a revision that is still
-    current after the capture proves the captured bytes are current. An edit or
-    deletion committed before that reread, in any worker, makes the replay return 404.
-    """
-
-    def __init__(self, bind, key: RecordingKey):
-        super().__init__()
-        self.bind, self.key = bind, key
-
-    def resolve(self) -> tuple[str, bytes] | None:
-        """Capture the cached clip. It is not served until ``revalidate`` passes."""
-        return spoken_recordings.get(self.key)
-
-    def revalidate(self, clip: tuple[str, bytes] | None) -> Response:
-        _, (media_type, audio) = current_spoken_clip(self.bind, self.key, clip)
-        return Response(
-            audio,
-            media_type=media_type,
-            headers={"Cache-Control": "no-store", "ETag": clip_etag(audio)},
-        )
-
-    async def __call__(self, scope, receive, send):
-        clip = self.resolve()
-        try:
-            # The last step before the bytes leave: nothing else runs between this
-            # reread and the send below (see docs/SPOKEN_DRILLS.md).
-            response = await run_in_threadpool(self.revalidate, clip)
-        except HTTPException as exc:
-            response = JSONResponse(
-                {"detail": exc.detail},
-                status_code=exc.status_code,
-                headers={"Cache-Control": "no-store"},
-            )
-        await response(scope, receive, send)
 
 
 @app.get("/study/{card_id}/spoken/recording", response_class=Response)

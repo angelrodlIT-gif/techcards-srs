@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import Card
-from app.schemas import PronunciationCompareInput, PronunciationCompareOut
+from app.schemas import MAX_LISTENING_CHARS, PronunciationCompareInput, PronunciationCompareOut
 
 MAX_BYTES = 512 * 1024
 # Each RecordingStore keeps its own queue, so this limit applies per clip kind.
@@ -27,7 +27,20 @@ PROXY_HEADERS = frozenset(
         "fastly-client-ip",
     }
 )
-RecordingKey = tuple[int, str | None]
+PRONUNCIATION_KINDS = frozenset(
+    {"pronunciation", "vocabulary", "sentence", "interview_phrase", "listening"}
+)
+RecordingKey = tuple[int, str]
+Clip = tuple[str, bytes]
+
+
+def same_revision(stored: str | None, expected: str | None) -> bool:
+    """True only for the same non-NULL revision: NULL never identifies a clip.
+
+    Revision columns are NOT NULL, so this only guards against a NULL written by
+    hand: it can never make a card re-created with a reused ID match a deleted one.
+    """
+    return expected is not None and stored == expected
 
 
 class RecordingStore:
@@ -53,6 +66,8 @@ class RecordingStore:
             timer.start()
 
     def get(self, key: RecordingKey) -> tuple[str, bytes] | None:
+        if key[1] is None:
+            return None
         with self._lock:
             clip = self._clips.get(key)
             if clip is None:
@@ -65,7 +80,7 @@ class RecordingStore:
             return {
                 key: (media_type, audio)
                 for key, (media_type, audio, _) in self._clips.items()
-                if key in keys
+                if key in keys and key[1] is not None
             }
 
     def _delete(self, key: RecordingKey):
@@ -101,6 +116,36 @@ def reread_card(bind, card_id: int, *columns):
             return db.execute(select(*columns).where(Card.id == card_id)).one_or_none()
         finally:
             db.rollback()
+
+
+def pronunciation_eligible(kind: str, back: str) -> bool:
+    return kind in PRONUNCIATION_KINDS and 1 <= len(back) <= MAX_LISTENING_CHARS
+
+
+def current_pronunciation_clip(bind, key: RecordingKey, clip: Clip | None):
+    """Return the card row and ``clip`` only if the clip is still the card's current one.
+
+    The pronunciation counterpart of ``app.spoken.current_spoken_clip``, used by replay
+    and the personal-data export as the last step before the bytes leave the process.
+    The caller captures the clip first; the row is reread after that, in a transaction
+    that ends before this returns. Clips are cached under the random, never reused
+    pronunciation revision, so a row that still has ``key``'s revision proves the
+    captured bytes are current.
+
+    Raises 404 ``Card not found`` if the row is gone (possibly deleted by another worker
+    whose cache cleanup never reaches this one) and 404 ``Recording not found`` if the
+    revision changed, the card is no longer eligible or no clip was captured.
+    """
+    row = reread_card(bind, key[0], Card.pronunciation_revision, Card.kind, Card.back)
+    if row is None:
+        raise HTTPException(404, "Card not found")
+    if (
+        not same_revision(row.pronunciation_revision, key[1])
+        or not pronunciation_eligible(row.kind, row.back)
+        or clip is None
+    ):
+        raise HTTPException(404, "Recording not found")
+    return row, clip
 
 
 def require_loopback(request: Request, detail: str, *, gateway: str | None = None) -> None:

@@ -14,7 +14,12 @@ from starlette.concurrency import run_in_threadpool
 from app.db import get_db, lock_personal_write
 from app.interviews import erase_session, require_interview_request
 from app.models import Card, Deck, ErrorLog, InterviewSession, Review, Source
-from app.pronunciation import recordings, require_loopback, reread_card, spoken_recordings
+from app.pronunciation import (
+    current_pronunciation_clip,
+    recordings,
+    require_loopback,
+    spoken_recordings,
+)
 from app.spoken import current_spoken_clip
 
 router = APIRouter(prefix="/personal-data", tags=["personal data"])
@@ -120,11 +125,12 @@ class RecordingExport(Response):
     The tables come from one consistent snapshot read while the endpoint ran, and they
     are encoded at once. No clip is captured then. When the response is sent, every
     candidate clip is captured from memory and encoded, and then each one is revalidated
-    against a fresh read of its card row: spoken clips through ``current_spoken_clip``
-    (the check that replay and transcription use) and pronunciation clips against the
-    row's pronunciation revision. A clip whose card was edited or deleted after the
-    snapshot, by any worker, is left out. Only those rereads and a join of the
-    pre-encoded bytes run before the first byte goes out (see docs/PERSONAL_DATA.md).
+    against a fresh read of its card row through the check that replay uses:
+    ``current_spoken_clip`` for spoken clips (transcription uses it too) and
+    ``current_pronunciation_clip`` for pronunciation clips. A clip whose card was
+    edited or deleted after the snapshot, by any worker, is left out. Only those
+    rereads and a join of the pre-encoded bytes run before the first byte goes out
+    (see docs/PERSONAL_DATA.md).
     """
 
     media_type = "application/json"
@@ -138,14 +144,12 @@ class RecordingExport(Response):
         self.head = b'{"format_version":2,"data":{' + tables_json + b',"recordings":['
 
     def is_current(self, spoken: bool, key, clip) -> bool:
-        if spoken:
-            try:
-                current_spoken_clip(self.bind, key, clip)
-            except HTTPException:
-                return False
-            return True
-        row = reread_card(self.bind, key[0], Card.pronunciation_revision)
-        return row is not None and row.pronunciation_revision == key[1]
+        check = current_spoken_clip if spoken else current_pronunciation_clip
+        try:
+            check(self.bind, key, clip)
+        except HTTPException:
+            return False
+        return True
 
     def render_body(self) -> bytes:
         # Pronunciation entries keep their original shape; spoken entries are tagged.

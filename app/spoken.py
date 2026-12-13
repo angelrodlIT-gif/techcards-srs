@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.interviews import Feedback, PrivateText, Turn, evaluate
 from app.models import Card
-from app.pronunciation import RecordingKey, reread_card, spoken_recordings
+from app.pronunciation import Clip, RecordingKey, reread_card, same_revision, spoken_recordings
 from app.schemas import ErrorSuggestionOut, Kind
 
 SPOKEN_KINDS = frozenset({"interview_phrase", "behavioral"})
@@ -23,7 +23,6 @@ STAR_TERMS = ("situation", "task", "action", "result")
 ACRONYM = re.compile(r"\b[A-Z][A-Z0-9]*[A-Z][A-Za-z0-9]*\b|/\d{1,3}\b")
 
 
-Clip = tuple[str, bytes]
 _CAPTURE = object()
 
 
@@ -51,7 +50,11 @@ def current_spoken_clip(bind, key: RecordingKey, clip: Clip | None = _CAPTURE):
     row = reread_card(bind, key[0], Card.spoken_revision, Card.kind, Card.back)
     if row is None:
         raise HTTPException(404, "Card not found")
-    if row.spoken_revision != key[1] or row.kind not in SPOKEN_KINDS or clip is None:
+    if (
+        not same_revision(row.spoken_revision, key[1])
+        or row.kind not in SPOKEN_KINDS
+        or clip is None
+    ):
         raise HTTPException(404, "Recording not found")
     return row, clip
 

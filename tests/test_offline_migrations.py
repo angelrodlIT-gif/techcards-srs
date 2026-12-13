@@ -319,7 +319,7 @@ def test_spoken_revision_migration_backfills_and_round_trips(tmp_path, db_engine
         else:
             alembic(url, direction, end)
 
-    cards = "SELECT id, front, spoken_revision FROM cards ORDER BY id"
+    cards = "SELECT id, front, spoken_revision, pronunciation_revision FROM cards ORDER BY id"
     insert = (
         "INSERT INTO cards (id, deck_id, front, back, kind, repetitions, interval_days,"
         " ease_factor, due_date) VALUES ({id}, 1, 'F{id}', 'B', 'basic', 0, 0, 2.5, CURRENT_DATE)"
@@ -331,6 +331,8 @@ def test_spoken_revision_migration_backfills_and_round_trips(tmp_path, db_engine
             db.exec_driver_sql("INSERT INTO decks (id, name, description) VALUES (1, 'D', '')")
             for card_id in (7, 8):
                 db.exec_driver_sql(insert.format(id=card_id))
+            # Card 7 is legacy (no pronunciation revision); card 8 keeps its revision.
+            db.exec_driver_sql("UPDATE cards SET pronunciation_revision = 'abc' WHERE id = 8")
             db.commit()
 
             migrate(db, "upgrade", "0009", "0010")
@@ -342,36 +344,47 @@ def test_spoken_revision_migration_backfills_and_round_trips(tmp_path, db_engine
             assert len(set(revisions)) == 2
             for revision in revisions:
                 assert len(revision) == 32 and int(revision, 16) >= 0
-            column = next(
-                column
-                for column in sa.inspect(db).get_columns("cards")
-                if column["name"] == "spoken_revision"
-            )
-            assert column["nullable"] is False
+            # The legacy NULL pronunciation revision is backfilled; a stored one is kept.
+            pronunciation = [row.pronunciation_revision for row in rows]
+            assert pronunciation[1] == "abc"
+            assert len(pronunciation[0]) == 32 and int(pronunciation[0], 16) >= 0
+            nullable = {
+                column["name"]: column["nullable"] for column in sa.inspect(db).get_columns("cards")
+            }
+            assert nullable["spoken_revision"] is nullable["pronunciation_revision"] is False
             assert_unique_default(db, insert, (9, 10), revisions)
-            with pytest.raises(sa.exc.IntegrityError):
-                db.exec_driver_sql("UPDATE cards SET spoken_revision = NULL WHERE id = 7")
-            db.rollback()
+            assert_unique_default(db, insert, (11, 12), pronunciation, "pronunciation_revision")
+            for column in ("spoken_revision", "pronunciation_revision"):
+                with pytest.raises(sa.exc.IntegrityError):
+                    db.exec_driver_sql(f"UPDATE cards SET {column} = NULL WHERE id = 7")
+                db.rollback()
+            kept = {row.id: row.pronunciation_revision for row in db.exec_driver_sql(cards)}
+            db.rollback()  # Release the read before the migration takes its table locks.
 
             migrate(db, "downgrade", "0010", "0009")
-            assert "spoken_revision" not in {
-                column["name"] for column in sa.inspect(db).get_columns("cards")
-            }
-            assert db.exec_driver_sql("SELECT id, front FROM cards ORDER BY id").all() == [
-                (7, "F7"),
-                (8, "F8"),
-                (9, "F9"),
-                (10, "F10"),
+            columns = {column["name"]: column for column in sa.inspect(db).get_columns("cards")}
+            assert "spoken_revision" not in columns
+            assert columns["pronunciation_revision"]["nullable"] is True
+            downgraded = "SELECT id, front, pronunciation_revision FROM cards ORDER BY id"
+            assert db.exec_driver_sql(downgraded).all() == [
+                (card_id, f"F{card_id}", kept[card_id]) for card_id in (7, 8, 9, 10, 11, 12)
             ]
+            db.exec_driver_sql("UPDATE cards SET pronunciation_revision = NULL WHERE id = 12")
             db.commit()
             migrate(db, "upgrade", "0009", "0010")
             alembic(url, "check")
-            revisions = [row.spoken_revision for row in db.exec_driver_sql(cards)]
-            assert len(set(revisions)) == 4 and None not in revisions
+            rows = db.exec_driver_sql(cards).all()
+            revisions = [row.spoken_revision for row in rows]
+            assert len(set(revisions)) == 6 and None not in revisions
+            pronunciation = [row.pronunciation_revision for row in rows]
+            assert len(set(pronunciation)) == 6 and None not in pronunciation
+            assert pronunciation[:5] == [kept[card_id] for card_id in (7, 8, 9, 10, 11)]
             # After a round trip, new rows still get a fresh revision; with the deleted
             # IDs reused, they never match a revision a cached clip could be keyed by.
             db.exec_driver_sql("DELETE FROM cards WHERE id IN (9, 10)")
             assert_unique_default(db, insert, (9, 10), revisions)
+            db.exec_driver_sql("DELETE FROM cards WHERE id IN (11, 12)")
+            assert_unique_default(db, insert, (11, 12), pronunciation, "pronunciation_revision")
             assert db.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == (
                 "0010"
             )
@@ -382,7 +395,7 @@ def test_spoken_revision_migration_backfills_and_round_trips(tmp_path, db_engine
                 db.execute(sa.schema.DropSchema(schema, cascade=True))
 
 
-def assert_unique_default(db, insert, card_ids, existing):
+def assert_unique_default(db, insert, card_ids, existing, column="spoken_revision"):
     """Rows inserted without a revision each get a new random one, never NULL or shared."""
     for card_id in card_ids:
         db.exec_driver_sql(insert.format(id=card_id))
@@ -391,7 +404,7 @@ def assert_unique_default(db, insert, card_ids, existing):
     added = [
         revision
         for (revision,) in db.exec_driver_sql(
-            f"SELECT spoken_revision FROM cards WHERE id IN ({placeholders}) ORDER BY id"
+            f"SELECT {column} FROM cards WHERE id IN ({placeholders}) ORDER BY id"
         )
     ]
     assert len(added) == len(card_ids)
