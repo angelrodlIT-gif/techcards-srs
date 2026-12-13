@@ -133,6 +133,7 @@ injectable provider protocol.
 - [MVP design](docs/MVP.md): scope, endpoints, architecture and role/skills mapping.
 - [Core API study and troubleshooting runbook](docs/API_RUNBOOK.md): end-to-end study walkthrough, SM-2 grades, UTC dates, deletion cascades, loopback limits and clean-install checklist.
 - [Portfolio walkthrough and May readiness guide](docs/PORTFOLIO_WALKTHROUGH.md): live-verified vacancy-to-remediation walkthrough, real feature-to-role mapping, known limits, a11y/usability follow-ups and May application readiness.
+- [Audio privacy, accessibility and operational limits](docs/AUDIO_PRIVACY.md): where recordings, transcripts and Polly audio live, who can read or delete them, quotas and cost, failure fallbacks, the text-only path and the UI accessibility audit.
 - [Backup, restore and migration recovery](docs/BACKUP_RESTORE.md): disposable `pg_dump`/`pg_restore` drill, migration recovery and volume safety.
 - [Saturday exercises](docs/NEXT_STEPS.md): six optional learning tasks.
 

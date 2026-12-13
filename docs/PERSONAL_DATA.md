@@ -8,8 +8,9 @@ private text. Store it with the same access controls as a database backup.
   service configuration. Use a database backup for restoration.
 - `DELETE /personal-data/{collection}/{id}` accepts a row ID from the snapshot.
   A deck removes its linked cards. A source or error log removes cards with
-  verified approval provenance. Removing a card removes its reviews and its
-  current local recordings. A missing row returns 404.
+  verified approval provenance. Removing a card removes its reviews and the
+  serving worker's current recordings (rechecks starting after the commit
+  refuse copies on other workers). A missing row returns 404.
 - `POST /personal-data/retention` deletes matching rows immediately. Send
   `collection` as `reviews` or `error_logs` and `before` as an ISO 8601
   timestamp with a timezone. The cutoff is exclusive. Error logs without a
@@ -96,8 +97,8 @@ The response uses format version 2 and adds `data.recordings`. Each entry
 contains the card ID, media type and base64-encoded audio bytes. Spoken drill
 clips also carry `"kind": "spoken"`; pronunciation entries have no `kind`
 field. Card revisions themselves are not exported. The regular version 1
-export keeps its existing coverage. Audio exports use
-`Cache-Control: no-store`.
+export keeps its existing coverage. Successful (`200`) audio exports use
+`Cache-Control: no-store`; error responses can lack it.
 
 The tables come from one consistent snapshot. Clips are not read with it.
 When the response is sent, the API copies each candidate clip from the serving
@@ -107,25 +108,38 @@ Each clip uses the same check as its replay: `current_pronunciation_clip` for
 pronunciation clips and `current_spoken_clip` (also used by transcription) for
 spoken clips. Revisions are never `NULL` and never reused, so a card deleted
 and re-created with the same ID, even by raw SQL, never matches a clip cached
-for the deleted card. A clip of
-a card edited or deleted after the snapshot, in any worker, is left out, even
-though the card itself can still appear in the snapshot's `cards` table. The
+for the deleted card. A clip whose
+card was deleted, or whose revision was rotated, after the snapshot and before
+that clip's recheck, in any worker, is left out, even though the card itself
+can still appear in the snapshot's `cards` table. The
 snapshot transaction ends before the response is sent, and no lock is held
 while the body is built. A short window remains between those rereads and the
 first byte: only the remaining rereads and a join of the already-encoded
-entries run in it. A change that commits inside it is not seen, and the export
-is then ordered before the change, like any read that finished before a write.
+entries run in it. A change that commits inside it is not reflected in the
+clips already rechecked. Rechecks run per clip, so if a change that rotates
+both revisions of a card commits between the rechecks of its two clips, the
+export can include the pronunciation clip and omit the spoken one.
 
 Delete the current clips with `DELETE /personal-data/recordings/{card_id}`
-over direct loopback. This removes both the pronunciation clip and the spoken
-drill clip of that card, and rotates both card revisions so copies held by
-other workers become unreachable. The card and its reviews are preserved. If
-the serving worker holds neither clip, the API still rotates both revisions,
-so a copy that another worker holds can no longer be replayed, transcribed or
-exported, and then returns 404. Deleting the card
-or a verified parent also discards both clips. Changing the card's
-pronunciation reference, deck or kind discards both previous clips; changing
-only its front discards the previous spoken clip.
+over loopback. This rotates both card revisions and removes the serving
+worker's pronunciation and spoken drill clips of that card. Rechecks that start
+after the commit, in any worker, refuse copies held by other workers, but those
+copies stay in memory until expiry, eviction or restart (see
+[Audio privacy](AUDIO_PRIVACY.md#concurrency-and-multi-worker-limits)). The
+card and its reviews are preserved. If the card exists and the serving worker
+holds neither clip, the API still rotates both revisions and then returns 404
+(a missing card also returns 404). Deleting the card or its linked rows via
+`DELETE /cards/{id}`, `DELETE /decks/{id}`,
+`DELETE /personal-data/{cards,decks,sources,error_logs}/{id}`,
+`DELETE /errors/{id}?delete_card=true`, or `POST /personal-data/retention`
+(`error_logs`) removes the card row and the serving worker's clips, so rechecks
+that start after the commit in any worker match neither clip (other workers
+keep their copies until expiry, eviction or restart). By contrast,
+`DELETE /sources/{id}` only sets `cards.source_id` to `NULL` and plain
+`DELETE /errors/{id}` removes only the error log; both keep the card and its
+clips. Changing the card's pronunciation reference, deck or kind rotates both
+revisions; changing only its front rotates the spoken one; other edits rotate
+neither.
 
 With Docker Compose, run these commands from the project directory. The
 published host port forwards connections into the container, where the API
@@ -171,7 +185,8 @@ with urlopen(Request(url, method="DELETE")) as response:
 
 The loopback check rejects forwarding headers, including `Forwarded`,
 `X-Forwarded-*`, `Via`, and known client-IP headers. A local proxy that
-strips all such headers is indistinguishable from a direct local client.
+connects over loopback, sends a loopback `Host` and strips all such headers is
+indistinguishable from a direct local client.
 Keep these routes off reverse proxies.
 
 The in-memory store expires clips after one hour, evicts older clips at
@@ -186,6 +201,8 @@ Treat `source_label` and detached `legacy_card_id` values as clues for manual
 review. They can match labels or numeric IDs reused by unrelated records.
 Automatic deletion follows the verified `source_id` and active error-log
 `card_id` links. If you can confirm a historical derivative from an independent
-record, delete the card by its current exported ID to remove its linked reviews
-and recording. Use the exported review IDs for independently verified detached
-reviews.
+record, delete the card by its current exported ID (`DELETE /cards/{id}` or
+`DELETE /personal-data/cards/{id}`) to remove its linked reviews and the
+serving worker's recordings (rechecks starting after the commit refuse copies
+on other workers). Use the exported review IDs for independently verified
+detached reviews.

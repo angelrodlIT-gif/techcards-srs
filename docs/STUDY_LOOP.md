@@ -106,11 +106,16 @@ Each worker allows at most 20 synthesis attempts per rolling hour (including
 failures), at most 1,000 characters per attempt, and zero SDK synthesis retries.
 The Standard engine synthesizes MP3. Each worker keeps up to 64 successful
 clips in RAM, capped at 512 KiB each. Clips are reused by transcript, region
-and voice, expire after 24 hours and are purged on the next enabled audio
-request. Least recently used clips are evicted at capacity. Restarting the
-worker clears both the cache and budget. Use one worker for a single shared
-limit. Deleted or edited cards stop serving the old clip for that card, but
-the bytes may remain in memory until expiry, eviction, or restart.
+and voice. After 24 hours a clip is never served again, but its bytes stay
+in the cache until the next lookup on that worker with Polly enabled and a region
+and voice set, or until restart. Least recently used clips are evicted at
+capacity. Restarting the worker clears both the cache and budget. Use one
+worker for a single shared limit. Requests that start after a card is deleted
+or its transcript (`back`) changes no longer get the old clip. A request that
+already read the card keeps the old transcript: on a cache miss it sends that
+text to Polly, even after the change commits, and returns its audio. The old
+clip's bytes may remain in the cache until that purge, eviction, or restart,
+and another card with the same transcript reuses them.
 
 ## Read-only template catalog (`/templates`)
 
@@ -126,7 +131,7 @@ the bytes may remain in memory until expiry, eviction, or restart.
 - `POST /errors`, `GET /errors` (optional `status`, `offset`, `limit`), `GET/PUT/DELETE /errors/{id}`, `POST /errors/{id}/discard`, `POST /errors/{id}/approve`.
 - `POST /errors/{id}/approve` (`201`, `409` if not `draft`) atomically marks the error `approved`, creates a card (`kind` defaults to `behavioral` when omitted on `[STAR remediation]` entries and `interview_phrase` otherwise; explicit `kind`, `front`, `back`, `explanation` overrides are honored), and links them (`error_logs.card_id` FK `ON DELETE SET NULL`, exposed as `error.card_id` and `card.error_id`).
 - `GET /errors/export` (optional `status`, `offset`, `limit` `1..1000`) returns a UTC-timestamped JSON snapshot (`exported_at`, `count`, `items`) preserving each original `attempted` answer alongside its linked `card` schedule snapshot (or `null`).
-- **Consent, privacy, and retention:** Submitted interview text is stored only after explicit `consent: true`, exclusively in PostgreSQL through a local Unix socket (the default in Compose) or a loopback connection (`127.0.0.1` or `::1`), with zero third-party uploads. SQLite and non-loopback PostgreSQL connections return `403` before saving the interview. Do **not** submit employer-confidential, client, PII, or NDA material. Entries are retained locally until the learner deletes them (`GET /errors/export` is a read-only snapshot and does not delete stored rows): `DELETE /errors/{id}` (`204`) removes only the error log (keeping the card with `error_id: null`), while `DELETE /errors/{id}?delete_card=true` (`204`) atomically hard-deletes both the error log and its linked card (cascading that card's reviews).
+- **Consent, privacy, and retention:** Submitted interview text is stored only after explicit `consent: true`, exclusively in PostgreSQL through a local Unix socket (the default in Compose) or a loopback connection (`127.0.0.1` or `::1`), with zero third-party uploads. SQLite and non-loopback PostgreSQL connections return `403` before saving the interview. Do **not** submit employer-confidential, client, PII, or NDA material. Entries are retained locally until the learner deletes them (`GET /errors/export` is a read-only snapshot and does not delete stored rows): `DELETE /errors/{id}` (`204`) removes only the error log (keeping the card with `error_id: null` and its clips), while `DELETE /errors/{id}?delete_card=true` (`204`), `DELETE /personal-data/error_logs/{id}` (`204`), and `POST /personal-data/retention` (`error_logs`, `200`) atomically hard-delete both the error log and its linked card (cascading that card's reviews) and then remove the serving worker's clips for that card (rechecks starting after the commit in any worker refuse copies on other workers).
 
 ## Pronunciation practice
 
@@ -146,25 +151,32 @@ with references up to 1,000 characters, use `/study/{card_id}/pronunciation`:
   feedback compares the supplied text. Listen to the recording to assess your
   speech, then use the study grade endpoint to self-grade.
 
-These endpoints require a direct loopback connection to the API process.
-Forwarded requests and requests arriving through the Docker bridge are
-rejected. For local clients on the host, run the API directly on loopback.
-Recording bytes stay in the serving worker's memory for up to one hour, with
-a limit of 32 pronunciation clips per worker. Spoken drill clips have their
-own separate limit, so they never evict pronunciation clips. Use one worker if
-you need to replay across requests. Changing the reference, deck, or kind, or
-deleting the card, makes its prior clips inaccessible. Superseded bytes expire
-from memory or are evicted. Restarting the worker clears its recordings.
+These endpoints run the loopback check: requests with forwarding headers or
+arriving through the Docker bridge are rejected (see
+[Audio privacy](AUDIO_PRIVACY.md) for the local-proxy limit). For local clients
+on the host, run the API directly on loopback. Recording bytes stay in the serving worker's memory for up to one
+hour, with a limit of 32 pronunciation clips per worker. Spoken drill clips
+have their own separate limit, so they never evict pronunciation clips. Use
+one worker if you need to replay across requests. Changing the reference, deck,
+or kind, or removing the card (via `DELETE /cards/{id}`, `DELETE /decks/{id}`,
+`DELETE /errors/{id}?delete_card=true`,
+`DELETE /personal-data/{cards,decks,sources,error_logs}/{id}`, or `error_logs`
+retention), removes the serving worker's clip and makes prior clips on any
+worker inaccessible to rechecks that start afterwards (other workers keep their
+copies until expiry, eviction, or restart; `DELETE /sources/{id}` and plain
+`DELETE /errors/{id}` keep the card and its clips). Restarting the worker
+clears its recordings.
 
 Clips are cached under the card's `pronunciation_revision`, which is never
 `NULL` and is random per row (also for rows inserted by raw SQL, so a card
 re-created with a deleted card's ID never matches its clip). `GET /recording`
 uses the same send-time check as spoken replay
 ([consistency model](SPOKEN_DRILLS.md#consistency-model)): the clip is copied
-first and the card row is reread right before the first byte goes out, so an
-edit, deletion or erase committed by then in any worker returns `404` with no
-audio. `POST /compare` serves no audio; it only reports whether a clip is
-cached.
+first and the card row is reread right before the first byte goes out, so a
+change to the reference, deck or kind, a card deletion or an erase that commits
+in any worker after the route reads the card and by then returns `404` with no
+audio; other edits keep the clip on the worker that holds it. `POST /compare`
+serves no audio; it only reports whether a clip is cached.
 
 ## Spoken drills
 
