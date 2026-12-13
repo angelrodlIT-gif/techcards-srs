@@ -52,9 +52,14 @@ kinds.
   spoken clip never reads, replaces, deletes or evicts a pronunciation clip,
   and vice versa.
 - Spoken clips are cached under the card ID and the card's spoken revision,
-  which is stored in the database. Editing the card's front, back, kind or
-  deck rotates that revision in the same transaction as the edit. Other edits,
-  such as the explanation, keep the current clip. `DELETE /recording` and
+  which is stored in the database. `PUT /cards/{id}` rotates that revision,
+  in the same transaction as the edit, only when it changes the card's front,
+  back, kind or deck. An edit that changes none of them (for example only
+  `explanation`, `accepted_answers` or `source_label`) keeps the current clip
+  available for replay, transcription and export. The pronunciation revision
+  rotates only on a change to the back, kind or deck, so a change to the front
+  alone keeps the pronunciation clip (see
+  [Card edits](AUDIO_PRIVACY.md#card-edits)). `DELETE /recording` and
   `DELETE /personal-data/recordings/{card_id}` also rotate it. Deleting the
   card removes the row.
 - An upload that started before such a change is rejected with `409`; record
@@ -87,16 +92,20 @@ even when that writer could not remove this worker's cached copy.
   shows the copied bytes were cached under the current revision. An upload
   keeps the revision, so a take replaced after the copy is not detected (see
   [Audio privacy and limits](AUDIO_PRIVACY.md#several-workers-and-replaced-takes)).
-  An edit or deletion committed before the recheck, in any worker, makes the
-  replay return `404` without the bytes. That includes a change committed after the clip was copied.
+  A deletion, or an edit that rotates the clip's revision (see
+  [above](#spoken-clips-pronunciation-clips-and-card-edits)), committed before
+  the recheck, in any worker, makes the replay return `404` without the bytes
+  (a request that arrives after a kind change that makes the card ineligible
+  gets `409`). That includes a change committed after the clip was copied.
 - **Transcription.** The API checks `If-Match` against the cached clip and
   passes a `before_send` callback to the transcriber. The adapter builds its
   request, then calls `before_send` right before it writes the first byte of
   audio. The callback rechecks the card row for the clip captured before
   the `If-Match` check; it does not reread the store, so a new take uploaded
-  in between is not detected and the earlier take can be sent. A change
-  committed before that recheck returns `404`, and nothing is sent. A call
-  that has started cannot be recalled. If the card is edited or deleted while the transcriber runs,
+  in between is not detected and the earlier take can be sent. A revision
+  rotation or deletion committed before that recheck returns `404`, and
+  nothing is sent. A call that has started cannot be recalled. If such an edit
+  or a deletion commits while the transcriber runs,
   the provider may already have received the audio. When the call returns,
   the API rechecks again, discards the transcript and returns `409`; the text
   is never returned or stored. The API also discards the result (`503`) of an
@@ -104,15 +113,17 @@ even when that writer could not remove this worker's cached copy.
 - **Personal-data export.** With `include_recordings=true`, the tables come
   from a snapshot, but clips are captured only when the response is sent.
   Each clip is then rechecked against a fresh read of its card row, and a
-  clip whose card was edited or deleted after the snapshot, in any worker, is
-  left out. See [Personal data controls](PERSONAL_DATA.md#temporary-pronunciation-recordings).
+  clip whose revision was rotated or whose card was deleted after the
+  snapshot, in any worker, is left out. See [Personal data controls](PERSONAL_DATA.md#temporary-pronunciation-recordings).
 - **Erase.** `DELETE /recording` and `DELETE /personal-data/recordings/{card_id}`
   serve no audio. They rotate the spoken revision, so every later recheck in
   any worker fails for copies cached under the old revision. The personal-data
   erase rotates it even when the serving worker holds no clip.
 - **Paths that never send audio.** Feedback uses only the reviewed text.
-  Eviction and expiry only drop clips. Card edits and deletions rotate the
-  revision or remove the row in their own transaction, and source deletion
+  Eviction and expiry only drop clips. Card edits rotate a revision only
+  when they change the fields listed
+  [above](#spoken-clips-pronunciation-clips-and-card-edits), card deletions
+  remove the row, each in its own transaction, and source deletion
   only sets `cards.source_id` to `NULL`, which keeps the drill and its clip.
 - **Writes never wait for a clip in use.** Since no lock is held while a clip
   is used, an edit or deletion of the card being transcribed commits at once.

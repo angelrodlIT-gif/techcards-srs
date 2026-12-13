@@ -24,7 +24,7 @@ from app import interviews, listening, main, pronunciation
 from app.config import Settings, get_settings
 from app.db import get_database_dialect, get_db
 from app.main import app
-from app.models import Base
+from app.models import Base, Card
 from app.spoken import get_transcriber
 
 LOCAL = "http://127.0.0.1"
@@ -371,6 +371,11 @@ def test_route_checks_match_the_documented_groups(client, remote, monkeypatch):
     # Interview check: refused from the remote peer until it is the trusted gateway.
     assert client.post("/interviews", json={"role": "cloud_support"}).status_code == 201
     interview_routes = ("/interviews", "/analytics/progress", "/personal-data/export")
+    # Its Origin check compares the header only when it is present.
+    for url in interview_routes:
+        assert client.get(url).status_code == 200, url
+        assert client.get(url, headers={"Origin": LOCAL}).status_code == 200, url
+        assert client.get(url, headers={"Origin": "http://evil.test"}).status_code == 403, url
     for url in interview_routes:
         assert remote.get(url).status_code == 403, url
     monkeypatch.setattr(interviews, "compose_gateway", lambda: REMOTE_PEER[0])
@@ -455,15 +460,22 @@ def test_text_learning_works_without_audio_or_cloud_credentials(client, offline)
     # Audio is unavailable, and each audio card keeps a text path.
     assert client.post(f"/study/{listen['id']}/audio", headers=OPT_IN).status_code == 503
     assert client.post(f"/study/{listen['id']}/reveal").json()["back"] == TRANSCRIPT
+    # No clip is ever uploaded: transcription answers 503 before looking for one, and
+    # typed feedback needs no recording.
     spoken = f"/study/{drill['id']}/spoken"
-    clip = client.post(f"{spoken}/recording", content=b"clip", headers=RECORD)
-    transcribe = {"Transcription-Opt-In": "true", "If-Match": clip.headers["ETag"]}
-    assert client.post(f"{spoken}/transcribe", headers=transcribe).status_code == 503
+    assert client.get(f"{spoken}/recording").status_code == 404
+    transcribe = {"Transcription-Opt-In": "true", "If-Match": '"never-uploaded"'}
+    unavailable = client.post(f"{spoken}/transcribe", headers=transcribe)
+    assert unavailable.status_code == 503
+    assert unavailable.json() == {
+        "detail": "Transcription unavailable. Type your transcript instead."
+    }
     typed = "Situation: the API failed. Task: restore it. Action: I rolled back. Result: it worked."
     feedback = client.post(
         f"{spoken}/feedback", json={"transcript": typed, "transcript_reviewed": True}
     )
     assert feedback.status_code == 200
+    assert feedback.json()["feedback"]
     compare = client.post(
         f"/study/{manual['id']}/pronunciation/compare",
         json={"microphone_available": False, "spoken_transcript": "Name resolution"},
@@ -486,6 +498,84 @@ def test_text_learning_works_without_audio_or_cloud_credentials(client, offline)
     )
     assert answer.status_code == 200
     assert client.get("/personal-data/export").status_code == 200
+    with_audio = client.get("/personal-data/export?include_recordings=true")
+    assert with_audio.json()["data"]["recordings"] == []
     assert offline == []
     with pytest.raises(OSError, match="network disabled"):
         socket.create_connection(("192.0.2.1", 443), timeout=1)
+
+
+def revisions(db_engine, card_id):
+    with Session(db_engine) as db:
+        card = db.get(Card, card_id)
+        return card.pronunciation_revision, card.spoken_revision
+
+
+@pytest.mark.parametrize(
+    ("changes", "rotated"),
+    [
+        ({"explanation": "Mention route tables."}, set()),
+        ({"accepted_answers": ["An isolated virtual network."]}, set()),
+        ({"source_label": "manual"}, set()),
+        ({"front": "Explain a VPC in one minute."}, {"spoken"}),
+        ({"back": "A VPC is an isolated virtual network."}, {"pronunciation", "spoken"}),
+        ({"kind": "behavioral"}, {"pronunciation", "spoken"}),
+        ({"deck": True}, {"pronunciation", "spoken"}),
+    ],
+    ids=["explanation", "accepted-answers", "source-label", "front", "back", "kind", "deck"],
+)
+def test_card_edit_invalidates_only_the_clips_whose_revision_it_rotates(
+    client, db_engine, changes, rotated
+):
+    """Pins the card-edit rule in docs/AUDIO_PRIVACY.md#data-inventory.
+
+    `PUT /cards/{id}` rotates the pronunciation revision when the deck, kind or back
+    changes, and the spoken revision when any of those or the front changes. Any other
+    edit keeps both clips available for replay, transcription and export.
+    """
+
+    class Transcriber:
+        name = "fake"
+
+        def transcribe(self, media_type, audio, before_send):
+            before_send()
+            return "Transcript of the kept take."
+
+    app.dependency_overrides[get_transcriber] = Transcriber
+    card = create_drill(client)
+    path = f"/study/{card['id']}"
+    spoken = client.post(f"{path}/spoken/recording", content=b"answer", headers=RECORD)
+    assert spoken.status_code == 201
+    accent = client.post(f"{path}/pronunciation/recording", content=b"accent", headers=RECORD)
+    assert accent.status_code == 201
+    before = dict(zip(("pronunciation", "spoken"), revisions(db_engine, card["id"]), strict=True))
+    if changes.pop("deck", False):
+        changes["deck_id"] = client.post("/decks", json={"name": "Moved"}).json()["id"]
+    fields = "deck_id front back kind source_label accepted_answers explanation".split()
+    payload = {**{name: card[name] for name in fields}, **changes}
+
+    assert client.put(f"/cards/{card['id']}", json=payload).status_code == 200
+
+    after = dict(zip(("pronunciation", "spoken"), revisions(db_engine, card["id"]), strict=True))
+    assert {kind for kind in before if before[kind] != after[kind]} == rotated
+    # A worker that never ran the edit's cleanup still holds the old clips.
+    pronunciation.recordings.put((card["id"], before["pronunciation"]), "audio/webm", b"accent")
+    pronunciation.spoken_recordings.put((card["id"], before["spoken"]), "audio/webm", b"answer")
+
+    exported = client.get("/personal-data/export?include_recordings=true").json()
+    kinds = {entry.get("kind", "pronunciation") for entry in exported["data"]["recordings"]}
+    assert kinds == {"pronunciation", "spoken"} - rotated
+    transcribe = {"Transcription-Opt-In": "true", "If-Match": spoken.headers["ETag"]}
+    transcribed = client.post(f"{path}/spoken/transcribe", headers=transcribe)
+    replayed = client.get(f"{path}/spoken/recording")
+    if "spoken" in rotated:
+        assert replayed.status_code in {404, 409}
+        assert transcribed.status_code in {404, 409}
+    else:
+        assert replayed.content == b"answer"
+        assert transcribed.json()["transcript"] == "Transcript of the kept take."
+    replayed = client.get(f"{path}/pronunciation/recording")
+    if "pronunciation" in rotated:
+        assert replayed.status_code in {404, 409}
+    else:
+        assert replayed.content == b"accent"

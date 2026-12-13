@@ -111,8 +111,9 @@ Each clip uses the same check as its replay: `current_pronunciation_clip` for
 pronunciation clips and `current_spoken_clip` (also used by transcription) for
 spoken clips. Revisions are never `NULL` and never reused, so a card deleted
 and re-created with the same ID, even by raw SQL, never matches a clip cached
-for the deleted card. A clip of
-a card edited or deleted after the snapshot, in any worker, is left out, even
+for the deleted card. A clip whose revision was rotated (by an erase or by
+one of the card edits listed below) or whose card was deleted after the
+snapshot, in any worker, is left out, even
 though the card itself can still appear in the snapshot's `cards` table. The
 snapshot transaction ends before the response is sent, and no lock is held
 while the body is built. A short window remains between those rereads and the
@@ -131,7 +132,10 @@ whose final recheck already ran can still deliver it (see
 [Residual window](SPOKEN_DRILLS.md#residual-window)). Deleting the card or a
 verified parent also discards both clips. Changing the card's
 pronunciation reference, deck or kind discards both previous clips; changing
-only its front discards the previous spoken clip.
+only its front discards the previous spoken clip. Other edits, such as a
+change to `explanation`, `accepted_answers` or `source_label` alone, rotate
+neither revision and keep both clips (see
+[Card edits](AUDIO_PRIVACY.md#card-edits)).
 
 With Docker Compose, run these commands from the project directory. The
 published host port forwards connections into the container, where the API

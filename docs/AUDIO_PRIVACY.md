@@ -22,7 +22,7 @@ user accounts. Details live in [Spoken drills](SPOKEN_DRILLS.md),
 | --- | --- | --- |
 | Pronunciation and spoken drill clips | Kept in the memory of the worker that received the upload, in two stores of at most 32 clips each (`app/pronunciation.py:recordings`, `spoken_recordings`). Each clip has a 1-hour timer (`TTL`); at capacity the least recently used clip is evicted; the shutdown hook clears both stores (`app/main.py:lifespan`). The code writes no clip to the database, so database backups hold none | Per worker; see [Several workers and replaced takes](#several-workers-and-replaced-takes). Process memory can be paged to swap by the operating system |
 | Clip export | `GET /personal-data/export?include_recordings=true` returns format version 2 with base64 clips (`app/personal_data.py:RecordingExport`) | Contains only clips held by the worker that serves it |
-| Clip deletion | `DELETE /study/{card_id}/pronunciation/recording` and `.../spoken/recording` rotate one revision (`app/main.py:discard_recording`); `DELETE /personal-data/recordings/{card_id}` rotates both (`app/personal_data.py:erase_personal_row`). Edits to the front, back, kind or deck rotate revisions (`app/main.py:update_card`). `DELETE /cards/{id}`, `DELETE /decks/{id}` and the personal-data, retention and `?delete_card=true` erases that remove cards go through `app/personal_data.py:delete_rows`. Each drops the serving worker's copy when it succeeds | Other workers keep their bytes until expiry, eviction or restart. The [residual window](#residual-window) applies. `DELETE /sources/{id}` keeps the cards and their clips |
+| Clip deletion | `DELETE /study/{card_id}/pronunciation/recording` and `.../spoken/recording` rotate one revision (`app/main.py:discard_recording`); `DELETE /personal-data/recordings/{card_id}` rotates both (`app/personal_data.py:erase_personal_row`). `PUT /cards/{id}` rotates the pronunciation revision only when the deck, kind or back changes, and the spoken revision only when one of those or the front changes (`app/main.py:update_card`); see [Card edits](#card-edits). `DELETE /cards/{id}`, `DELETE /decks/{id}` and the personal-data, retention and `?delete_card=true` erases that remove cards go through `app/personal_data.py:delete_rows`. Each drops the serving worker's copy of every clip whose revision it rotates or whose card it removes when it succeeds | Other workers keep their bytes until expiry, eviction or restart. The [residual window](#residual-window) applies. `DELETE /sources/{id}` keeps the cards and their clips |
 | Spoken clip `ETag` | SHA-256 of the clip, computed for upload and replay responses (`app/main.py:clip_etag`) | Not stored |
 | Machine transcript | Returned by `POST /study/{card_id}/spoken/transcribe` with `Cache-Control: no-store`; not stored by the API (`app/main.py:transcribe_spoken_recording`) | A transcriber that a deployment adds receives the clip and may keep a copy under its own terms |
 | Reviewed transcript sent to feedback | Returned with `Cache-Control: no-store` (`app/main.py:spoken_drill_feedback`); stored only with `save_error_draft` and `consent` (next row) | |
@@ -61,6 +61,24 @@ clip bytes with the store. An upload keeps the revision
   rotates the revision, so later checks in every worker refuse the earlier
   take, apart from the [residual window](#residual-window).
 
+### Card edits
+
+`PUT /cards/{id}` compares the stored card with the new payload
+(`app/main.py:update_card`):
+
+| Fields changed | Pronunciation clip | Spoken clip |
+| --- | --- | --- |
+| `deck_id`, `kind` or `back` | Revision rotated: refused | Revision rotated: refused |
+| `front` only | Kept | Revision rotated: refused |
+| None of the above (for example only `explanation`, `accepted_answers` or `source_label`) | Kept | Kept |
+
+A rotated revision makes later checks in every worker refuse the old clip, as
+a deletion does. An edit that rotates nothing leaves both clips available for
+replay, transcription and export, in every worker, even after it commits.
+`tests/test_audio_limits.py::test_card_edit_invalidates_only_the_clips_whose_revision_it_rotates`
+pins this table. Delete the recordings to discard them without changing the
+card's front, back, kind or deck.
+
 ## Access controls
 
 Each route falls in one of these groups. The recording export with interview
@@ -69,7 +87,7 @@ sessions present runs both checks.
 | Check | Routes |
 | --- | --- |
 | Loopback check (`app/pronunciation.py:require_loopback`, no gateway exception) | `POST /study/{card_id}/audio`; `/study/{card_id}/pronunciation/*` (`audio`, `recording` POST/GET/DELETE, `compare`); `/study/{card_id}/spoken/*` (`recording` POST/GET/DELETE, `transcribe`, `feedback`); `GET /personal-data/export?include_recordings=true`; `DELETE /personal-data/recordings/{card_id}` |
-| Interview check (`app/interviews.py:require_interview_request`: the loopback check plus the Compose gateway exception and a same-origin `Origin` check) | Every `/interviews` route; `DELETE /personal-data/interview_sessions/{session_id}`; `GET /personal-data/export`, with or without recordings, when at least one interview session exists (with recordings, after the plain loopback check). `GET /analytics/progress` runs the same checks (`app/main.py:private_progress`) |
+| Interview check (`app/interviews.py:require_interview_request`: the loopback check plus the Compose gateway exception and an `Origin` check that runs only when the header is present: a request without `Origin` passes it, and one with `Origin` must equal the request's own base URL) | Every `/interviews` route; `DELETE /personal-data/interview_sessions/{session_id}`; `GET /personal-data/export`, with or without recordings, when at least one interview session exists (with recordings, after the plain loopback check). `GET /analytics/progress` runs the same checks (`app/main.py:private_progress`) |
 | None | Every other route, including `/cards*`, `/decks*`, `/study/next`, `/study/{card_id}/reveal` and `/grade`, every `/errors*` route, `/sources*`, `/templates*`, `/reviews`, `/analytics/learning`, `/cards/generate*`, `DELETE /personal-data/{collection}/{id}` for other collections, `POST /personal-data/retention`, and `GET /personal-data/export` without recordings while no interview session exists |
 
 `tests/test_audio_limits.py::test_route_checks_match_the_documented_groups`
@@ -115,8 +133,9 @@ pins this. Save a transcript only if you would keep it as card text.
 ### Residual window
 
 Replay and export reread the card row as the last step before sending, and
-transcription does so in `before_send`. A deletion or edit committed between
-that reread and the first byte written is not seen, so that response can
+transcription does so in `before_send`. A deletion, or an edit that rotates
+the clip's revision ([Card edits](#card-edits)), committed between that reread
+and the first byte written is not seen, so that response can
 still carry the clip. For transcription the provider can then receive the
 audio; the API rechecks after the call and discards the transcript with
 `409`. See
@@ -182,7 +201,8 @@ The defaults need no credentials (`GENERATOR_PROVIDER=mock`,
 `POLLY_ENABLED=false`, no transcriber).
 `tests/test_audio_limits.py::test_text_learning_works_without_audio_or_cloud_credentials`
 runs decks, manual, template and generated cards, listening reveal after a
-`503`, typed spoken feedback after a `503` transcription, pronunciation
+`503`, a spoken drill with no uploaded clip (transcription returns `503`
+before it looks for a clip, and typed feedback still answers), pronunciation
 comparison without a microphone, the SM-2 loop, an interview answer and the
 personal-data export, with `.env` ignored, cloud variables cleared, AWS
 clients disallowed and non-loopback connections refused.
