@@ -96,8 +96,8 @@ The response uses format version 2 and adds `data.recordings`. Each entry
 contains the card ID, media type and base64-encoded audio bytes. Spoken drill
 clips also carry `"kind": "spoken"`; pronunciation entries have no `kind`
 field. Card revisions themselves are not exported. The regular version 1
-export keeps its existing coverage. Audio exports use
-`Cache-Control: no-store`.
+export keeps its existing coverage. Successful (`200`) audio exports use
+`Cache-Control: no-store`; error responses do not.
 
 The tables come from one consistent snapshot. Clips are not read with it.
 When the response is sent, the API copies each candidate clip from the serving

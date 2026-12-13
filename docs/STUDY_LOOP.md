@@ -156,8 +156,9 @@ Recording bytes stay in the serving worker's memory for up to one hour, with
 a limit of 32 pronunciation clips per worker. Spoken drill clips have their
 own separate limit, so they never evict pronunciation clips. Use one worker if
 you need to replay across requests. Changing the reference, deck, or kind, or
-deleting the card, makes its prior clips inaccessible. Superseded bytes expire
-from memory or are evicted. Restarting the worker clears its recordings.
+deleting the card, makes its prior clips inaccessible to requests that start
+afterwards, on any worker. Superseded bytes expire from memory or are
+evicted. Restarting the worker clears its recordings.
 
 Clips are cached under the card's `pronunciation_revision`, which is never
 `NULL` and is random per row (also for rows inserted by raw SQL, so a card

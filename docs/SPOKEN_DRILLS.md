@@ -21,7 +21,8 @@ kinds.
    `POST /transcribe` with the header `Transcription-Opt-In: true` and
    `If-Match` set to the `ETag` from that replay (or from the upload). The
    opt-in applies only to that request and that clip. Without the opt-in
-   header, the API returns `422`. Without `If-Match`, it returns `428`. If the
+   header, the API returns `422`. If the serving worker holds no current clip,
+   it returns `404`; otherwise, without `If-Match`, it returns `428`. If the
    serving worker holds a different take when the API compares `If-Match`
    (for example, another tab uploaded a new take to it), it returns `412`;
    replay the new clip and try again. In all of these cases no audio is sent
