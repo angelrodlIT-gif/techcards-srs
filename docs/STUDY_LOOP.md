@@ -150,7 +150,23 @@ These endpoints require a direct loopback connection to the API process.
 Forwarded requests and requests arriving through the Docker bridge are
 rejected. For local clients on the host, run the API directly on loopback.
 Recording bytes stay in the serving worker's memory for up to one hour, with
-a limit of 32 clips per worker. Use one worker if you need to replay across
-requests. Changing the reference, deck, or kind, or deleting the card, makes
-its prior clips inaccessible. Superseded bytes expire from memory or are
-evicted. Restarting the worker clears its recordings.
+a limit of 32 pronunciation clips per worker. Spoken drill clips have their
+own separate limit, so they never evict pronunciation clips. Use one worker if
+you need to replay across requests. Changing the reference, deck, or kind, or
+deleting the card, makes its prior clips inaccessible. Superseded bytes expire
+from memory or are evicted. Restarting the worker clears its recordings.
+
+Clips are cached under the card's `pronunciation_revision`, which is never
+`NULL` and is random per row (also for rows inserted by raw SQL, so a card
+re-created with a deleted card's ID never matches its clip). `GET /recording`
+uses the same send-time check as spoken replay
+([consistency model](SPOKEN_DRILLS.md#consistency-model)): the clip is copied
+first and the card row is reread right before the first byte goes out, so an
+edit, deletion or erase committed by then in any worker returns `404` with no
+audio. `POST /compare` serves no audio; it only reports whether a clip is
+cached.
+
+## Spoken drills
+
+To record spoken explanations and STAR stories, get feedback on a corrected
+transcript, and log mistakes, see [Spoken drills](SPOKEN_DRILLS.md).

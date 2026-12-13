@@ -2,7 +2,26 @@ from datetime import UTC, date, datetime
 from uuid import uuid4
 
 from sqlalchemy import JSON, CheckConstraint, Date, DateTime, ForeignKey, Index, String, Text, text
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy.sql.functions import FunctionElement
+
+
+class RandomRevision(FunctionElement):
+    """A random 32-hex value the database computes for every inserted row."""
+
+    type = String(32)
+    inherit_cache = True
+
+
+@compiles(RandomRevision, "sqlite")
+def _sqlite_random_revision(_element, _compiler, **_kw):
+    return "lower(hex(randomblob(16)))"
+
+
+@compiles(RandomRevision, "postgresql")
+def _postgres_random_revision(_element, _compiler, **_kw):
+    return "replace(CAST(gen_random_uuid() AS TEXT), '-', '')"
 
 
 class Base(DeclarativeBase):
@@ -41,8 +60,17 @@ class Card(Base):
     front: Mapped[str] = mapped_column(Text)
     back: Mapped[str] = mapped_column(Text)
     kind: Mapped[str] = mapped_column(String(30), default="vocabulary")
-    pronunciation_revision: Mapped[str | None] = mapped_column(
-        String(32), default=lambda: uuid4().hex
+    # Pronunciation clips are cached under (id, pronunciation_revision) and spoken-drill
+    # clips under (id, spoken_revision). Edits rotate the matching revision in the same
+    # transaction, so a clip of an earlier revision is never replayed, transcribed or
+    # exported. Both are NOT NULL: a NULL could never tell a card re-created with a reused
+    # ID from the deleted one. The database default gives each row inserted without a
+    # value (raw SQL included) its own random revision.
+    pronunciation_revision: Mapped[str] = mapped_column(
+        String(32), default=lambda: uuid4().hex, server_default=RandomRevision()
+    )
+    spoken_revision: Mapped[str] = mapped_column(
+        String(32), default=lambda: uuid4().hex, server_default=RandomRevision()
     )
     source_label: Mapped[str | None] = mapped_column(String(255), nullable=True, default=None)
     accepted_answers: Mapped[list[str] | None] = mapped_column(JSON, nullable=True, default=list)

@@ -9,7 +9,7 @@ private text. Store it with the same access controls as a database backup.
 - `DELETE /personal-data/{collection}/{id}` accepts a row ID from the snapshot.
   A deck removes its linked cards. A source or error log removes cards with
   verified approval provenance. Removing a card removes its reviews and its
-  current local recording. A missing row returns 404.
+  current local recordings. A missing row returns 404.
 - `POST /personal-data/retention` deletes matching rows immediately. Send
   `collection` as `reviews` or `error_logs` and `before` as an ISO 8601
   timestamp with a timezone. The cutoff is exclusive. Error logs without a
@@ -84,18 +84,48 @@ the receipt and checking that the draft still matches the deck.
 
 ## Temporary pronunciation recordings
 
+A card can hold one current pronunciation clip and, separately, one current
+[spoken drill](SPOKEN_DRILLS.md) clip. The two kinds use separate in-memory
+stores, each with its own 32-clip limit per worker, so recording, replaying,
+deleting or evicting one never touches the other. The controls below cover
+both.
+
 For a JSON export with audio, call
 `GET /personal-data/export?include_recordings=true` directly over loopback.
 The response uses format version 2 and adds `data.recordings`. Each entry
-contains the card ID, media type and base64-encoded audio bytes. The export
-includes clips available in the serving process at capture time that match the
-exported card revisions. The regular version 1 export keeps its existing
-coverage. Audio exports use `Cache-Control: no-store`.
+contains the card ID, media type and base64-encoded audio bytes. Spoken drill
+clips also carry `"kind": "spoken"`; pronunciation entries have no `kind`
+field. Card revisions themselves are not exported. The regular version 1
+export keeps its existing coverage. Audio exports use
+`Cache-Control: no-store`.
 
-Delete a current clip with `DELETE /personal-data/recordings/{card_id}` over
-direct loopback. The card and its reviews are preserved. A missing current
-clip returns 404. Deleting the card or a verified parent also discards the
-clip. Changing the card's pronunciation reference discards its previous clip.
+The tables come from one consistent snapshot. Clips are not read with it.
+When the response is sent, the API copies each candidate clip from the serving
+process's memory and encodes it, then rereads every card row in a fresh, short
+read and keeps a clip only if its card still exists with the same revision.
+Each clip uses the same check as its replay: `current_pronunciation_clip` for
+pronunciation clips and `current_spoken_clip` (also used by transcription) for
+spoken clips. Revisions are never `NULL` and never reused, so a card deleted
+and re-created with the same ID, even by raw SQL, never matches a clip cached
+for the deleted card. A clip of
+a card edited or deleted after the snapshot, in any worker, is left out, even
+though the card itself can still appear in the snapshot's `cards` table. The
+snapshot transaction ends before the response is sent, and no lock is held
+while the body is built. A short window remains between those rereads and the
+first byte: only the remaining rereads and a join of the already-encoded
+entries run in it. A change that commits inside it is not seen, and the export
+is then ordered before the change, like any read that finished before a write.
+
+Delete the current clips with `DELETE /personal-data/recordings/{card_id}`
+over direct loopback. This removes both the pronunciation clip and the spoken
+drill clip of that card, and rotates both card revisions so copies held by
+other workers become unreachable. The card and its reviews are preserved. If
+the serving worker holds neither clip, the API still rotates both revisions,
+so a copy that another worker holds can no longer be replayed, transcribed or
+exported, and then returns 404. Deleting the card
+or a verified parent also discards both clips. Changing the card's
+pronunciation reference, deck or kind discards both previous clips; changing
+only its front discards the previous spoken clip.
 
 With Docker Compose, run these commands from the project directory. The
 published host port forwards connections into the container, where the API
