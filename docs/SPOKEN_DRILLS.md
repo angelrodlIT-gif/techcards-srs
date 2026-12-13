@@ -175,7 +175,9 @@ provider is treated the same way.
 
 A provider should bound each network call with a timeout. A remote provider
 receives the recording bytes, so use it only for audio you may send to that
-service. Feedback stays offline in every case.
+service. Feedback stays offline in every case. See
+[Audio privacy and limits](AUDIO_PRIVACY.md) for retention, quotas and
+failure fallbacks across all audio features.
 
 ## Schema
 

@@ -84,6 +84,10 @@ the receipt and checking that the draft still matches the deck.
 
 ## Temporary pronunciation recordings
 
+For a summary of every audio artifact and its retention, export and
+deletion, including generated derivatives such as transcripts and the Polly
+cache, see [Audio privacy and limits](AUDIO_PRIVACY.md).
+
 A card can hold one current pronunciation clip and, separately, one current
 [spoken drill](SPOKEN_DRILLS.md) clip. The two kinds use separate in-memory
 stores, each with its own 32-clip limit per worker, so recording, replaying,
