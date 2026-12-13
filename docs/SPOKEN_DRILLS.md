@@ -70,19 +70,23 @@ row returns `404 Card not found`; a changed revision returns
 changes committed by any worker process and by writes that bypass the API
 (raw SQL), even when that writer could not remove this worker's cached copy.
 
-- **Replay.** The recheck runs when the response is sent, not when the
-  endpoint returns, and the clip is read from memory only after it. An edit
-  or deletion committed before the recheck makes the replay return `404`.
-  The body is handed to the server right after the recheck, with no further
-  database work in between. A change that commits after the recheck is
-  ordered after the replay, as for any read that finished before a write.
-- **Transcription.** The API checks `If-Match` against the cached clip, then
-  rechecks the card row as the last step before it hands the bytes to the
-  transcriber. A change committed before that recheck returns `404`, and
-  nothing is sent. A call that has started cannot be recalled. If the card is
-  edited or deleted while the transcriber runs, the provider may already have
-  received the audio. When the call returns, the API rechecks again, discards
-  the transcript and returns `409`; the text is never returned or stored.
+- **Replay.** Nothing is read when the endpoint returns. When the response
+  is sent, the API first copies the clip from memory and then rechecks the
+  card row, as the last step before the first byte goes out. Clips are cached
+  under the revision, so a revision that is still current after the copy
+  proves the copied bytes are current. An edit or deletion committed before
+  the recheck, in any worker, makes the replay return `404` without the
+  bytes. That includes a change committed after the clip was copied.
+- **Transcription.** The API checks `If-Match` against the cached clip and
+  passes a `before_send` callback to the transcriber. The adapter builds its
+  request, then calls `before_send` right before it writes the first byte of
+  audio. The callback rechecks the card row. A change committed before that
+  recheck returns `404`, and nothing is sent. A call that has started cannot
+  be recalled. If the card is edited or deleted while the transcriber runs,
+  the provider may already have received the audio. When the call returns,
+  the API rechecks again, discards the transcript and returns `409`; the text
+  is never returned or stored. The API also discards the result (`503`) of an
+  adapter that never calls `before_send`.
 - **Writes never wait for a clip in use.** Since no lock is held while a clip
   is used, an edit or deletion of the card being transcribed commits at once.
   So do writes to other cards and writes that cascade to card rows, such as
@@ -95,6 +99,29 @@ This is a deliberate trade-off. Locking the card for the whole provider call
 would close the window in which a deletion can commit while audio is in
 flight, but writes would then wait on a remote service. Instead, the window is
 limited to a call that already started, and its result is discarded.
+
+### Residual window
+
+Without a lock, a short window remains between the final recheck and the
+first byte written. A change that commits inside it is not seen:
+
+- **Replay.** The window runs from the end of the recheck to the moment the
+  server writes the response. Only the event loop's own scheduling sits in
+  between, with no database or network work. The replay is then ordered
+  before the change, as for any read that finished before a write.
+- **Transcription.** The window runs from the end of `before_send` to the
+  adapter's first socket write, which should be the next step. The provider
+  may receive the audio. The API still discards the transcript and returns
+  `409`.
+
+The window is the same on SQLite and PostgreSQL and with one or many
+workers. Each recheck is a new read that sees every change committed before
+it starts, in any process: PostgreSQL runs it at `READ COMMITTED`, and SQLite
+starts a fresh read transaction for it. Closing the window would mean
+holding a lock on the card row from the recheck until the bytes are written,
+from a `SELECT ... FOR SHARE` on PostgreSQL to a shared lock that blocks
+every SQLite writer. A write could then wait on a client or a remote
+connection, so the API does not do this.
 
 Limits:
 
@@ -112,7 +139,10 @@ Transcription is disabled by default. `POST /transcribe` returns `503` until a
 deployment provides a transcriber, so local and text-only study needs no
 credentials. No hosted provider ships with this repository. To add one,
 implement the `app.spoken.Transcriber` protocol (`name` and
-`transcribe(media_type, audio) -> str`). Then register it by overriding the
+`transcribe(media_type, audio, before_send) -> str`). Build the request and
+open the connection first. Then call `before_send()` immediately before
+writing the audio, and send nothing if it raises; let its exception
+propagate. Then register it by overriding the
 `app.spoken.get_transcriber` dependency. Raise
 `app.spoken.TranscriptionUnavailable` on failure. The API then returns `503`
 and the learner types the transcript instead. Empty or invalid text from the

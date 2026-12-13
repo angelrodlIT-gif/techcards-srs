@@ -766,35 +766,30 @@ def current_spoken_row(db: Session, key: RecordingKey):
     return row
 
 
-def current_spoken_clip(db: Session, key: RecordingKey) -> tuple[str, bytes]:
-    current_spoken_row(db, key)
-    clip = spoken_recordings.get(key)
-    if clip is None:
-        raise HTTPException(404, "Recording not found")
-    return clip
-
-
 class CurrentSpokenClip(Response):
-    """Replay that reads and revalidates the clip when the response is sent.
+    """Replay that captures the clip and revalidates it as the last step before sending.
 
-    Nothing is captured when the endpoint returns: an edit or deletion committed
-    after that, but before the body is sent, makes the replay return 404.
+    Nothing is captured when the endpoint returns. When the response is sent, the
+    cached clip is captured first and the card row is reread after that, right before
+    the first byte goes out. Clips are keyed by revision, so a revision that is still
+    current after the capture proves the captured bytes are current. An edit or
+    deletion committed before that reread, in any worker, makes the replay return 404.
     """
 
     def __init__(self, bind, key: RecordingKey):
         super().__init__()
         self.bind, self.key = bind, key
 
-    def resolve(self) -> Response:
-        try:
-            with Session(self.bind) as db:
-                media_type, audio = current_spoken_clip(db, self.key)
-        except HTTPException as exc:
-            return JSONResponse(
-                {"detail": exc.detail},
-                status_code=exc.status_code,
-                headers={"Cache-Control": "no-store"},
-            )
+    def resolve(self) -> tuple[str, bytes] | None:
+        """Capture the cached clip. It is not served until ``revalidate`` passes."""
+        return spoken_recordings.get(self.key)
+
+    def revalidate(self, clip: tuple[str, bytes] | None) -> Response:
+        with Session(self.bind) as db:
+            current_spoken_row(db, self.key)
+        if clip is None:
+            raise HTTPException(404, "Recording not found")
+        media_type, audio = clip
         return Response(
             audio,
             media_type=media_type,
@@ -802,7 +797,17 @@ class CurrentSpokenClip(Response):
         )
 
     async def __call__(self, scope, receive, send):
-        response = await run_in_threadpool(self.resolve)
+        clip = self.resolve()
+        try:
+            # The last step before the bytes leave: nothing else runs between this
+            # reread and the send below (see docs/SPOKEN_DRILLS.md).
+            response = await run_in_threadpool(self.revalidate, clip)
+        except HTTPException as exc:
+            response = JSONResponse(
+                {"detail": exc.detail},
+                status_code=exc.status_code,
+                headers={"Cache-Control": "no-store"},
+            )
         await response(scope, receive, send)
 
 
@@ -858,13 +863,22 @@ def transcribe_spoken_recording(
     sent = if_match.strip().encode("latin-1", "replace")
     if not compare_digest(sent, clip_etag(clip[1]).encode("ascii")):
         raise HTTPException(412, "Recording changed since you replayed it. Replay it again.")
-    # The last step before the audio leaves: an edit or deletion committed by now, in
-    # any worker, stops it. No lock is held during the call (see docs/SPOKEN_DRILLS.md).
-    current_spoken_row(db, key)
+    rechecked = []
+
+    def before_send() -> None:
+        # The adapter calls this right before the first byte of audio leaves: an edit
+        # or deletion committed by then, in any worker, stops the audio. No lock is
+        # held during the call (see docs/SPOKEN_DRILLS.md).
+        current_spoken_row(db, key)
+        rechecked.append(key)
+
     try:
-        transcript = TRANSCRIPT.validate_python(transcriber.transcribe(*clip))
+        transcript = TRANSCRIPT.validate_python(transcriber.transcribe(*clip, before_send))
     except (TranscriptionUnavailable, OSError, ValidationError) as exc:
         raise HTTPException(503, "Transcription failed. Type your transcript instead.") from exc
+    if not rechecked:
+        # An adapter that skips the recheck breaks the contract; never trust its text.
+        raise HTTPException(503, "Transcription failed. Type your transcript instead.")
     # A call in flight cannot be recalled. If the card was edited or deleted meanwhile,
     # discard the transcript instead of returning text for a superseded drill.
     try:
