@@ -1,10 +1,13 @@
 """Audio failure, quota, access and offline behaviour (issue #24, docs/AUDIO_PRIVACY.md).
 
-Every test in this module ignores a local ``.env`` file and cloud variables, so a checkout
-whose ``.env`` enables Polly, an external generator or holds an invalid value still runs
-the same configuration.
+Every test in this module ignores a local ``.env`` file, settings variables in any case and
+cloud variables, so a checkout whose ``.env`` or environment enables Polly, an external
+generator or holds an invalid value still runs the same configuration. Non-loopback
+connections from Python are refused before any fixture runs, and a ``TEST_DATABASE_URL``
+that is not SQLite, a Unix socket or a loopback host is replaced by in-memory SQLite.
 """
 
+import os
 import socket
 import urllib.request
 from io import BytesIO
@@ -14,6 +17,7 @@ from unittest.mock import Mock
 import pytest
 from botocore.exceptions import ClientError, EndpointConnectionError, ReadTimeoutError
 from fastapi.testclient import TestClient
+from sqlalchemy.engine import make_url
 
 from app import listening, main, pronunciation
 from app.config import Settings, get_settings
@@ -23,38 +27,77 @@ from app.spoken import get_transcriber
 OPT_IN = {"Host": "127.0.0.1", "Polly-Opt-In": "true"}
 RECORD = {"Recording-Consent": "true", "Content-Type": "audio/webm"}
 TRANSCRIPT = "A resolver caches a DNS answer until its time to live expires."
-CLOUD_ENV = (
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-    "AWS_PROFILE",
-    "AWS_REGION",
-    "AWS_DEFAULT_REGION",
-    "DATABASE_URL",
-    "POLLY_ENABLED",
-    "POLLY_REGION",
-    "POLLY_VOICE_ID",
-    "GENERATOR_PROVIDER",
-    "GENERATOR_API_KEY",
-    "GENERATOR_MODEL",
-    "GENERATOR_BASE_URL",
-    "GENERATOR_TIMEOUT_SECONDS",
-    "GENERATOR_MAX_INPUT_CHARS",
-    "INTERVIEW_TRUST_COMPOSE_GATEWAY",
-)
+# Matched case-insensitively: pydantic-settings reads ``generator_provider`` like
+# ``GENERATOR_PROVIDER``. Every Settings field is cleared, plus the AWS SDK variables.
+CLEARED_ENV = {name.lower() for name in Settings.model_fields} | {
+    "aws_access_key_id",
+    "aws_secret_access_key",
+    "aws_session_token",
+    "aws_profile",
+    "aws_region",
+    "aws_default_region",
+}
+
+
+def is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ip_address(host.split("%")[0]).is_loopback
+    except ValueError:
+        return False
+
+
+def is_local_database(url: str) -> bool:
+    """SQLite, a Unix socket or a loopback host. libpq connects outside Python's socket."""
+    parsed = make_url(url)
+    if parsed.drivername.startswith("sqlite"):
+        return True
+    host = parsed.host or parsed.query.get("host")
+    if isinstance(host, tuple):
+        host = host[0] if len(host) == 1 else "multiple"
+    return host is None or host.startswith("/") or is_loopback(host)
 
 
 @pytest.fixture(autouse=True)
-def hermetic_settings(monkeypatch):
-    """Ignore ``.env`` and cloud variables for every fixture and test in this module."""
-    for key in CLOUD_ENV:
-        monkeypatch.delenv(key, raising=False)
+def network_guard(monkeypatch):
+    """Refuse non-loopback connections from Python for the whole test, fixtures included."""
+    attempts = []
+    connect = socket.socket.connect
+
+    def loopback_only(sock, address):
+        # Loopback stays reachable for a local test database (CI runs PostgreSQL there).
+        if sock.family in (socket.AF_INET, socket.AF_INET6) and not is_loopback(address[0]):
+            attempts.append(address)
+            raise OSError("network disabled for this test")
+        return connect(sock, address)
+
+    monkeypatch.setattr(socket.socket, "connect", loopback_only)
+    return attempts
+
+
+@pytest.fixture(autouse=True)
+def hermetic_settings(network_guard, monkeypatch):
+    """Ignore ``.env``, settings and cloud variables, and use only a local test database."""
+    for key in list(os.environ):
+        if key.lower() in CLEARED_ENV:
+            monkeypatch.delenv(key)
+    if not is_local_database(os.environ.get("TEST_DATABASE_URL", "sqlite://")):
+        # A remote TEST_DATABASE_URL would make these tests depend on network and
+        # credentials; this module runs on in-memory SQLite instead.
+        monkeypatch.setenv("TEST_DATABASE_URL", "sqlite://")
     monkeypatch.setitem(Settings.model_config, "env_file", None)
     monkeypatch.setenv("AWS_CONFIG_FILE", "/nonexistent")
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", "/nonexistent")
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
+
+
+@pytest.fixture
+def db_engine(hermetic_settings, db_engine):
+    """The shared engine, created only after the guard and settings above are in place."""
+    return db_engine
 
 
 @pytest.fixture(autouse=True)
@@ -271,8 +314,10 @@ def test_saved_transcript_is_readable_without_the_loopback_check(client, db_engi
         "save_error_draft": True,
         "consent": True,
     }
-    # Not entered as a context manager: no lifespan, same dependency overrides.
-    remote = TestClient(app, client=("203.0.113.7", 50000))
+    # Not entered as a context manager: no lifespan, same dependency overrides. Both
+    # clients send the allowed Host 127.0.0.1, so the peer address is the only difference.
+    remote = TestClient(app, base_url="http://127.0.0.1", client=("203.0.113.7", 50000))
+    assert client.headers["Host"] == "127.0.0.1"
 
     assert remote.post(feedback, json=payload).status_code == 403
     saved = client.post(feedback, json=payload)
@@ -297,34 +342,16 @@ def test_saved_transcript_is_readable_without_the_loopback_check(client, db_engi
     assert remote.get(f"/cards/{card_id}").status_code == 404
 
 
-def is_loopback(host: str) -> bool:
-    if host == "localhost":
-        return True
-    try:
-        return ip_address(host.split("%")[0]).is_loopback
-    except ValueError:
-        return False
-
-
 @pytest.fixture
-def offline(hermetic_settings, monkeypatch):
+def offline(hermetic_settings, network_guard, monkeypatch):
     """No cloud credentials or audio settings, and no outbound network except loopback."""
     monkeypatch.setattr(main, "listening_audio", listening.ListeningAudio())
-    attempts = []
-    connect = socket.socket.connect
-
-    def loopback_only(sock, address):
-        # Loopback stays reachable for a local test database (CI runs PostgreSQL there).
-        if sock.family in (socket.AF_INET, socket.AF_INET6) and not is_loopback(address[0]):
-            attempts.append(address)
-            raise OSError("network disabled for this test")
-        return connect(sock, address)
+    attempts = network_guard
 
     def no_cloud(*args, **kwargs):
         attempts.append(args)
         raise AssertionError("no cloud client may be created")
 
-    monkeypatch.setattr(socket.socket, "connect", loopback_only)
     monkeypatch.setattr(listening.boto3, "client", no_cloud)
     monkeypatch.setattr(urllib.request, "urlopen", no_cloud)
     return attempts

@@ -10,9 +10,11 @@ limits of each control. Details live in [Spoken drills](SPOKEN_DRILLS.md),
 [Study loop](STUDY_LOOP.md#listening-cards) and
 [AWS architecture](AWS_ARCHITECTURE.md#data-and-audio).
 
-The API has no user accounts or authentication. The only access control on
-audio routes is the loopback check described in
-[Storage access](#storage-access), and that check has limits.
+The API has no user accounts or authentication. The only access controls
+are the peer-address checks listed in
+[Routes and their checks](#routes-and-their-checks): the loopback check on
+audio routes and the interview check, and both have the limits described in
+[Storage access](#storage-access). Many routes run no check at all.
 
 The repository has three audio features. All of them are optional:
 
@@ -31,7 +33,7 @@ The repository has three audio features. All of them are optional:
 | Clip `ETag` (SHA-256 of a spoken clip) | Response headers of upload and replay only; recomputed from the clip | Not stored | Not exported | Nothing to delete |
 | Machine transcript | Response body of `POST /study/{card_id}/spoken/transcribe`, sent with `Cache-Control: no-store` | Not stored by the API | Not exported | Nothing to delete in the API. A transcriber a deployment adds receives the clip and may keep its own copy under its own terms |
 | Reviewed transcript and spoken feedback | Response body of `POST /study/{card_id}/spoken/feedback`, sent with `Cache-Control: no-store` | Not stored, unless the request sets `save_error_draft` and `consent` (next row) | Not exported unless stored | Nothing to delete unless stored |
-| Error draft from spoken feedback (`save_error_draft: true` and `consent: true`) | A row in `error_logs`. `attempted` holds `Prompt: <card front>` and `Answer: <reviewed transcript>`; `corrected` holds a rewritten copy of the transcript; `rationale` holds generated notes. It is saved only when the database is PostgreSQL reached over loopback or a Unix socket (`app.db.uses_local_postgres`); otherwise the request returns `403` and nothing is stored. The row is in every database backup taken after it was saved ([Backup and restore](BACKUP_RESTORE.md)) | Until deleted. Discarding the draft keeps its text. Copies in existing backups stay until those backups are deleted | `GET /errors`, `GET /errors/{id}`, `GET /errors/export` and `GET /personal-data/export` (`error_logs`). None of these routes runs the loopback check. See [Who can read a saved transcript](#who-can-read-a-saved-transcript) | `DELETE /errors/{id}`, `DELETE /personal-data/error_logs/{id}` or `POST /personal-data/retention` with `"collection": "error_logs"`. None of them touches existing backups |
+| Error draft from spoken feedback (`save_error_draft: true` and `consent: true`) | A row in `error_logs`. `attempted` holds `Prompt: <card front>` and `Answer: <reviewed transcript>`; `corrected` holds a rewritten copy of the transcript; `rationale` holds generated notes. It is saved only when the database is PostgreSQL reached over loopback or a Unix socket (`app.db.uses_local_postgres`); otherwise the request returns `403` and nothing is stored. The row is in every database backup taken after it was saved ([Backup and restore](BACKUP_RESTORE.md)) | Until deleted. Discarding the draft keeps its text. Copies in existing backups stay until those backups are deleted | `GET /errors`, `GET /errors/{id}`, `GET /errors/export` and `GET /personal-data/export` (`error_logs`). The `/errors` routes never run an access check; the personal-data export runs one only in the cases listed in [Routes and their checks](#routes-and-their-checks). See [Who can read a saved transcript](#who-can-read-a-saved-transcript) | `DELETE /errors/{id}`, `DELETE /personal-data/error_logs/{id}` or `POST /personal-data/retention` with `"collection": "error_logs"`, none of which runs an access check. None of them touches existing backups |
 | Card approved from that draft | A row in `cards`. With default values, `POST /errors/{id}/approve` sets the front to `Correct: <attempted>`, which contains the transcript, and the back to `corrected` | Until deleted, plus existing backups | Card routes and exports, including `/cards`, `/cards/{id}`, `/decks/{id}/due`, `/study/next`, `/errors/export` and `/personal-data/export` | `DELETE /errors/{id}?delete_card=true`, `DELETE /personal-data/error_logs/{id}` and retention delete the draft and its card. Plain `DELETE /errors/{id}` keeps the card; delete it with `DELETE /cards/{id}` |
 | Synthesized reference audio (Polly cache) | Memory of the worker, keyed by region, voice and SHA-256 of the text (`app/listening.py`) | 24 hours, at most 64 clips per worker. Expired clips are dropped on the next reference audio request while Polly is enabled and configured. Lost when the process stops | Not exported. It contains synthesized speech of card text, not learner voice | Not removed by card deletion or the personal-data erase. It expires, is evicted or is lost on restart. Because the key is the text, a card whose text changed no longer reaches the old clip, and any card with the same text, region and voice reuses it |
 | Text sent to Polly | Amazon Polly in `POLLY_REGION`, on cache misses only | Governed by AWS terms | Not applicable | Not applicable. Every eligible card's `back` can be sent, including a card approved from an error draft (a technical draft is approved as `interview_phrase` by default, which is eligible for pronunciation audio). Enable Polly only for text you may send to AWS |
@@ -39,11 +41,16 @@ The repository has three audio features. All of them are optional:
 
 The code sends learner recordings out of the API process in three ways:
 replay, the audio export and a transcriber. The repository ships no
-transcriber, and the pronunciation clip is never sent to one. A transcriber that a deployment
-adds receives a spoken clip only after a per-request
-`Transcription-Opt-In: true` bound to the replayed clip with `If-Match`.
-Replay and the audio export go to whichever client passes the loopback check,
-which is not necessarily a direct local client.
+transcriber, and the pronunciation clip is never sent to one. A transcriber
+that a deployment adds receives a spoken clip only when that request carries
+`Transcription-Opt-In: true` and an `If-Match` equal to the `ETag` (SHA-256)
+of the clip held by the worker that serves it. The upload response already
+returns that `ETag`, so a client can send a clip for transcription right
+after uploading it: the server does not check that the clip was replayed
+first. Replaying before transcribing is a client-side practice, not a
+server control. Replay, transcription and the audio export go to whichever
+client passes the loopback check, which is not necessarily a direct local
+client.
 
 ### Several workers
 
@@ -55,6 +62,16 @@ every limit on this page is per worker. The default `uvicorn` command
   that serves it. With several workers it can leave out current clips that
   another worker holds. Run one worker if an export must contain every
   current clip.
+- **A new take does not reach other workers.** An upload keeps the card's
+  revision and replaces only the clip held by the worker that received it.
+  If worker A holds a clip and worker B then receives a new take for the
+  same card, A keeps the earlier take under the same revision. Every check
+  compares only the card revision, which is valid for both takes, so
+  requests that reach A can still replay and export the earlier take, and
+  transcribe it with that take's `ETag`, until it expires (one hour), is
+  evicted or A stops. Delete the recording (which rotates the revision)
+  before recording again if the earlier take must stop being served, or run
+  one worker.
 - **Deletion.** A deletion, or an edit that discards a clip, commits a new
   revision for the card in the database (or removes the card row) and drops
   the copy held by the worker that handled the request. The bytes of a copy
@@ -62,22 +79,24 @@ every limit on this page is per worker. The default `uvicorn` command
   until they expire (one hour), are evicted or the process stops.
 - **Serving after a deletion.** Replay, transcription and export reread the
   card row as their last step and refuse a clip whose revision no longer
-  matches, in any worker. A short window remains between that reread and
+  matches, in any worker. They do not detect a replaced take, as described
+  above, because a new take keeps the revision. A short window remains between that reread and
   the first byte written; a change committed inside it is not seen. See
   [Residual window](#residual-window).
 
 ### Who can read a saved transcript
 
 The spoken drill routes, including `POST /study/{card_id}/spoken/feedback`,
-run the loopback check. The routes that read a saved draft or the card
-approved from it do not. Once a reviewed transcript is saved as an error
-draft, any client that can reach the API can read it:
+run the loopback check. The `/errors` and card routes that read a saved
+draft or the card approved from it run no check. Once a reviewed transcript
+is saved as an error draft, any client that can reach the API can read it:
 
 - `GET /errors`, `GET /errors/{id}` and `GET /errors/export` return
   `attempted` (with the transcript) and `corrected` (a rewritten copy).
 - `GET /personal-data/export` returns the same `error_logs` columns. It runs
-  the loopback check only for `include_recordings=true` or when interview
-  sessions are present.
+  an access check only for `include_recordings=true` or when the database
+  holds an interview session (see
+  [Routes and their checks](#routes-and-their-checks)).
 - After `POST /errors/{id}/approve` with default values, the transcript is
   in the card's front, so `GET /cards`, `GET /cards/{id}`,
   `GET /decks/{id}/due` and `GET /study/next` return it.
@@ -91,13 +110,11 @@ server configured to log statements with parameters can record the draft.
 
 ## Storage access
 
-- **The loopback check.** Recording upload, replay and deletion,
-  transcription, spoken feedback, pronunciation comparison, reference audio,
-  `DELETE /personal-data/recordings/{card_id}` and the audio export call
-  `require_loopback` (`app/pronunciation.py`). It returns `403` unless the
-  TCP peer is `127.0.0.1` or `::1`, the request URL host is `127.0.0.1`,
-  `::1` or `localhost`, and the request carries no `Forwarded`, `Via`,
-  `X-Forwarded-*` or known client-IP header.
+- **The loopback check.** `require_loopback` (`app/pronunciation.py`)
+  returns `403` unless the TCP peer is `127.0.0.1` or `::1`, the request URL
+  host is `127.0.0.1`, `::1` or `localhost`, and the request carries no
+  `Forwarded`, `Via`, `X-Forwarded-*` or known client-IP header. Which
+  routes call it is listed in [Routes and their checks](#routes-and-their-checks).
 - **Known limit: it cannot prove a direct connection.** The check sees only
   the peer address, the host and the headers that arrive. A process on the
   same host that connects over loopback, such as a local reverse proxy or a
@@ -111,14 +128,10 @@ server configured to log statements with parameters can record the draft.
   described in [Personal data controls](PERSONAL_DATA.md#temporary-pronunciation-recordings).
 - **Docker Compose.** The published port is bound to `127.0.0.1` on the host
   and forwards into the container, where, with Docker's default networking,
-  the API sees a non-loopback peer and returns `403` for the routes above. Run audio requests from inside the
+  the API sees a non-loopback peer and returns `403` for every route that
+  runs the loopback check. Run audio requests from inside the
   `api` container, as shown in
   [Personal data controls](PERSONAL_DATA.md#temporary-pronunciation-recordings).
-- **Routes without the check.** Decks, cards, study (`/study/next`, reveal,
-  grade), `/errors`, `/personal-data/export` without recordings and the
-  other personal-data deletions do not run it. Text derived from audio, such
-  as a [saved transcript](#who-can-read-a-saved-transcript), is reachable
-  through them.
 - **Caching headers.** Replay, the reference audio, transcripts, spoken
   feedback and the audio export use `Cache-Control: no-store`. That asks
   clients and caches not to store the response; it does not stop a client
@@ -130,6 +143,45 @@ server configured to log statements with parameters can record the draft.
   save it with
   [`scripts/save_private_export.py`](PERSONAL_DATA.md#save-an-export-on-the-host),
   which writes a mode `0600` file.
+
+### Routes and their checks
+
+Every route falls in one of these groups (the audio export with interview
+sessions present is in the first two):
+
+- **Loopback check** (`require_loopback`, no exception):
+  `POST /study/{card_id}/audio`; under `/study/{card_id}/pronunciation`,
+  `POST /audio`, `POST`, `GET` and `DELETE /recording` and `POST /compare`;
+  under `/study/{card_id}/spoken`, `POST`, `GET` and `DELETE /recording`,
+  `POST /transcribe` and `POST /feedback`;
+  `GET /personal-data/export?include_recordings=true`; and
+  `DELETE /personal-data/recordings/{card_id}`.
+- **Interview check** (`app.interviews.require_interview_request`): the
+  loopback check, which also accepts the Docker Compose gateway as the peer
+  when `INTERVIEW_TRUST_COMPOSE_GATEWAY=true` and the container has exactly
+  one default gateway, plus a same-origin `Origin` header when one is sent.
+  It applies to every `/interviews` route, to
+  `DELETE /personal-data/interview_sessions/{session_id}`, and to
+  `GET /personal-data/export`, with or without `include_recordings`,
+  whenever the database holds at least one interview session. With
+  `include_recordings=true` the export runs the loopback check first, so the
+  gateway exception does not help there. `GET /analytics/progress` runs an
+  equivalent check.
+- **No check.** Everything else, including: decks, cards (`GET /cards`,
+  `GET`, `PUT` and `DELETE /cards/{id}`), `/decks/{id}/due`, templates,
+  sources, `/reviews`, `/analytics/learning`, card generation,
+  `/study/next`, `POST /study/{card_id}/reveal` and
+  `POST /study/{card_id}/grade`; every `/errors` route, including
+  `GET /errors/{id}`, `GET /errors/export`, approve and `DELETE /errors/{id}`;
+  `GET /personal-data/export` without `include_recordings` while the
+  database holds no interview session; `DELETE /personal-data/{collection}/{id}`
+  for `decks`, `cards`, `reviews`, `error_logs` and `sources`; and
+  `POST /personal-data/retention`.
+
+So text derived from audio, such as a
+[saved transcript](#who-can-read-a-saved-transcript), is reachable through
+routes without a check. Deleting a card or deck through them also discards
+that card's clips in the serving worker, without a check.
 
 ### Residual window
 
@@ -144,8 +196,10 @@ the encoded entries also run in it. Transcription has the same window
 between its last recheck and the adapter's first socket write, and the API
 then discards the transcript with `409`, although the provider may already
 have the audio. So a clip can still be served after a revision change
-commits. What the code does is refuse the old clip in every request whose
-final reread starts after the change commits, in any worker. See
+commits. What the code does is refuse a clip whose revision changed in
+every request whose final reread starts after the change commits, in any
+worker. A replaced take keeps the revision and is not refused; see
+[Several workers](#several-workers). See
 [Residual window](SPOKEN_DRILLS.md#residual-window) and
 [Personal data controls](PERSONAL_DATA.md#temporary-pronunciation-recordings).
 
@@ -205,14 +259,17 @@ messages for them, without provider details.
 | Transcription disabled | `503` | Type the transcript |
 | Transcription error, timeout, empty, too long or non-text result | `503` | Type the transcript |
 | Card edited or deleted during transcription | `409` | Record again. The transcript was discarded |
-| Clip replaced since replay | `412` | Replay the new clip and try again |
+| `If-Match` differs from the `ETag` of the clip the serving worker holds (for example, the clip was replaced from another tab) | `412` | Replay the current clip and try again with its `ETag` |
 | Request fails the loopback check | `403` | Send the request from the same host without a proxy, or use the text path |
 
 These cases are exercised in `tests/test_listening.py`,
 `tests/test_spoken.py`, `tests/test_pronunciation.py` and
 `tests/test_audio_limits.py`. The tests in `tests/test_audio_limits.py`
-ignore any local `.env` file and cloud variables, so they run the same on
-every checkout.
+ignore any local `.env` file, settings variables (matched without regard to
+case) and cloud variables, refuse non-loopback connections from Python
+before any fixture runs, and fall back to in-memory SQLite when
+`TEST_DATABASE_URL` points at a non-local host, so they run the same on
+every checkout without network or credentials.
 
 ## Learning without audio or cloud credentials
 

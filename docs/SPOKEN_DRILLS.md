@@ -17,10 +17,11 @@ kinds.
    include an `ETag`, the SHA-256 of the exact clip bytes. Recordings are kept
    in memory for up to one hour, as described in
    [Personal data controls](PERSONAL_DATA.md#temporary-pronunciation-recordings).
-2. **Transcribe (optional).** Replay the clip first. Then send
-   `POST /transcribe` with the header `Transcription-Opt-In: true` and
-   `If-Match` set to the `ETag` from that replay (or from the upload). The
-   opt-in applies only to that request and that clip. Without the opt-in
+2. **Transcribe (optional).** Replaying the clip first is recommended, but
+   the server does not check that it happened. Send `POST /transcribe` with
+   the header `Transcription-Opt-In: true` and `If-Match` set to the `ETag`
+   from a replay or from the upload. The opt-in applies only to that request
+   and to the clip whose SHA-256 matches `If-Match` in the serving worker. Without the opt-in
    header, the API returns `422`. Without `If-Match`, it returns `428`. If the
    clip was replaced since (for example, from another tab), it returns `412`;
    replay the new clip and try again. In all of these cases no audio is sent
@@ -82,7 +83,9 @@ even when that writer could not remove this worker's cached copy.
   is sent, the API first copies the clip from memory and then rechecks the
   card row, as the last step before the first byte goes out. Clips are cached
   under the revision, so a revision that is still current after the copy
-  proves the copied bytes are current. An edit or deletion committed before
+  shows the copied bytes are the clip this worker holds for that revision.
+  A new upload keeps the revision, so it does not invalidate an earlier take
+  held by another worker (see Limits). An edit or deletion committed before
   the recheck, in any worker, makes the replay return `404` without the
   bytes. That includes a change committed after the clip was copied.
 - **Transcription.** The API checks `If-Match` against the cached clip and
@@ -156,6 +159,13 @@ Limits:
   revision changes (apart from the window above, for a recheck that already
   ran), but its bytes stay in that worker's memory until they expire (one
   hour), are evicted or the process stops.
+- An upload keeps the card's revision and replaces the clip only in the
+  worker that received it. Another worker that still holds an earlier take
+  for the same card keeps replaying, exporting and transcribing it (with its
+  own `ETag`) until it expires, is evicted or that process stops, because
+  the rechecks see the same revision. Delete the recording before recording
+  again, or run one worker, if that matters. See
+  [Audio privacy and limits](AUDIO_PRIVACY.md#several-workers).
 - The rechecks compare revisions only. A raw SQL write that changes a drill's
   text without rotating `spoken_revision` is not detected; edit cards through
   the API.
