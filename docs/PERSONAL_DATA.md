@@ -8,8 +8,9 @@ private text. Store it with the same access controls as a database backup.
   service configuration. Use a database backup for restoration.
 - `DELETE /personal-data/{collection}/{id}` accepts a row ID from the snapshot.
   A deck removes its linked cards. A source or error log removes cards with
-  verified approval provenance. Removing a card removes its reviews and its
-  current local recordings. A missing row returns 404.
+  verified approval provenance. Removing a card removes its reviews and the
+  serving worker's copies of its recordings; other workers refuse their copies
+  afterwards (see [Audio privacy](AUDIO_PRIVACY.md)). A missing row returns 404.
 - `POST /personal-data/retention` deletes matching rows immediately. Send
   `collection` as `reviews` or `error_logs` and `before` as an ISO 8601
   timestamp with a timezone. The cutoff is exclusive. Error logs without a
@@ -84,15 +85,21 @@ the receipt and checking that the draft still matches the deck.
 
 ## Temporary pronunciation recordings
 
+For every audio artifact and derivative (saved transcripts, the Polly cache)
+with its retention, access checks, export and deletion, see
+[Audio privacy and limits](AUDIO_PRIVACY.md).
+
 A card can hold one current pronunciation clip and, separately, one current
 [spoken drill](SPOKEN_DRILLS.md) clip. The two kinds use separate in-memory
 stores, each with its own 32-clip limit per worker, so recording, replaying,
-deleting or evicting one never touches the other. The controls below cover
-both.
+deleting through the per-kind route or evicting one does not touch the other.
+The controls below cover both.
 
 For a JSON export with audio, call
-`GET /personal-data/export?include_recordings=true` directly over loopback.
-The response uses format version 2 and adds `data.recordings`. Each entry
+`GET /personal-data/export?include_recordings=true` over loopback. The response
+uses format version 2 and adds `data.recordings` with the clips held by the
+worker that serves the request; clips held only by other workers are left
+out. Each entry
 contains the card ID, media type and base64-encoded audio bytes. Spoken drill
 clips also carry `"kind": "spoken"`; pronunciation entries have no `kind`
 field. Card revisions themselves are not exported. The regular version 1
@@ -107,9 +114,12 @@ Each clip uses the same check as its replay: `current_pronunciation_clip` for
 pronunciation clips and `current_spoken_clip` (also used by transcription) for
 spoken clips. Revisions are never `NULL` and never reused, so a card deleted
 and re-created with the same ID, even by raw SQL, never matches a clip cached
-for the deleted card. A clip of
-a card edited or deleted after the snapshot, in any worker, is left out, even
-though the card itself can still appear in the snapshot's `cards` table. The
+for the deleted card. A clip whose revision was rotated (by an erase or by a
+[rotating card edit](AUDIO_PRIVACY.md#card-edits)) or whose card was deleted
+after the snapshot, in any worker, is left out, even though the card itself
+can still appear in the snapshot's `cards` table. An older take that the
+serving worker holds is still exported if another worker received a newer
+take, since an upload keeps the revision. The
 snapshot transaction ends before the response is sent, and no lock is held
 while the body is built. A short window remains between those rereads and the
 first byte: only the remaining rereads and a join of the already-encoded
@@ -117,19 +127,25 @@ entries run in it. A change that commits inside it is not seen, and the export
 is then ordered before the change, like any read that finished before a write.
 
 Delete the current clips with `DELETE /personal-data/recordings/{card_id}`
-over direct loopback. This removes both the pronunciation clip and the spoken
-drill clip of that card, and rotates both card revisions so copies held by
-other workers become unreachable. The card and its reviews are preserved. If
-the serving worker holds neither clip, the API still rotates both revisions,
-so a copy that another worker holds can no longer be replayed, transcribed or
-exported, and then returns 404. Deleting the card
-or a verified parent also discards both clips. Changing the card's
-pronunciation reference, deck or kind discards both previous clips; changing
-only its front discards the previous spoken clip.
+over loopback. This removes the serving worker's pronunciation and spoken
+drill clips of that card and rotates both card revisions, so rechecks that
+start after the commit refuse copies held by other workers. The card and its
+reviews are preserved. If the serving worker holds neither clip, the API
+still rotates both revisions and then returns 404. A copy that another worker
+holds stays in its memory until it expires, is evicted or the process stops,
+and a request whose final recheck already ran can still deliver it (see
+[Residual window](SPOKEN_DRILLS.md#residual-window)). Deleting the card or a
+verified parent has the same effect for both clips. Changing the card's
+pronunciation reference, deck or kind rotates both revisions; changing only
+its front rotates the spoken one. Other edits, such as `explanation`,
+`accepted_answers` or `source_label` alone, rotate neither, and the clips stay
+available on the worker that holds them (see
+[Card edits](AUDIO_PRIVACY.md#card-edits)).
 
 With Docker Compose, run these commands from the project directory. The
-published host port forwards connections into the container, where the API
-sees a non-loopback peer and returns 403. Run the request from inside the
+published host port forwards connections into the container, where these
+recording routes, which have no gateway exception, see a non-loopback peer
+and return 403. Run the request from inside the
 `api` service to reach its loopback interface. The export file is written
 on the host.
 
@@ -171,13 +187,15 @@ with urlopen(Request(url, method="DELETE")) as response:
 
 The loopback check rejects forwarding headers, including `Forwarded`,
 `X-Forwarded-*`, `Via`, and known client-IP headers. A local proxy that
-strips all such headers is indistinguishable from a direct local client.
-Keep these routes off reverse proxies.
+connects over loopback, sends `Host: localhost` and strips all such headers
+is indistinguishable from a direct local client, so the API cannot verify a
+direct connection. Keep these routes off reverse proxies.
 
-The in-memory store expires clips after one hour, evicts older clips at
-capacity, and clears them on process shutdown. Backups restore the database
-only. Save the audio export before expiry if you need a portable copy. Decode
-`audio_base64` to recover the original bytes.
+Each worker's in-memory store expires clips one hour after upload, evicts
+the least recently used clips at capacity, and clears them on process
+shutdown. Backups restore the database only. Save the audio export before
+expiry if you need a portable copy. Decode `audio_base64` to recover the
+original bytes.
 
 ## Historical derivatives
 

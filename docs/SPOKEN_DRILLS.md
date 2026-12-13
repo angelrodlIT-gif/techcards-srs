@@ -6,58 +6,73 @@ Create them from the built-in templates (`net-vpc`, `net-subnetting`,
 `net-dns`, `net-tcp-handshake`, `star-troubleshooting`, `star-collaboration`)
 with `POST /templates/{template_id}/cards`.
 
-All routes live under `/study/{card_id}/spoken` and require a direct loopback
-connection, like pronunciation practice. They return `409` for other card
-kinds.
+All routes live under `/study/{card_id}/spoken` and run the loopback check,
+like pronunciation practice (see its
+[limits](AUDIO_PRIVACY.md#access-controls)). Once that check passes, they
+return `409` for other card kinds.
 
 1. **Record and replay.** With the learner's consent, send the audio bytes to
    `POST /recording` with `Recording-Consent: true` and an audio content type
    (WebM, Ogg, WAV, MPEG, or MP4, up to 512 KiB). Use `GET /recording` to
    replay and `DELETE /recording` to discard it. Upload and replay responses
    include an `ETag`, the SHA-256 of the exact clip bytes. Recordings are kept
-   in memory for up to one hour, as described in
+   in the memory of the worker that received the upload for up to one hour,
+   as described in
    [Personal data controls](PERSONAL_DATA.md#temporary-pronunciation-recordings).
-2. **Transcribe (optional).** Replay the clip first. Then send
-   `POST /transcribe` with the header `Transcription-Opt-In: true` and
-   `If-Match` set to the `ETag` from that replay (or from the upload). The
-   opt-in applies only to that request and that clip. Without the opt-in
-   header, the API returns `422`. Without `If-Match`, it returns `428`. If the
-   clip was replaced since (for example, from another tab), it returns `412`;
-   replay the new clip and try again. In all of these cases no audio is sent
-   anywhere. Only the spoken clip is ever sent, never the card's pronunciation
-   clip. The response contains the machine `transcript` and `check_terms`.
-   These are reference acronyms or STAR parts missing from the transcript.
-   Speech recognition often mishears them. The transcript is not stored.
+2. **Transcribe (optional).** Replaying the clip first is recommended; the
+   server does not check that it happened. Send `POST /transcribe` with
+   `Transcription-Opt-In: true` and `If-Match` set to an `ETag` from a replay
+   or the upload. Without the opt-in header, the API returns `422`; with no
+   transcriber configured, `503`. If the serving worker holds no current clip,
+   it returns `404`. Otherwise, without `If-Match` it returns `428`, and with
+   an `ETag` that differs from the serving worker's clip (for example, after
+   another tab uploaded a new take to the same worker) it returns `412`. A
+   request that gets one of these codes reaches no transcriber. `412` needs the
+   newer take on the serving worker: a worker that still holds an older take
+   transcribes it when sent that take's `ETag`, and a take uploaded after the
+   API captured the clip can be missed (see
+   [Several workers and replaced takes](AUDIO_PRIVACY.md#several-workers-and-replaced-takes)).
+   Only the spoken clip is sent, not the card's pronunciation clip
+   (`app/main.py:transcribe_spoken_recording`). The response contains the
+   machine `transcript` and `check_terms`: reference acronyms or STAR parts
+   missing from the transcript, which speech recognition often mishears. The
+   API does not store the transcript.
 3. **Correct the text.** Edit the transcript, or type it from scratch if you
    skipped recording or transcription, or if transcription failed (`503`).
 4. **Get feedback.** Send `POST /feedback` with the corrected `transcript` and
    `"transcript_reviewed": true`. Without it, the API returns `422`. The API
-   applies the offline [interview rubric](INTERVIEWS.md) to that text only. It
-   stores nothing and calls no remote service.
+   applies the offline [interview rubric](INTERVIEWS.md) to that text only and
+   calls no remote service. Without step 5 it stores nothing.
 5. **Log a mistake (optional).** Add `"save_error_draft": true` and
    `"consent": true` to also create a draft error log, as
    `POST /errors/suggest` does. The response includes `error_suggestion`.
    Review and approve it with `POST /errors/{id}/approve`. See the
    [error log](STUDY_LOOP.md#error-log--interview-remediation-loop-errors).
    The draft has the same local PostgreSQL requirement as `/errors/suggest`.
+   Routes without a loopback check can read it; see
+   [Audio privacy and limits](AUDIO_PRIVACY.md#access-controls).
 6. Grade the card with `POST /study/{card_id}/grade`.
 
 ## Spoken clips, pronunciation clips and card edits
 
 - Each card holds at most one current spoken clip, separate from its
   pronunciation clip. The two kinds live in separate stores with independent
-  32-clip limits per worker. Recording, replaying, deleting or evicting a
-  spoken clip never reads, replaces, deletes or evicts a pronunciation clip,
-  and vice versa.
+  32-clip limits per worker. Recording, replaying, deleting
+  (`DELETE /recording`) or evicting a spoken clip does not read, replace,
+  delete or evict a pronunciation clip, and vice versa.
+  `DELETE /personal-data/recordings/{card_id}` removes both.
 - Spoken clips are cached under the card ID and the card's spoken revision,
-  which is stored in the database. Editing the card's front, back, kind or
-  deck rotates that revision in the same transaction as the edit. Other edits,
-  such as the explanation, keep the current clip. `DELETE /recording` and
+  which is stored in the database. `PUT /cards/{id}` rotates that revision, in
+  the same transaction as the edit, only when it changes the front, back, kind
+  or deck. Other edits (for example only `explanation`) keep the clip
+  available on the worker that holds it; see
+  [Card edits](AUDIO_PRIVACY.md#card-edits). `DELETE /recording` and
   `DELETE /personal-data/recordings/{card_id}` also rotate it. Deleting the
   card removes the row.
-- An upload that started before such a change is rejected with `409`; record
-  again. The edit's cleanup removes only the previous revision's clip, so an
-  upload accepted after the edit is never deleted.
+- An upload whose card's spoken revision rotates before the upload stores the
+  clip is rejected with `409`; record again. The edit's cleanup removes only
+  the previous revision's clip, so it does not delete an upload accepted after
+  the edit.
 
 ## Consistency model
 
@@ -65,10 +80,14 @@ The API never holds a database transaction or lock while a clip is replayed,
 exported or sent to a transcriber, on SQLite or on PostgreSQL. Instead, every
 use of a clip rereads the card row in its own short transaction (a *recheck*)
 and uses the clip only if the row still exists with the same spoken revision.
-A missing row returns `404 Card not found`; a changed revision returns
-`404 Recording not found`. Because the recheck reads the database, it sees changes
-committed by any worker process and by writes that bypass the API (raw SQL),
-even when that writer could not remove this worker's cached copy.
+For replay and the `before_send` recheck, a missing row returns
+`404 Card not found` and a changed revision `404 Recording not found`; the
+export leaves the clip out. Because the recheck reads the database, it sees
+deletions and revision rotations committed by any worker process and by raw
+SQL. It does not compare the clip bytes with any store, and an upload keeps
+the revision, so it does not detect a take replaced on this worker after the
+capture or held by another worker (see
+[Several workers and replaced takes](AUDIO_PRIVACY.md#several-workers-and-replaced-takes)).
 
 - **One check for every path.** Replay, transcription (before the first
   byte and after the provider returns) and the personal-data export all run
@@ -80,34 +99,43 @@ even when that writer could not remove this worker's cached copy.
   and both revision columns are `NOT NULL`.
 - **Replay** (spoken and pronunciation). Nothing is read when the endpoint returns. When the response
   is sent, the API first copies the clip from memory and then rechecks the
-  card row, as the last step before the first byte goes out. Clips are cached
-  under the revision, so a revision that is still current after the copy
-  proves the copied bytes are current. An edit or deletion committed before
-  the recheck, in any worker, makes the replay return `404` without the
-  bytes. That includes a change committed after the clip was copied.
+  card row, as the last step before the first byte goes out. A revision that
+  is still current after the copy shows the bytes were cached under the
+  current revision, not that they are the latest take. A deletion or a
+  rotating edit committed before the recheck, in any worker, makes the replay
+  return `404` without the bytes, also when it commits after the copy (a
+  request that starts after a kind change that makes the card ineligible gets
+  `409`). A non-rotating edit keeps the replay available on the worker that
+  holds the clip.
 - **Transcription.** The API checks `If-Match` against the cached clip and
   passes a `before_send` callback to the transcriber. The adapter builds its
   request, then calls `before_send` right before it writes the first byte of
-  audio. The callback rechecks the card row. A change committed before that
-  recheck returns `404`, and nothing is sent. A call that has started cannot
-  be recalled. If the card is edited or deleted while the transcriber runs,
-  the provider may already have received the audio. When the call returns,
-  the API rechecks again, discards the transcript and returns `409`; the text
-  is never returned or stored. The API also discards the result (`503`) of an
-  adapter that never calls `before_send`.
+  audio. The callback rechecks the card row for the clip captured before the
+  `If-Match` check; it does not reread the store. A deletion or a rotating
+  edit committed before that recheck, in any worker, returns `404`, and
+  nothing is sent. A call that has started cannot be recalled. If a deletion
+  or a rotating edit commits while the transcriber runs, the provider may
+  already have received the audio; when the call returns, the API rechecks
+  again, discards the transcript and returns `409` without returning or
+  storing the text. A non-rotating edit during the call does not change the
+  revision, and the API returns the transcript (`200`). The API also discards
+  the result (`503`) of an adapter that does not call `before_send`.
 - **Personal-data export.** With `include_recordings=true`, the tables come
   from a snapshot, but clips are captured only when the response is sent.
-  Each clip is then rechecked against a fresh read of its card row, and a
-  clip whose card was edited or deleted after the snapshot, in any worker, is
+  Only clips held by the serving worker are candidates. Each is then
+  rechecked against a fresh read of its card row, and a clip whose revision
+  was rotated or whose card was deleted after the snapshot, in any worker, is
   left out. See [Personal data controls](PERSONAL_DATA.md#temporary-pronunciation-recordings).
 - **Erase.** `DELETE /recording` and `DELETE /personal-data/recordings/{card_id}`
-  serve no audio. They rotate the spoken revision, so every later recheck in
-  any worker fails for copies cached under the old revision. The personal-data
-  erase rotates it even when the serving worker holds no clip.
+  serve no audio. They rotate the spoken revision, so rechecks that start
+  after the commit, in any worker, fail for copies cached under the old
+  revision; those copies stay in memory until expiry, eviction or restart. The
+  personal-data erase rotates it even when the serving worker holds no clip.
 - **Paths that never send audio.** Feedback uses only the reviewed text.
-  Eviction and expiry only drop clips. Card edits and deletions rotate the
-  revision or remove the row in their own transaction, and source deletion
-  only sets `cards.source_id` to `NULL`, which keeps the drill and its clip.
+  Eviction and expiry only drop clips. Rotating card edits rotate the
+  revision and card deletions remove the row, each in its own transaction;
+  non-rotating edits change neither. Source deletion only sets
+  `cards.source_id` to `NULL`, which keeps the drill and its clip.
 - **Writes never wait for a clip in use.** Since no lock is held while a clip
   is used, an edit or deletion of the card being transcribed commits at once.
   So do writes to other cards and writes that cascade to card rows, such as
@@ -119,7 +147,8 @@ even when that writer could not remove this worker's cached copy.
 This is a deliberate trade-off. Locking the card for the whole provider call
 would close the window in which a deletion can commit while audio is in
 flight, but writes would then wait on a remote service. Instead, the window is
-limited to a call that already started, and its result is discarded.
+limited to a call that already started, and after a deletion or a rotating
+edit its result is discarded.
 
 ### Residual window
 
@@ -132,8 +161,8 @@ first byte written. A change that commits inside it is not seen:
   before the change, as for any read that finished before a write.
 - **Transcription.** The window runs from the end of `before_send` to the
   adapter's first socket write, which should be the next step. The provider
-  may receive the audio. The API still discards the transcript and returns
-  `409`.
+  may receive the audio. For a deletion or a rotating edit, the API still
+  discards the transcript and returns `409`.
 - **Personal-data export.** The window runs from the end of each clip's
   recheck to the moment the server writes the response. The rechecks of the
   remaining clips and a join of the already-encoded entries run in it, with
@@ -152,8 +181,13 @@ Limits:
 
 - Recordings live in the memory of the worker that received them, so replay
   across requests needs requests to reach that worker. A copy that another
-  worker still holds is never served after the revision changes and expires
-  on its own (one hour) or is evicted.
+  worker still holds is refused by rechecks that start after the revision
+  changes, but its bytes stay until they expire (one hour), are evicted or
+  the process stops.
+- An upload keeps the revision and replaces the clip only on the worker that
+  received it. Another worker that holds an earlier take keeps serving,
+  exporting and transcribing it (with that take's `ETag`); see
+  [Several workers and replaced takes](AUDIO_PRIVACY.md#several-workers-and-replaced-takes).
 - The rechecks compare revisions only. A raw SQL write that changes a drill's
   text without rotating `spoken_revision` is not detected; edit cards through
   the API.
@@ -175,7 +209,9 @@ provider is treated the same way.
 
 A provider should bound each network call with a timeout. A remote provider
 receives the recording bytes, so use it only for audio you may send to that
-service. Feedback stays offline in every case.
+service. Feedback calls no remote service. See
+[Audio privacy and limits](AUDIO_PRIVACY.md) for retention, access checks,
+quotas and who can read a transcript saved with `save_error_draft`.
 
 ## Schema
 

@@ -109,8 +109,10 @@ clips in RAM, capped at 512 KiB each. Clips are reused by transcript, region
 and voice, expire after 24 hours and are purged on the next enabled audio
 request. Least recently used clips are evicted at capacity. Restarting the
 worker clears both the cache and budget. Use one worker for a single shared
-limit. Deleted or edited cards stop serving the old clip for that card, but
-the bytes may remain in memory until expiry, eviction, or restart.
+limit. A deleted card, or one whose transcript (`back`) changed, no longer
+gets the old clip, but the bytes may remain in memory until expiry, eviction,
+or restart, and a card with the same transcript, region and voice reuses
+them. See [Audio privacy and limits](AUDIO_PRIVACY.md).
 
 ## Read-only template catalog (`/templates`)
 
@@ -146,25 +148,32 @@ with references up to 1,000 characters, use `/study/{card_id}/pronunciation`:
   feedback compares the supplied text. Listen to the recording to assess your
   speech, then use the study grade endpoint to self-grade.
 
-These endpoints require a direct loopback connection to the API process.
-Forwarded requests and requests arriving through the Docker bridge are
-rejected. For local clients on the host, run the API directly on loopback.
-Recording bytes stay in the serving worker's memory for up to one hour, with
+These endpoints run the loopback check
+([limits](AUDIO_PRIVACY.md#access-controls)). Requests with forwarding
+headers and requests arriving through the Docker bridge are rejected. For
+local clients on the host, run the API directly on loopback. Recording bytes
+stay in the memory of the worker that received them for up to one hour, with
 a limit of 32 pronunciation clips per worker. Spoken drill clips have their
-own separate limit, so they never evict pronunciation clips. Use one worker if
-you need to replay across requests. Changing the reference, deck, or kind, or
-deleting the card, makes its prior clips inaccessible. Superseded bytes expire
-from memory or are evicted. Restarting the worker clears its recordings.
+own separate limit, so they do not evict pronunciation clips. Use one worker
+if you need to replay across requests. Changing the reference, deck, or kind,
+or deleting the card, rotates or removes the revision, so rechecks that start
+afterwards refuse the prior clips on any worker; other edits keep them on the
+worker that holds them ([card edits](AUDIO_PRIVACY.md#card-edits)).
+Superseded bytes stay until they expire or are evicted. Restarting the worker
+clears its recordings.
 
 Clips are cached under the card's `pronunciation_revision`, which is never
 `NULL` and is random per row (also for rows inserted by raw SQL, so a card
 re-created with a deleted card's ID never matches its clip). `GET /recording`
 uses the same send-time check as spoken replay
 ([consistency model](SPOKEN_DRILLS.md#consistency-model)): the clip is copied
-first and the card row is reread right before the first byte goes out, so an
-edit, deletion or erase committed by then in any worker returns `404` with no
-audio. `POST /compare` serves no audio; it only reports whether a clip is
-cached.
+first and the card row is reread right before the first byte goes out, so a
+change to the reference, deck or kind, a deletion or an erase committed by
+then in any worker returns `404` with no audio (a request that starts after a
+kind change that makes the card ineligible gets `409`). Other edits, such as
+the front or the explanation, keep the clip on the worker that holds it
+([card edits](AUDIO_PRIVACY.md#card-edits)). `POST /compare` serves no audio;
+it only reports whether the serving worker holds a clip.
 
 ## Spoken drills
 
