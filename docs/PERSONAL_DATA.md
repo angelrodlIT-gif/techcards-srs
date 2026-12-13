@@ -107,25 +107,30 @@ Each clip uses the same check as its replay: `current_pronunciation_clip` for
 pronunciation clips and `current_spoken_clip` (also used by transcription) for
 spoken clips. Revisions are never `NULL` and never reused, so a card deleted
 and re-created with the same ID, even by raw SQL, never matches a clip cached
-for the deleted card. A clip of
-a card edited or deleted after the snapshot, in any worker, is left out, even
-though the card itself can still appear in the snapshot's `cards` table. The
+for the deleted card. A clip whose
+card was deleted, or whose revision was rotated, after the snapshot and before
+that clip's recheck, in any worker, is left out, even though the card itself
+can still appear in the snapshot's `cards` table. The
 snapshot transaction ends before the response is sent, and no lock is held
 while the body is built. A short window remains between those rereads and the
 first byte: only the remaining rereads and a join of the already-encoded
-entries run in it. A change that commits inside it is not seen, and the export
-is then ordered before the change, like any read that finished before a write.
+entries run in it. A change that commits inside it is not reflected in the
+clips already rechecked. Rechecks run per clip, so if a change that rotates
+both revisions of a card commits between the rechecks of its two clips, the
+export can include the pronunciation clip and omit the spoken one.
 
 Delete the current clips with `DELETE /personal-data/recordings/{card_id}`
-over direct loopback. This removes both the pronunciation clip and the spoken
-drill clip of that card, and rotates both card revisions so copies held by
-other workers become unreachable. The card and its reviews are preserved. If
-the serving worker holds neither clip, the API still rotates both revisions,
-so a copy that another worker holds can no longer be replayed, transcribed or
-exported, and then returns 404. Deleting the card
-or a verified parent also discards both clips. Changing the card's
-pronunciation reference, deck or kind discards both previous clips; changing
-only its front discards the previous spoken clip.
+over loopback. This rotates both card revisions and removes the serving
+worker's pronunciation and spoken drill clips of that card. Rechecks that start
+after the commit, in any worker, refuse copies held by other workers, but those
+copies stay in memory until expiry, eviction or restart (see
+[Audio privacy](AUDIO_PRIVACY.md#concurrency-and-multi-worker-limits)). The
+card and its reviews are preserved. If the serving worker holds neither clip,
+the API still rotates both revisions and then returns 404. Deleting the card
+or a verified parent removes the card row, so later rechecks match neither
+clip. Changing the card's pronunciation reference, deck or kind rotates both
+revisions; changing only its front rotates the spoken one; other edits rotate
+neither.
 
 With Docker Compose, run these commands from the project directory. The
 published host port forwards connections into the container, where the API
@@ -171,7 +176,8 @@ with urlopen(Request(url, method="DELETE")) as response:
 
 The loopback check rejects forwarding headers, including `Forwarded`,
 `X-Forwarded-*`, `Via`, and known client-IP headers. A local proxy that
-strips all such headers is indistinguishable from a direct local client.
+connects over loopback, sends a loopback `Host` and strips all such headers is
+indistinguishable from a direct local client.
 Keep these routes off reverse proxies.
 
 The in-memory store expires clips after one hour, evicts older clips at

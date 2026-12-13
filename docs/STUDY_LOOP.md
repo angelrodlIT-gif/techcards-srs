@@ -106,11 +106,14 @@ Each worker allows at most 20 synthesis attempts per rolling hour (including
 failures), at most 1,000 characters per attempt, and zero SDK synthesis retries.
 The Standard engine synthesizes MP3. Each worker keeps up to 64 successful
 clips in RAM, capped at 512 KiB each. Clips are reused by transcript, region
-and voice, expire after 24 hours and are purged on the next enabled audio
-request. Least recently used clips are evicted at capacity. Restarting the
-worker clears both the cache and budget. Use one worker for a single shared
-limit. Deleted or edited cards stop serving the old clip for that card, but
-the bytes may remain in memory until expiry, eviction, or restart.
+and voice. After 24 hours a clip is never served again, but its bytes stay
+in the cache until the next lookup on that worker with Polly enabled and a region
+and voice set, eviction or restart. Least recently used clips are evicted at
+capacity. Restarting the worker clears both the cache and budget. Use one
+worker for a single shared limit. Deleted cards, and cards whose transcript
+(`back`) changed, stop getting the old clip, but its bytes may remain in
+the cache until that purge, eviction, or restart, and another card with the same
+transcript reuses them.
 
 ## Read-only template catalog (`/templates`)
 
@@ -161,10 +164,11 @@ Clips are cached under the card's `pronunciation_revision`, which is never
 re-created with a deleted card's ID never matches its clip). `GET /recording`
 uses the same send-time check as spoken replay
 ([consistency model](SPOKEN_DRILLS.md#consistency-model)): the clip is copied
-first and the card row is reread right before the first byte goes out, so an
-edit, deletion or erase committed by then in any worker returns `404` with no
-audio. `POST /compare` serves no audio; it only reports whether a clip is
-cached.
+first and the card row is reread right before the first byte goes out, so a
+change to the reference, deck or kind, a deletion or an erase that commits in
+any worker after the route reads the card and by then returns `404` with no
+audio; other edits keep the clip on the worker that holds it. `POST /compare`
+serves no audio; it only reports whether a clip is cached.
 
 ## Spoken drills
 
