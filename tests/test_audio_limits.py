@@ -13,7 +13,7 @@ import sqlite3
 import urllib.request
 from base64 import b64encode
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from ipaddress import ip_address
 from unittest.mock import Mock
@@ -25,15 +25,16 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
-from app import interviews, listening, main, personal_data, pronunciation
+from app import interviews, listening, main, models, personal_data, pronunciation
 from app import spoken as spoken_api
 from app.config import Settings, get_settings
 from app.db import get_database_dialect, get_db
-from app.main import app, get_clock
-from app.models import Base, Card
+from app.main import app
+from app.models import Base, Card, ErrorLog
 from app.spoken import get_transcriber
 
 LOCAL = "http://127.0.0.1"
+FIXED_NOW = datetime(2026, 3, 2, 23, 59, 59, tzinfo=UTC)
 REMOTE_PEER = ("203.0.113.7", 50000)
 OPT_IN = {"Polly-Opt-In": "true"}
 RECORD = {"Recording-Consent": "true", "Content-Type": "audio/webm"}
@@ -74,7 +75,23 @@ def network_guard(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def hermetic_settings(network_guard, monkeypatch):
+def fixed_clock(monkeypatch):
+    """Freeze wall-clock reads across the module so no test depends on the real date."""
+    current = [FIXED_NOW]
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current[0] if tz is None else current[0].astimezone(tz)
+
+    for module in (models, main, interviews):
+        monkeypatch.setattr(module, "datetime", FixedDateTime)
+    monkeypatch.setattr(main, "utc_now", lambda: current[0])
+    return current
+
+
+@pytest.fixture(autouse=True)
+def hermetic_settings(network_guard, fixed_clock, monkeypatch):
     for key in list(os.environ):
         if key.lower() in CLEARED_ENV:
             monkeypatch.delenv(key)
@@ -505,7 +522,9 @@ def test_audio_routes_refuse_a_non_loopback_peer(client, remote, monkeypatch):
         assert remote.request(method, url, **options).status_code == 403, url
 
 
-def test_saved_transcript_is_readable_without_the_loopback_check(client, remote, monkeypatch):
+def test_saved_transcript_is_readable_without_the_loopback_check(
+    client, remote, polly, monkeypatch
+):
     monkeypatch.setattr(main, "uses_local_postgres", lambda db: True)
     drill = create_drill(client)
     feedback = f"/study/{drill['id']}/spoken/feedback"
@@ -535,8 +554,13 @@ def test_saved_transcript_is_readable_without_the_loopback_check(client, remote,
     approved = client.post(f"/errors/{error_id}/approve", json={"deck_id": drill["deck_id"]})
     assert approved.status_code == 201
     card = remote.get(f"/cards/{approved.json()['card']['id']}").json()
+    assert card["kind"] == "interview_phrase"
     assert card["front"] == f"Correct: {error['attempted']}"
     assert card["back"] == error["corrected"]
+    # With Polly enabled and opt-in, a cache miss sends the approved card's back to AWS.
+    audio = client.post(f"/study/{card['id']}/pronunciation/audio", headers=OPT_IN)
+    assert audio.status_code == 200
+    assert polly.call_args.kwargs["Text"] == error["corrected"]
 
     # A plain delete keeps the approved card; delete_card=true removes it.
     assert client.delete(f"/errors/{error_id}").status_code == 204
@@ -563,9 +587,7 @@ def offline(network_guard, monkeypatch):
 
 
 def test_text_learning_works_without_audio_or_cloud_credentials(client, offline):
-    # A fixed clock: grading schedules each card for a later day, whatever the real time is.
-    fixed = datetime(2026, 3, 2, 23, 59, 59, tzinfo=UTC)
-    app.dependency_overrides[get_clock] = lambda: lambda: fixed
+    # Module-wide fixed_clock keeps grading on FIXED_NOW (23:59:59 UTC), independent of real time.
     settings = get_settings()
     assert settings.generator_provider == "mock"
     assert settings.polly_enabled is False
@@ -823,12 +845,15 @@ def test_change_in_another_worker_leaves_its_bytes(client, db_engine, change):
         ("delete-error-with-card", "error", 204, False, False),
         ("personal-delete-error", "error", 204, False, False),
         ("retention-error-logs", "error", 200, False, False),
+        ("retention-error-logs-post-2099", "error", 200, False, False),
         ("personal-erase-recordings-empty-worker", "drill", 404, True, False),
     ],
 )
 def test_deletion_endpoints_handle_linked_cards_and_clips_per_endpoint(
-    client, db_engine, endpoint, setup, expected_status, keeps_card, keeps_clips
+    client, db_engine, fixed_clock, endpoint, setup, expected_status, keeps_card, keeps_clips
 ):
+    if endpoint == "retention-error-logs-post-2099":
+        fixed_clock[0] = datetime(2150, 6, 15, 12, 0, 0, tzinfo=UTC)
     a, b = Worker(), Worker()
     deck_id = client.post("/decks", json={"name": "Deletion matrix"}).json()["id"]
     source_id = error_id = None
@@ -880,6 +905,13 @@ def test_deletion_endpoints_handle_linked_cards_and_clips_per_endpoint(
         b.recordings.put(pron_key, "audio/webm", clips["pronunciation"])
         b.spoken.put(spoken_key, "audio/webm", clips["spoken"])
 
+    def retention_cutoff() -> str:
+        with Session(db_engine) as verify_db:
+            created = verify_db.get(ErrorLog, error_id).created_at
+        created_utc = created.replace(tzinfo=created.tzinfo or UTC).astimezone(UTC)
+        assert created_utc == fixed_clock[0]
+        return (created_utc + timedelta(seconds=1)).isoformat()
+
     actions = {
         "delete-source": lambda: client.delete(f"/sources/{source_id}"),
         "personal-delete-source": lambda: client.delete(f"/personal-data/sources/{source_id}"),
@@ -894,7 +926,11 @@ def test_deletion_endpoints_handle_linked_cards_and_clips_per_endpoint(
         "personal-delete-error": lambda: client.delete(f"/personal-data/error_logs/{error_id}"),
         "retention-error-logs": lambda: client.post(
             "/personal-data/retention",
-            json={"collection": "error_logs", "before": "2099-01-01T00:00:00Z"},
+            json={"collection": "error_logs", "before": retention_cutoff()},
+        ),
+        "retention-error-logs-post-2099": lambda: client.post(
+            "/personal-data/retention",
+            json={"collection": "error_logs", "before": retention_cutoff()},
         ),
         "personal-erase-recordings-empty-worker": lambda: client.delete(
             f"/personal-data/recordings/{card['id']}"
